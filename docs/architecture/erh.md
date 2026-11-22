@@ -22,12 +22,12 @@ Rust 侧的注入缝见[框架契约](framework-contract.md)。
 
 | 名称 | 面 | 实现 | 接线状态 |
 | --- | --- | --- | --- |
-| `Store` | 数据面 | Rust `StoreHandler` | 开箱即用，可用 `rt.layer("Store").chain(...)` 覆盖 |
+| `Store` | 数据面 | Rust `CapabilityRuntime::perform_store` | 开箱即用，可用 `rt.layer("Store").chain(...)` 覆盖 |
 | `ValueStore` | 数据面 | 默认 handler 为 Python → Rust blob 桥 | 开箱即用，库内由 `Ref` 使用 |
 | `TaskLifecycle` | 观测面 | Python 侧引擎发射 | 用户以 emit handler 订阅 |
 | `WorkflowLifecycle` | 观测面 | Python 侧引擎发射 | 用户以 emit handler 订阅 |
 
-`RouteCtx` / `ScheduleCtx` / `RetryCtx` 仅作为用户自定义 capability 的 payload / 签名助手保留。
+自定义 capability 的 payload 归调用方所有，核心不预置业务语义类型。
 
 ## 放置类策略不是 capability
 
@@ -35,9 +35,9 @@ Rust 侧的注入缝见[框架契约](framework-contract.md)。
 
 ## 双分发规则
 
-- Python 侧：先走 Python handler 链；缺失或弃权时，仅 `RUST_BACKED_CAPABILITIES` 回退到 Rust 内置 handler。Python 侧终态记录 writer 的写入也在这一侧。
+- Python 侧：先走 Python handler 链；缺失时，仅 `RUST_BACKED_CAPABILITIES`（当前只有 `Store`）回退到 Rust 数据面。Python 侧终态记录 writer 的写入也在这一侧。
 - Rust 内部：Worker 执行、Orchestrator 状态持久化直接读写 LMDB，不咨询 Python `_layers`。
-- `ValueStore` 只有 Python 一条路径。
+- `ValueStore` 与两个 lifecycle 只有 Python 一条路径。
 
 因此「引擎侧持久化写入经过 Store handler」只指 Python 侧终态记录 writer，
 不指 Rust 内部的 LMDB 路径。

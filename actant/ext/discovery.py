@@ -31,6 +31,7 @@ dial 失败的异常与组播收发的 OSError 经 ``on_error(endpoint_id, addr,
 from __future__ import annotations
 
 import json
+import logging
 import socket
 import threading
 import time
@@ -38,7 +39,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = ["Dialer", "PeerBeacon", "parse_announcement"]
+_logger = logging.getLogger("actant.ext.discovery")
+
+__all__ = ["Dialer", "PeerBeacon"]
 
 #: 信标载荷版本；版本不匹配的载荷直接忽略（允许跨小版本共存时前向兼容）。
 _ANNOUNCE_VERSION = 1
@@ -128,6 +131,9 @@ class Dialer:
         self._poll_interval = poll_interval_s
         self._on_error = on_error
         self._lock = threading.Lock()
+        # start()/stop() 的生命周期判定与线程创建同锁；不复用 ``_lock``：
+        # stop() 持锁 join 时，后台线程仍需要 ``_lock`` 完成 _tick。
+        self._lifecycle_lock = threading.Lock()
         self._book: dict[str, _Entry] = {}
         self._queue: list[tuple[str, str, str]] = []
         self._stop = threading.Event()
@@ -155,20 +161,22 @@ class Dialer:
 
     def start(self) -> None:
         """启动后台拨号线程（daemon）。重复调用无效果。"""
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run, name="actant-dialer", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(
+                target=self._run, name="actant-dialer", daemon=True
+            )
+            self._thread.start()
 
     def stop(self) -> None:
         """停止后台线程并等待退出（幂等）。地址簿保留可读。"""
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-            self._thread = None
+        with self._lifecycle_lock:
+            self._stop.set()
+            if self._thread is not None:
+                self._thread.join(timeout=5.0)
+                self._thread = None
 
     def known_peers(self) -> dict[str, dict[str, Any]]:
         """返回地址簿快照：``endpoint_id -> {endpoint_addr, name, state, attempts}``。"""
@@ -226,26 +234,36 @@ class Dialer:
             self._probe(now)
 
     def _dial(self, endpoint_id: str, entry: _Entry, now: float) -> None:
-        entry.attempts += 1
-        entry.updated = now
+        # dial 网络动作留在锁外：网络往返不应持有锁。状态回写（attempts/
+        # updated）在 dial 返回后于锁内完成——_tick 在锁内读取 state/attempts
+        # 圈定 due 列表，锁外回写会与 beacon 线程的 announce 状态迁移交错
+        # （如重置 attempts 后被旧值覆盖）。
         try:
             self._runtime.dial(entry.endpoint_addr)
         except Exception as exc:
-            if entry.attempts >= self._max_attempts:
-                entry.state = _FAILED
-                if self._on_error is not None:
-                    self._on_error(endpoint_id, entry.endpoint_addr, exc)
-            else:
-                entry.state = _PENDING
-                entry.next_try = now + self._retry_interval
+            with self._lock:
+                entry.attempts += 1
+                entry.updated = now
+                if entry.attempts >= self._max_attempts:
+                    entry.state = _FAILED
+                else:
+                    entry.state = _PENDING
+                    entry.next_try = now + self._retry_interval
+                exceeded = entry.attempts >= self._max_attempts
+            if exceeded and self._on_error is not None:
+                self._on_error(endpoint_id, entry.endpoint_addr, exc)
             return
-        entry.state = _CONNECTED
-        entry.attempts = 0
+        with self._lock:
+            entry.state = _CONNECTED
+            entry.attempts = 0
 
     def _probe(self, now: float) -> None:
         try:
             known = set(self._runtime.discover_peers())
         except Exception:
+            # 发现接口故障时 dialer 表现为“永远没发现新 peer”；静默返回会
+            # 让故障完全不可观测。记录完整异常后跳过本轮重连判定。
+            _logger.warning("discovery probe failed; skipping reconnect round", exc_info=True)
             return
         with self._lock:
             # 已连接但对端从 gossip 视图消失 → 置 stale，按新条目重拨一次。
@@ -316,6 +334,9 @@ class PeerBeacon:
         self._sock: socket.socket | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # start()/stop() 可被不同线程并发调用；生命周期判定与资源创建必须同锁，
+        # 否则并发 start 会各自创建 socket/线程，泄漏其中一份。
+        self._lifecycle_lock = threading.Lock()
         self._self_id = ""
         self._announce_payload = b""
 
@@ -326,26 +347,27 @@ class PeerBeacon:
 
     def start(self) -> None:
         """绑定组播 socket 并启动收发线程（daemon）。要求 runtime 已启动。"""
-        if self._thread is not None and self._thread.is_alive():
-            return
-        info = self._runtime.listen_addresses()
-        self._self_id = info["endpoint_id"]
-        self._announce_payload = json.dumps(
-            {
-                "v": _ANNOUNCE_VERSION,
-                "endpoint_id": self._self_id,
-                "endpoint_addr": info["endpoint_addr"],
-                "name": getattr(self._runtime, "name", "") or "",
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-        self._sock = self._open_socket()
-        self._stop.clear()
-        self._dialer.start()
-        self._thread = threading.Thread(
-            target=self._run, name="actant-beacon", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            info = self._runtime.listen_addresses()
+            self._self_id = info["endpoint_id"]
+            self._announce_payload = json.dumps(
+                {
+                    "v": _ANNOUNCE_VERSION,
+                    "endpoint_id": self._self_id,
+                    "endpoint_addr": info["endpoint_addr"],
+                    "name": self._runtime.name,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            self._sock = self._open_socket()
+            self._stop.clear()
+            self._dialer.start()
+            self._thread = threading.Thread(
+                target=self._run, name="actant-beacon", daemon=True
+            )
+            self._thread.start()
 
     def stop(self) -> None:
         """关闭 socket、停止线程（幂等）。
@@ -353,32 +375,38 @@ class PeerBeacon:
         构造时自建的 :class:`Dialer` 一并停止；外部传入的 dialer 由其
         所有者管理生命周期。
         """
-        self._stop.set()
-        sock, self._sock = self._sock, None
-        if sock is not None:
-            sock.close()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-            self._thread = None
-        if self._owns_dialer:
-            self._dialer.stop()
+        with self._lifecycle_lock:
+            self._stop.set()
+            sock, self._sock = self._sock, None
+            if sock is not None:
+                sock.close()
+            thread, self._thread = self._thread, None
+            if thread is not None:
+                thread.join(timeout=5.0)
+            if self._owns_dialer:
+                self._dialer.stop()
 
     # ---- 内部 ----
 
     def _open_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if hasattr(socket, "SO_REUSEPORT"):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        sock.bind(("", self._port))
-        interface_ip = self._interface or "0.0.0.0"
-        mreq = socket.inet_aton(self._group) + socket.inet_aton(interface_ip)
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
-        if self._interface is not None:
-            sock.setsockopt(
-                socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(self._interface)
-            )
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            sock.bind(("", self._port))
+            interface_ip = self._interface or "0.0.0.0"
+            mreq = socket.inet_aton(self._group) + socket.inet_aton(interface_ip)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            if self._interface is not None:
+                sock.setsockopt(
+                    socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(self._interface)
+                )
+        except BaseException:
+            # 绑定/加入组播失败时关闭已创建的 fd，避免构造失败泄漏。
+            sock.close()
+            raise
         return sock
 
     def _run(self) -> None:
@@ -407,9 +435,14 @@ class PeerBeacon:
                     except OSError as exc:
                         if self._on_error is not None:
                             self._on_error("send", exc)
-            except Exception:
+            except Exception as exc:
                 if self._on_error is not None:
-                    self._on_error("loop", Exception("beacon loop error"))
+                    self._on_error("loop", exc)
+                else:
+                    # 未注入 on_error 时不得静默吞错：编程错误（而非网络
+                    # 抖动）也必须可观测。网络抖动（sendto OSError）已在
+                    # 上层单独捕获，走到这里的多为非预期异常。
+                    _logger.warning("beacon loop error", exc_info=True)
 
     def _feed(self, data: bytes) -> None:
         payload = parse_announcement(data)

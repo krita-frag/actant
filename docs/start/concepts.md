@@ -32,7 +32,7 @@ ERH 描述 `runtime` 域的扩展词汇：
 - **Layer**：同一 capability 的 handler 链。
 - **Effect**：请求能力，分 `ask`（决策）/ `perform`（副作用）/ `emit`（广播）。
 
-内置 4 个 capability：`Store` 回退 Rust `StoreHandler`（可用 `rt.layer("Store").chain(...)` 覆盖），`ValueStore` 由 Python 默认 handler 提供，`TaskLifecycle` / `WorkflowLifecycle` 由引擎在生命周期节点发射。自定义 capability 经 `rt.layer(name, kind).chain(...)` 登记，由用户代码驱动。放置类策略（路由/调度/重试）不是 capability，边界见[框架契约](../architecture/framework-contract.md)。
+内置 4 个 capability：`Store` 回退 Rust 数据面直接读写本节点 LMDB（可用 `rt.layer("Store").chain(...)` 覆盖），`ValueStore` 由 Python 默认 handler 提供，`TaskLifecycle` / `WorkflowLifecycle` 由 Python 引擎在生命周期节点发射。自定义 capability 经 `rt.layer(name, kind).chain(...)` 登记，由用户代码驱动。放置类策略（路由/调度/重试）不是 capability，边界见[框架契约](../architecture/framework-contract.md)。
 
 ## Worker 与节点
 

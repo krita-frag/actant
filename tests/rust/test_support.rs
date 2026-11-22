@@ -169,10 +169,6 @@ impl MockScheduler {
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
-
-    pub fn is_closed(&self) -> bool {
-        self.closed.load(std::sync::atomic::Ordering::Relaxed)
-    }
 }
 
 impl Default for MockScheduler {
@@ -197,25 +193,17 @@ impl crate::runtime::workflow::Scheduler for MockScheduler {
         Ok(())
     }
 
-    async fn dequeue(&self) -> Option<crate::common::TaskDefinition> {
-        None
+    async fn try_dequeue(&self) -> Result<Option<crate::common::TaskDefinition>> {
+        Ok(None)
     }
 
-    async fn try_dequeue(&self) -> Option<crate::common::TaskDefinition> {
-        None
-    }
-
-    async fn dequeue_batch(&self, _limit: usize) -> Vec<crate::common::TaskDefinition> {
-        Vec::new()
+    async fn dequeue_batch(&self, _limit: usize) -> Result<Vec<crate::common::TaskDefinition>> {
+        Ok(Vec::new())
     }
 
     fn close(&self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn remove_workflow_tasks(&self, _workflow_id: &crate::common::WorkflowId) -> usize {
@@ -253,27 +241,35 @@ pub fn contract_task(name: &str, priority: i32) -> TaskDefinition {
 /// 断言调度器满足 `Scheduler` 的公共语义契约。
 ///
 /// 覆盖文档承诺的五件事：计数自洽、出队语义、批量出队、按工作流撤销、
-/// `close` 的幂等与 drain 行为。适用于生产实现（`ActorScheduler`）与第三方实现；
+/// `close` 的幂等与 drain 行为。适用于生产实现（`TaskQueue`）与第三方实现；
 /// `MockScheduler` 只是空桩，不满足本契约。
 ///
 /// 调用前调度器必须为空且未关闭。
 pub async fn assert_scheduler_contract<S: Scheduler + ?Sized>(scheduler: &S) {
-    assert!(!scheduler.is_closed(), "scheduler must start open");
+    // 「起始未关闭」以入队被接受为证（trait 不暴露 is_closed）。
     // 空队列语义以出队行为为准（`len`/`is_empty` 已随接口收缩删除）。
     assert!(
-        scheduler.try_dequeue().await.is_none(),
+        scheduler
+            .try_dequeue()
+            .await
+            .expect("dequeue must succeed")
+            .is_none(),
         "fresh scheduler must dequeue None"
     );
 
     let Ok(()) = scheduler.enqueue(contract_task("contract-single", 0)).await else {
         panic!("open scheduler must accept enqueue");
     };
-    let Some(first) = scheduler.try_dequeue().await else {
+    let Some(first) = scheduler.try_dequeue().await.expect("dequeue must succeed") else {
         panic!("queued task must be dequeueable");
     };
     assert_eq!(first.name, "contract-single");
     assert!(
-        scheduler.try_dequeue().await.is_none(),
+        scheduler
+            .try_dequeue()
+            .await
+            .expect("dequeue must succeed")
+            .is_none(),
         "queue must be empty after dequeue"
     );
 
@@ -286,9 +282,16 @@ pub async fn assert_scheduler_contract<S: Scheduler + ?Sized>(scheduler: &S) {
     else {
         panic!("open scheduler must accept enqueue_batch");
     };
-    let batch = scheduler.dequeue_batch(10).await;
+    let batch = scheduler
+        .dequeue_batch(10)
+        .await
+        .expect("dequeue_batch must succeed");
     assert_eq!(batch.len(), 2, "dequeue_batch must return all queued tasks");
-    assert!(scheduler.try_dequeue().await.is_none());
+    assert!(scheduler
+        .try_dequeue()
+        .await
+        .expect("dequeue must succeed")
+        .is_none());
 
     // 按工作流撤销：只移除目标工作流的任务，直提任务（`workflow_id` 为 `None`）保留。
     let workflow = crate::common::WorkflowId::from("contract-wf");
@@ -311,7 +314,10 @@ pub async fn assert_scheduler_contract<S: Scheduler + ?Sized>(scheduler: &S) {
         2,
         "remove_workflow_tasks must remove every queued task of the workflow"
     );
-    let survivors = scheduler.dequeue_batch(10).await;
+    let survivors = scheduler
+        .dequeue_batch(10)
+        .await
+        .expect("dequeue_batch must succeed");
     assert_eq!(
         survivors.len(),
         1,
@@ -333,9 +339,7 @@ pub async fn assert_scheduler_contract<S: Scheduler + ?Sized>(scheduler: &S) {
         panic!("open scheduler must accept enqueue");
     };
     scheduler.close();
-    assert!(scheduler.is_closed(), "close must be visible immediately");
     scheduler.close();
-    assert!(scheduler.is_closed(), "close must be idempotent");
 
     assert!(
         scheduler
@@ -352,16 +356,17 @@ pub async fn assert_scheduler_contract<S: Scheduler + ?Sized>(scheduler: &S) {
         "closed scheduler must reject enqueue_batch"
     );
 
-    let Some(retained) = scheduler.try_dequeue().await else {
+    let Some(retained) = scheduler.try_dequeue().await.expect("dequeue must succeed") else {
         panic!("close must retain already queued tasks");
     };
     assert_eq!(retained.name, "contract-retained");
-    let closed_dequeue =
-        tokio::time::timeout(std::time::Duration::from_secs(2), scheduler.dequeue()).await;
-    assert!(closed_dequeue.is_ok(), "dequeue must wake after close");
     assert!(
-        closed_dequeue.unwrap_or_default().is_none(),
-        "dequeue must return None once closed and drained"
+        scheduler
+            .try_dequeue()
+            .await
+            .expect("dequeue must succeed")
+            .is_none(),
+        "closed queue must be drained after the retained task is taken"
     );
 }
 

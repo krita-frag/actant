@@ -4,8 +4,9 @@
 //! - 远端任务结果投递重试（`result_delivery`）
 //! - Gossip 广播重试（`workflow/gossip.rs::broadcast_with_retry`）
 //!
-//! 本模块提供统一的 [`ExponentialBackoff`] 迭代器，让重试逻辑只关心"重试几次、
-//! 基础延迟多少"，而退避计算与上限钳制由本模块保证，避免各调用点自行实现
+//! 本模块提供统一的 [`ExponentialBackoff`] 退避计算器，让框架内部的重试
+//! 逻辑只关心"重试几次、基础延迟多少"，而退避计算与上限钳制由本模块保证，
+//! 避免各调用点自行实现
 //! `2u64.saturating_pow(attempt)` + `min(.., MAX)` 样板与 `MAX_RETRY_DELAY_MS`
 //! 等上限常量散落。
 //!
@@ -13,7 +14,7 @@
 //!
 //! - **纯计算**：`next_delay()` 不做 `sleep`，调用方决定是 `tokio::time::sleep`
 //!   还是同步等待。这使本模块既可用于 async 也可用于 sync 上下文，且便于单元测试。
-//! - **无状态**：迭代器内部仅持有 `attempt` 计数，所有配置参数在构造时确定。
+//! - **无状态**：仅持有 `attempt` 计数，所有配置参数在构造时确定。
 //! - **饱和运算**：使用 `saturating_mul` / `saturating_pow` 防止整数溢出，
 //!   达到上限后保持 `max_delay` 不再增长。
 //! - **不决定何时停止**：是否继续重试由调用方根据 `max_attempts` 或外层条件决定，
@@ -59,16 +60,6 @@ impl ExponentialBackoff {
         // 2^attempt 计算为 u32（attempt 上限 32），saturating_pow(32) = u32::MAX。
         let multiplier = 2u32.saturating_pow(attempt);
         self.base.saturating_mul(multiplier).min(self.max_delay)
-    }
-
-    /// 返回基础延迟（用于调用方日志或断言）。
-    pub const fn base(&self) -> Duration {
-        self.base
-    }
-
-    /// 返回最大延迟上限（用于调用方日志或断言）。
-    pub const fn max_delay(&self) -> Duration {
-        self.max_delay
     }
 }
 

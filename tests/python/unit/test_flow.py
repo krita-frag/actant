@@ -1,7 +1,9 @@
 """``actant._internal.flow`` 私有辅助函数单元测试（不依赖 Runtime）。"""
 from __future__ import annotations
 
+import asyncio
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -22,21 +24,313 @@ class _EmitFaker:
 
 
 def test_safe_emit_on_error_log_swallows(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_flow_module, "emit", _EmitFaker(RuntimeError("emit boom")))
+    # emit 经 _emit_capability_event 从 actant.effects 取用，替身打在真实缝上。
+    monkeypatch.setattr("actant.effects.emit", _EmitFaker(RuntimeError("emit boom")))
     result = _safe_emit("wf1", "started", on_error="log")
     assert result is None
 
 
+def test_host_lock_is_per_data_dir(tmp_path: Path) -> None:
+    """host loop 锁按 data_dir 隔离：同目录共享、不同目录互不阻塞。"""
+
+    class _Runtime:
+        def __init__(self, data_dir: str) -> None:
+            self._data_dir = data_dir
+
+    first = _flow_module._host_lock(_Runtime(str(tmp_path / "a")))
+    same = _flow_module._host_lock(_Runtime(str(tmp_path / "a") + "/"))
+    other = _flow_module._host_lock(_Runtime(str(tmp_path / "b")))
+
+    assert first is same
+    assert first is not other
+
+
+def test_host_once_isolates_poison_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """单条工作流的准备失败不得中断整轮，后续工作流仍被驱动。"""
+    import cloudpickle
+
+    class _Runtime:
+        def list_workflows(self) -> list[str]:
+            return ["poison", "ok"]
+
+        def _get_workflow_context_value(self, workflow_id: str, key: str) -> None:
+            if workflow_id == "poison" and key == "@continue_args":
+                raise RuntimeError("simulated poison carry lookup")
+            return None
+
+        def get_workflow_invocation(self, workflow_id: str) -> dict[str, object]:
+            if workflow_id == "poison":
+                raise RuntimeError("simulated poison invocation")
+            return {"name": "ok_flow", "args": cloudpickle.dumps(((), {}))}
+
+    class _Definition:
+        func = staticmethod(lambda: None)
+        timeout_ms = 0
+        failure_strategy = None
+        version = 0
+        is_async = False
+
+    class _Driver:
+        def __init__(self) -> None:
+            self.spawned: list[str] = []
+
+        def spawn(self, workflow_id: str, run: object) -> bool:
+            self.spawned.append(workflow_id)
+            return True
+
+    monkeypatch.setattr(
+        _flow_module.FLOW_REGISTRY,
+        "get",
+        lambda name: _Definition() if name == "ok_flow" else None,
+    )
+
+    driver = _Driver()
+    progressed = _flow_module._host_once(
+        _Runtime(), [], timeout_ms=0, driver=driver
+    )
+
+    assert progressed is True
+    assert driver.spawned == ["ok"]
+
+
+def test_large_flow_result_async_threshold() -> None:
+    assert _flow_module._should_persist_flow_result_async(b"x" * (8 * 1024 * 1024))
+    assert not _flow_module._should_persist_flow_result_async(b"x" * 1024)
+
+
+def test_async_wait_awaits_result_save_before_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+
+    class _Runtime:
+        def get_workflow_state_summary(self, workflow_id: str) -> dict[str, str]:
+            return {"state": "Completed"}
+
+    async def _save() -> None:
+        order.append("save")
+
+    monkeypatch.setattr(
+        _flow_module, "_emit_terminal", lambda *args, **kwargs: order.append("emit")
+    )
+
+    asyncio.run(
+        _flow_module._wait_terminal_and_emit(
+            _Runtime(), "wf-async-save", on_completed=_save
+        )
+    )
+
+    assert order == ["save", "emit"]
+
+
+def test_host_once_reuses_scan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """第二轮 active 不变时，不得重复读 invocation/carry/continuation。"""
+    import cloudpickle
+
+    class _Runtime:
+        def __init__(self) -> None:
+            self.invocation_reads = 0
+            self.context_reads = 0
+
+        def list_workflows(self) -> list[str]:
+            return ["wf-a", "wf-b"]
+
+        def get_workflow_invocation(self, workflow_id: str) -> dict[str, object]:
+            self.invocation_reads += 1
+            return {"name": "cached_flow", "args": cloudpickle.dumps(((1,), {}))}
+
+        def _get_workflow_context_value(self, workflow_id: str, key: str) -> None:
+            self.context_reads += 1
+            return None
+
+    class _Definition:
+        func = staticmethod(lambda value: value)
+        timeout_ms = 0
+        failure_strategy = None
+        version = 0
+        is_async = False
+
+    class _Driver:
+        def spawn(self, workflow_id: str, run: object) -> bool:
+            return True
+
+    monkeypatch.setattr(
+        _flow_module.FLOW_REGISTRY,
+        "get",
+        lambda name: _Definition() if name == "cached_flow" else None,
+    )
+
+    runtime = _Runtime()
+    cache = _flow_module._HostScanCache()
+    driver = _Driver()
+    _flow_module._host_once(runtime, [], timeout_ms=0, driver=driver, cache=cache)
+    first_invocation_reads = runtime.invocation_reads
+    first_context_reads = runtime.context_reads
+    assert first_invocation_reads == 2
+    assert first_context_reads > 0
+
+    _flow_module._host_once(runtime, [], timeout_ms=0, driver=driver, cache=cache)
+
+    assert runtime.invocation_reads == first_invocation_reads
+    assert runtime.context_reads == first_context_reads
+    assert set(cache.replay) == {"wf-a", "wf-b"}
+
+
+def test_host_once_does_not_cache_oversized_replay_args(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """超过缓存上限的入参不得跨轮驻留（常驻 host 的内存上界）。"""
+    import cloudpickle
+
+    big_args = cloudpickle.dumps(((b"x" * (2 * 1024 * 1024),), {}))
+
+    class _Runtime:
+        def __init__(self) -> None:
+            self.invocation_reads = 0
+
+        def list_workflows(self) -> list[str]:
+            return ["wf-big"]
+
+        def get_workflow_invocation(self, workflow_id: str) -> dict[str, object]:
+            self.invocation_reads += 1
+            return {"name": "big_flow", "args": big_args}
+
+        def _get_workflow_context_value(self, workflow_id: str, key: str) -> None:
+            return None
+
+    class _Definition:
+        func = staticmethod(lambda value: value)
+        timeout_ms = 0
+        failure_strategy = None
+        version = 0
+        is_async = False
+
+    class _Driver:
+        def spawn(self, workflow_id: str, run: object) -> bool:
+            return True
+
+    monkeypatch.setattr(
+        _flow_module.FLOW_REGISTRY,
+        "get",
+        lambda name: _Definition() if name == "big_flow" else None,
+    )
+
+    runtime = _Runtime()
+    cache = _flow_module._HostScanCache()
+    driver = _Driver()
+    _flow_module._host_once(runtime, [], timeout_ms=0, driver=driver, cache=cache)
+    assert cache.replay == {}
+
+    _flow_module._host_once(runtime, [], timeout_ms=0, driver=driver, cache=cache)
+    assert runtime.invocation_reads == 2, "超限入参每轮重新读取，不驻留缓存"
+
+
+def test_host_once_decodes_cached_args_fresh_each_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """缓存不得复用解码对象：flow 体原地改入参后，下一轮必须拿到原始值。"""
+    import cloudpickle
+
+    class _Runtime:
+        def list_workflows(self) -> list[str]:
+            return ["wf-mut"]
+
+        def get_workflow_invocation(self, workflow_id: str) -> dict[str, object]:
+            return {"name": "mut_flow", "args": cloudpickle.dumps((([1],), {}))}
+
+        def _get_workflow_context_value(self, workflow_id: str, key: str) -> None:
+            return None
+
+    class _Definition:
+        func = staticmethod(lambda value: value)
+        timeout_ms = 0
+        failure_strategy = None
+        version = 0
+        is_async = False
+
+    captured: list[list[int]] = []
+
+    def _fake_replay(func, workflow_id, args, kwargs, **options) -> None:
+        captured.append(list(args[0]))
+        args[0].append(99)
+
+    class _Driver:
+        def spawn(self, workflow_id: str, run: object) -> bool:
+            run()  # type: ignore[operator]
+            return True
+
+    monkeypatch.setattr(_flow_module, "_replay_flow", _fake_replay)
+    monkeypatch.setattr(
+        _flow_module.FLOW_REGISTRY,
+        "get",
+        lambda name: _Definition() if name == "mut_flow" else None,
+    )
+
+    cache = _flow_module._HostScanCache()
+    driver = _Driver()
+    runtime = _Runtime()
+    _flow_module._host_once(runtime, [], timeout_ms=0, driver=driver, cache=cache)
+    _flow_module._host_once(runtime, [], timeout_ms=0, driver=driver, cache=cache)
+
+    assert captured == [[1], [1]], "第二轮必须从原始字节重新解码，而非复用被改过的对象"
+
+
+def test_host_once_isolates_driver_capacity_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """驱动容量不足只跳过当前工作流，不能中断整轮扫描。"""
+    import cloudpickle
+
+    from actant.exceptions import InvalidStateError
+
+    class _Runtime:
+        def list_workflows(self) -> list[str]:
+            return ["full", "ok"]
+
+        def _get_workflow_context_value(self, workflow_id: str, key: str) -> None:
+            return None
+
+        def get_workflow_invocation(self, workflow_id: str) -> dict[str, object]:
+            return {"name": "ok_flow", "args": cloudpickle.dumps(((), {}))}
+
+    class _Definition:
+        func = staticmethod(lambda: None)
+        timeout_ms = 0
+        failure_strategy = None
+        version = 0
+        is_async = False
+
+    class _Driver:
+        def __init__(self) -> None:
+            self.spawned: list[str] = []
+
+        def spawn(self, workflow_id: str, run: object) -> bool:
+            if workflow_id == "full":
+                raise InvalidStateError("driver at capacity")
+            self.spawned.append(workflow_id)
+            return True
+
+    monkeypatch.setattr(
+        _flow_module.FLOW_REGISTRY,
+        "get",
+        lambda name: _Definition() if name == "ok_flow" else None,
+    )
+
+    driver = _Driver()
+    progressed = _flow_module._host_once(_Runtime(), [], timeout_ms=0, driver=driver)
+
+    assert progressed is True
+    assert driver.spawned == ["ok"]
+
+
 def test_safe_emit_on_error_raise_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
     exc = RuntimeError("emit boom")
-    monkeypatch.setattr(_flow_module, "emit", _EmitFaker(exc))
+    monkeypatch.setattr("actant.effects.emit", _EmitFaker(exc))
     with pytest.raises(RuntimeError, match="emit boom"):
         _safe_emit("wf1", "started", on_error="raise")
 
 
 def test_safe_emit_on_error_collect_returns(monkeypatch: pytest.MonkeyPatch) -> None:
     exc = RuntimeError("emit boom")
-    monkeypatch.setattr(_flow_module, "emit", _EmitFaker(exc))
+    monkeypatch.setattr("actant.effects.emit", _EmitFaker(exc))
     result = _safe_emit("wf1", "started", on_error="collect")
     assert result is exc
 

@@ -14,11 +14,10 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use actant_core::common::{
-    serialize_rkyv, ActorId, RetryPolicy, StoreConfig, TaskDefinition, TaskId, WorkflowId,
+    serialize_rkyv, RetryPolicy, StoreConfig, TaskDefinition, TaskId, WorkflowId,
 };
-use actant_core::runtime::actor::ActorSystem;
 use actant_core::runtime::state::Store;
-use actant_core::runtime::workflow::{ActorScheduler, Dag, DagNode, Scheduler, SchedulerActor};
+use actant_core::runtime::workflow::{Dag, DagNode, Scheduler, TaskQueue};
 
 // dhat 全局分配器 — 仅在此 bench 二进制中注册，启用 dhat-heap feature 时生效。
 #[global_allocator]
@@ -34,7 +33,7 @@ fn build_chain_dag(n: usize) -> Dag {
             retry_policy: Some(RetryPolicy::default()),
             timeout_ms: Some(30_000),
             priority: 0,
-            metadata: std::collections::HashMap::new(),
+
             tags: Vec::new(),
             quota: None,
         })
@@ -66,29 +65,25 @@ fn make_task(idx: usize) -> TaskDefinition {
         target_endpoint_addr: None,
         origin_endpoint_addr: None,
         lease_deadline_ms: 0,
+
+        tags: Vec::new(),
+        quota: None,
+        pinned_target: false,
     }
 }
 
-/// 启动一个 priority SchedulerActor 并返回客户端。
-fn priority_client(
-    rt: &tokio::runtime::Runtime,
-    actor_system: &Arc<ActorSystem>,
-) -> Arc<dyn Scheduler> {
-    let actor_id = ActorId::new("mem-profile-priority".to_string());
-    rt.block_on(actor_system.spawn(actor_id.clone(), SchedulerActor::priority()))
-        .unwrap();
-    Arc::new(ActorScheduler::new(actor_id, actor_system.clone()))
+/// 优先级队列（生产唯一的队列实现）。
+fn priority_client() -> Arc<dyn Scheduler> {
+    Arc::new(TaskQueue::priority_with_notify(Arc::new(
+        tokio::sync::Notify::new(),
+    )))
 }
 
-/// 启动一个 fifo SchedulerActor 并返回客户端。
-fn fifo_client(
-    rt: &tokio::runtime::Runtime,
-    actor_system: &Arc<ActorSystem>,
-) -> Arc<dyn Scheduler> {
-    let actor_id = ActorId::new("mem-profile-fifo".to_string());
-    rt.block_on(actor_system.spawn(actor_id.clone(), SchedulerActor::fifo()))
-        .unwrap();
-    Arc::new(ActorScheduler::new(actor_id, actor_system.clone()))
+/// FIFO 队列。
+fn fifo_client() -> Arc<dyn Scheduler> {
+    Arc::new(TaskQueue::fifo_with_notify(Arc::new(
+        tokio::sync::Notify::new(),
+    )))
 }
 
 fn main() {
@@ -111,11 +106,8 @@ fn main() {
     );
     black_box(&dag_bytes);
 
-    // 共享 ActorSystem 供两个 scheduler 基准使用。
-    let actor_system = Arc::new(ActorSystem::new());
-
     // 3. PriorityScheduler 入队 10000 任务
-    let sched_p = priority_client(&rt, &actor_system);
+    let sched_p = priority_client();
     rt.block_on(async {
         for i in 0..10_000 {
             let _ = sched_p.enqueue(make_task(i)).await;
@@ -124,7 +116,7 @@ fn main() {
     eprintln!("[mem] 3/5 priority enqueue 10000 done");
 
     // 4. FifoScheduler 入队 10000 任务
-    let sched_f = fifo_client(&rt, &actor_system);
+    let sched_f = fifo_client();
     rt.block_on(async {
         for i in 0..10_000 {
             let _ = sched_f.enqueue(make_task(i)).await;

@@ -31,7 +31,6 @@ def test_execute_with_retries_success() -> None:
         retries=0,
         retry_delay_ms=0,
         task_id="t1",
-        workflow_id="wf1",
         cancel_token=_FakeCancelToken(),
     )
     assert ok is True
@@ -47,7 +46,6 @@ def test_execute_with_retries_exhausted() -> None:
         retries=2,
         retry_delay_ms=0,
         task_id="t1",
-        workflow_id="wf1",
         cancel_token=_FakeCancelToken(),
     )
     assert ok is False
@@ -64,7 +62,6 @@ def test_execute_with_retries_cancelled_before_attempt() -> None:
         retries=0,
         retry_delay_ms=0,
         task_id="t1",
-        workflow_id="wf1",
         cancel_token=_FakeCancelToken(cancelled=True),
     )
     assert ok is False
@@ -91,7 +88,6 @@ def test_execute_with_retries_cancel_during_retry() -> None:
         retries=5,
         retry_delay_ms=500,
         task_id="t1",
-        workflow_id="wf1",
         cancel_token=token,
     )
     assert ok is False

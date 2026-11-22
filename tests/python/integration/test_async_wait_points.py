@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from actant import Runtime
 
 
@@ -71,3 +73,37 @@ def test_many_waiters_resolve_concurrently() -> None:
             return list(await asyncio.gather(*waiters))
 
         assert asyncio.run(_main()) == [str(index).encode() for index in range(20)]
+
+
+@pytest.mark.regression
+def test_cancelled_await_does_not_write_to_cancelled_future() -> None:
+    """`wait_for` 取消等待后，Rust 侧迟到完成不得写入已取消 Future。
+
+    回归点：Rust 异步桥曾在未检查 `Future.done()` 时调用 ``set_result``，
+    在 event loop 内触发 ``InvalidStateError``（被 asyncio 记为 callback 异常）。
+    """
+    with Runtime() as rt:
+        workflow_id = "wf-await-cancelled"
+        _register(rt, [workflow_id])
+        loop_errors: list[BaseException | None] = []
+
+        async def _main() -> None:
+            loop = asyncio.get_running_loop()
+            loop.set_exception_handler(
+                lambda _loop, context: loop_errors.append(context.get("exception"))
+            )
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    rt._wait_wait_point_async(workflow_id, "go", timeout_ms=10_000),
+                    timeout=0.05,
+                )
+            # 取消之后才完成：迟到回调必须被丢弃，而不是写已取消的 Future。
+            rt.signal_wait_point(workflow_id, "go", b"late")
+            await asyncio.sleep(0.2)
+
+        asyncio.run(_main())
+
+    invalid_state = [
+        error for error in loop_errors if isinstance(error, asyncio.InvalidStateError)
+    ]
+    assert invalid_state == [], f"cancelled future was written: {invalid_state!r}"

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from actant._internal.flow import (
     _deadline_failure,
-    _FlowContext,
     _FlowState,
+    _FlowStateScope,
     current_workflow_id,
 )
 
@@ -28,7 +28,7 @@ def test_flow_state_hands_off_deadline_without_local_judgement() -> None:
 
 def test_current_workflow_id_reads_context_state() -> None:
     state = _FlowState("wf-2")
-    with _FlowContext(state):
+    with _FlowStateScope(state):
         assert current_workflow_id() == "wf-2"
     assert current_workflow_id() is None
 

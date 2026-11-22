@@ -21,7 +21,6 @@ from typing import Any
 
 import pytest
 from act_ext_testkit import (
-    ClockDrift,
     FaultScript,
     Kill,
     NodeConfig,
@@ -30,10 +29,10 @@ from act_ext_testkit import (
     TestCluster,
     TraceRecorder,
     assert_all_terminal,
-    assert_eventually,
     assert_lifecycle_valid,
     assert_no_duplicate_execution,
     generate_signing_key,
+    wait_until,
 )
 
 import actant
@@ -147,7 +146,7 @@ def test_concurrent_tasks_keep_lifecycle_invariants() -> None:
             assert results == [value * value for value in range(8)]
 
         task_ids = [handle.task_id for handle in handles]
-        assert_eventually(
+        wait_until(
             lambda: all(trace.terminal_state(task_id) is not None for task_id in task_ids),
             timeout_s=10,
             description="all task terminal events observed",
@@ -193,15 +192,14 @@ def test_dynamic_worker_join_is_routable() -> None:
 
 
 def test_chaos_script_then_cluster_recovers() -> None:
-    """混沌层：崩溃 + 心跳静默 + 时钟漂移后，集群仍能恢复执行任务。"""
+    """混沌层：崩溃 + 心跳静默后，集群仍能恢复执行任务。"""
     with _start_cluster("dogfood-chaos") as cluster:
         script = FaultScript(seed=7)
         script.add(Kill("w1", at_s=0.0))
         script.add(PauseHeartbeat("w0", 300, at_s=0.1))
-        script.add(ClockDrift("submit", 120, at_s=0.2))
         run = script.run(cluster, speed=1.0)
         applied = run.wait(timeout_s=10)
-        assert len(applied) == 3
+        assert len(applied) == 2
 
         cluster.wait_peer_lost("submit", "w1", timeout_s=15)
 
@@ -214,7 +212,7 @@ def test_chaos_script_then_cluster_recovers() -> None:
             assert handle.result(timeout=30) == 3
 
         snapshot = cluster.report.snapshot()
-        assert len(snapshot["faults"]) == 3
+        assert len(snapshot["faults"]) == 2
         assert all(fault["applied"] for fault in snapshot["faults"])
 
 
@@ -241,7 +239,7 @@ def test_performance_sampling_and_report_roundtrip(tmp_path: Path) -> None:
                     assert handle.result(timeout=30) == 10
 
         task_ids = [handle.task_id for handle in handles]
-        assert_eventually(
+        wait_until(
             lambda: all(trace.terminal_state(task_id) is not None for task_id in task_ids),
             timeout_s=10,
             description="all performance task terminal events observed",

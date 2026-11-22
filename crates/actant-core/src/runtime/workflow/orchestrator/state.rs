@@ -6,12 +6,12 @@
 
 use std::sync::Arc;
 
-use crate::common::{ActantConfig, NodeId};
+use crate::common::{ActantConfig, ActantError, NodeId, Result, WorkflowId};
 use crate::runtime::network::Transport;
 use crate::runtime::state::event_log::EventLog;
-use crate::runtime::state::{HybridLogicalClock, Store};
+use crate::runtime::state::Store;
 
-use super::types::OrchestratorState;
+use super::types::{OrchestratorState, SlotState, WorkflowSlot};
 
 pub struct Orchestrator {
     pub(crate) state: Arc<OrchestratorState>,
@@ -19,7 +19,6 @@ pub struct Orchestrator {
     pub(crate) store: Option<Store>,
     pub(crate) event_log: Option<Arc<dyn EventLog>>,
     pub(crate) node_id: Option<NodeId>,
-    pub(crate) hlc: Arc<HybridLogicalClock>,
     /// 网络传输层。`None` 时（如单元测试或无网络场景）超时监控仅标记工作流
     /// 失败，不取消任何在途任务；`Some` 时（生产运行时）超时监控对每个运行中
     /// 任务做**两件事**：
@@ -35,13 +34,11 @@ pub struct Orchestrator {
     ///
     /// [`Transport::inject_local_event`]: crate::runtime::network::Transport::inject_local_event
     pub(crate) network: Option<Arc<dyn Transport>>,
-}
-
-impl Orchestrator {
-    /// 故障注入：给编排器 HLC 施加时钟偏移（毫秒，可正可负），0 恢复正常。
-    pub fn inject_hlc_drift_ms(&self, ms: i64) {
-        self.hlc.inject_drift_ms(ms);
-    }
+    /// 本节点 endpoint addr 的懒缓存（`Some(addr)` 已解析；`None` 未解析或
+    /// 解析失败）。iroh endpoint 启动后地址不变；`task_definition` 在每任务
+    /// 热路径上读取，逐次 `listen_addresses()`（postcard 序列化 + HEXLOWER
+    /// 编码）是纯浪费。解析失败不缓存（网络就绪前失败属正常，成功后写入）。
+    pub(crate) origin_endpoint_cache: parking_lot::Mutex<Option<String>>,
 }
 
 impl Clone for Orchestrator {
@@ -52,8 +49,10 @@ impl Clone for Orchestrator {
             store: self.store.clone(),
             event_log: self.event_log.clone(),
             node_id: self.node_id.clone(),
-            hlc: self.hlc.clone(),
             network: self.network.clone(),
+            origin_endpoint_cache: parking_lot::Mutex::new(
+                self.origin_endpoint_cache.lock().clone(),
+            ),
         }
     }
 }
@@ -66,8 +65,8 @@ impl Orchestrator {
             store: None,
             event_log: None,
             node_id: None,
-            hlc: Arc::new(HybridLogicalClock::new()),
             network: None,
+            origin_endpoint_cache: parking_lot::Mutex::new(None),
         }
     }
 
@@ -76,19 +75,20 @@ impl Orchestrator {
         self
     }
 
+    /// 测试专用：注入 payload 签名密钥。
+    #[cfg(test)]
     pub fn with_signing_key(mut self, key: Vec<u8>) -> Self {
         self.config.payload_signing_key = key;
         self
     }
 
     pub fn with_config(mut self, config: ActantConfig) -> Self {
-        self.hlc = Arc::new(HybridLogicalClock::with_max_drift_ms(
-            config.network.hlc_max_drift_ms,
-        ));
         self.config = config;
         self
     }
 
+    /// 测试专用：注入持久化 Store（生产路径由 `recover` 构造）。
+    #[cfg(test)]
     pub fn with_store(mut self, store: Store) -> Self {
         self.store = Some(store);
         self
@@ -121,5 +121,48 @@ impl Orchestrator {
 impl Default for Orchestrator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Orchestrator {
+    /// 取得处于 `Ready` 的工作流 slot；缺失或占位符分别返回
+    /// `NotFound` / `InvalidState`。
+    ///
+    /// 九处业务入口共用同一守卫，避免「缺失」与「仍在加载」的判定口径
+    /// 各自漂移（加载态判定以本函数为唯一写法，不得用 `!= Ready` 等价
+    /// 形式另写）。
+    pub(super) fn ready_slot(
+        &self,
+        workflow_id: &WorkflowId,
+        action: &str,
+    ) -> Result<dashmap::mapref::one::Ref<'_, WorkflowId, WorkflowSlot>> {
+        let slot = self.state.slots.get(workflow_id).ok_or_else(|| {
+            ActantError::NotFound(format!("workflow {} not found", workflow_id.as_str()))
+        })?;
+        if slot.state != SlotState::Ready {
+            return Err(ActantError::InvalidState(format!(
+                "workflow {} is still loading (placeholder), cannot {action}",
+                workflow_id.as_str()
+            )));
+        }
+        Ok(slot)
+    }
+
+    /// [`Self::ready_slot`] 的可变版本。
+    pub(super) fn ready_slot_mut(
+        &self,
+        workflow_id: &WorkflowId,
+        action: &str,
+    ) -> Result<dashmap::mapref::one::RefMut<'_, WorkflowId, WorkflowSlot>> {
+        let slot = self.state.slots.get_mut(workflow_id).ok_or_else(|| {
+            ActantError::NotFound(format!("workflow {} not found", workflow_id.as_str()))
+        })?;
+        if slot.state != SlotState::Ready {
+            return Err(ActantError::InvalidState(format!(
+                "workflow {} is still loading (placeholder), cannot {action}",
+                workflow_id.as_str()
+            )));
+        }
+        Ok(slot)
     }
 }

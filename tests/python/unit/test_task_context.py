@@ -24,6 +24,18 @@ def test_task_context_cancel_sets_event() -> None:
     assert not ctx._cancel()  # 幂等
 
 
+def test_task_context_close_rejects_late_cancel_timer() -> None:
+    """任务已终态后到达的取消不得重启 force_after 定时器或执行清理钩子。"""
+    ctx = TaskContext("late-cancel")
+    calls: list[int] = []
+    ctx.on_cancel(lambda: calls.append(1))
+    ctx.close()
+
+    assert ctx._cancel(force_after=10) is False
+    assert ctx._force_timer is None
+    assert calls == []
+
+
 def test_task_context_raise_if_cancelled() -> None:
     ctx = TaskContext("t3")
     ctx._cancel()
@@ -37,6 +49,21 @@ def test_task_context_on_cancel_invoked_immediately_if_already_cancelled() -> No
     ctx._cancel()
     ctx.on_cancel(lambda: called.set())
     assert called.wait(timeout=0.5)
+
+
+def test_task_context_on_cancel_is_idempotent_per_callable() -> None:
+    """同一 callable 重复注册只应执行一次。"""
+    ctx = TaskContext("task-dedup")
+    calls: list[int] = []
+
+    def cleanup() -> None:
+        calls.append(1)
+
+    ctx.on_cancel(cleanup)
+    ctx.on_cancel(cleanup)
+    ctx._cancel()
+
+    assert calls == [1]
 
 
 def test_task_context_on_cancel_invoked_later() -> None:
@@ -69,6 +96,42 @@ def test_task_context_force_after_triggers_callback() -> None:
     ctx.on_cancel(lambda: called.set(), force_after=0.05)
     assert not called.is_set()
     assert called.wait(timeout=0.3)
+
+
+def test_cancel_holder_with_force_defers_callbacks_to_timer() -> None:
+    """Cancel 帧携带宽限时，不立即调用回调，由宽限定时器兜底。
+
+    父进程的 force timer 无法调用执行进程里注册的回调；宽限必须随帧下发，
+    由子进程上下文自己计时。
+    """
+    from actant._internal.tasks.worker import _CancelHolder
+
+    ctx = TaskContext("t8")
+    called = threading.Event()
+    ctx.on_cancel(lambda: called.set())
+    holder = _CancelHolder()
+    holder.set_current(threading.Event(), "t8")
+    holder.set_context(ctx)
+
+    holder.cancel("t8", 50)
+    assert not called.is_set(), "宽限未到不得提前清理"
+    assert called.wait(timeout=0.5)
+    ctx.close()
+
+
+def test_cancel_holder_without_force_cleans_up_immediately() -> None:
+    from actant._internal.tasks.worker import _CancelHolder
+
+    ctx = TaskContext("t9")
+    called = threading.Event()
+    ctx.on_cancel(lambda: called.set())
+    holder = _CancelHolder()
+    holder.set_current(threading.Event(), "t9")
+    holder.set_context(ctx)
+
+    holder.cancel("t9", 0)
+    assert called.wait(timeout=0.2)
+    ctx.close()
 
 
 def test_task_context_callbacks_are_sequential_and_swallow_exceptions() -> None:
@@ -104,15 +167,3 @@ def test_get_task_context_outside_scope_returns_none() -> None:
     from actant._internal.tasks.context import get_task_context
 
     assert get_task_context() is None
-
-
-def test_migrate_callbacks_to_copies_callbacks_and_cancel_state() -> None:
-    old = TaskContext("old")
-    new = TaskContext("new")
-    called = threading.Event()
-    old.on_cancel(lambda: called.set())
-    old._cancel()
-
-    old._migrate_callbacks_to(new)
-    assert called.wait(timeout=0.5)
-    assert new.is_cancelled()

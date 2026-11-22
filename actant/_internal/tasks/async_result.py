@@ -1,10 +1,10 @@
 """``AsyncResult``：任务结果句柄、并行等待原语与任务依赖解析。
 
-依赖 ``context``（TaskContext / TaskState）与 ``helpers``
-（``_suppress_pickle_errors``）。任务依赖解析（``_collect_dep_ids`` /
-``_resolve_args_with_deps``）与 ``gather`` 因紧耦合
+依赖 ``context``（TaskContext / TaskState）与 ``helpers``（回调调用策略）。
+任务依赖解析（``_collect_dep_ids`` / ``_resolve_args_with_deps``）与 ``gather`` 因紧耦合
 ``AsyncResult`` 的内部完成协议亦置于本模块，供 ``Task.submit`` /
-``submit_batch`` 使用。异步并行等待在 ``actant.aio.gather``。
+``submit_batch`` 使用。公开入口 ``actant.gather`` 按上下文自适应：同步上下文
+阻塞等待，async 上下文返回协程。
 
 完成 future 共享、侵入式回调链表与大结果 ``Ref`` 的形态见
 ``docs/guide/tasks.md`` 的「等待与回调」「大结果与 Ref」。
@@ -13,22 +13,23 @@
 from __future__ import annotations
 
 import asyncio
-import pickle
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import cloudpickle
 
-from actant._internal.runtime import _request_cancel, get_current_runtime
-from actant._internal.tasks.context import TaskContext, TaskState
-from actant._internal.tasks.helpers import (
-    _invoke_callback,
-    _invoke_callbacks,
-    _suppress_pickle_errors,
+from actant._internal.runtime import (
+    _request_cancel,
+    get_current_runtime,
+    use_runtime,
 )
+from actant._internal.state import RunState
+from actant._internal.tasks.context import TaskContext, TaskState
+from actant._internal.tasks.helpers import _invoke_callback, _invoke_callbacks
 from actant._internal.tasks.ref import Ref
+from actant._internal.tasks.walk import walk_args
 from actant.exceptions import (
     ActantError,
     ActantTimeoutError,
@@ -57,6 +58,22 @@ _TERMINAL_STATES = frozenset(("completed", "failed", "cancelled"))
 
 # `_finish` 的"未提供该字段"哨兵；用独立对象区分"显式传入 None"。
 _UNSET = object()
+
+
+def _decode_error_payload(task_id: str, payload: bytes) -> BaseException:
+    """把失败任务的错误载荷还原为异常对象。
+
+    解码失败（如执行节点有、提交方没有异常类所在模块，或载荷被截断）
+    必须退化为可解释的 :class:`ActantError`：``result()`` 与 ``exception()``
+    共用同一入口，保证「任务失败」不会被任一 API 误判为成功。
+    """
+    try:
+        exc = cloudpickle.loads(payload)
+    except Exception as e:  # 任何解码失败都必须转成可解释的失败
+        return ActantError(f"task {task_id!r} failed (error payload undecodable): {e}")
+    if not isinstance(exc, BaseException):
+        return ActantError(f"task {task_id!r} failed (error payload is not an exception)")
+    return exc
 
 
 class _CompletionFuture:
@@ -179,6 +196,17 @@ class AsyncResult:
         with self._lock:
             return self._state
 
+    def run_state(self) -> RunState:
+        """任务运行状态的统一只读视图（见 :class:`actant.tasks.RunState`）。
+
+        与 :attr:`state` 的差别：``RunState`` 额外带展示名与派发代数，任务与
+        流程共用同一视图类型。本方法不阻塞、不解码结果，可从任意线程调用。
+        """
+        with self._lock:
+            state = self._state
+            attempt = self._attempt
+        return RunState(state, state.capitalize(), attempt=attempt)
+
     @property
     def workflow_id(self) -> str:
         return self._workflow_id
@@ -192,9 +220,33 @@ class AsyncResult:
         """
         return self._silent
 
+    def _is_settled(self) -> bool:
+        """锁内读取句柄是否已进入终态（完成协议的唯一事实源）。"""
+        with self._lock:
+            return self._state in _TERMINAL_STATES
+
     def done(self) -> bool:
         """任务是否已完成（成功/失败/取消）。"""
-        return self._future.is_set()
+        # 先看 future 快路径，再以 _state 复核：_finish 在锁内置终态、
+        # 锁外才 set future，存在“终态已写、future 未 set”的窗口。
+        if self._future.is_set():
+            return True
+        return self._is_settled()
+
+    def _wait_settled(self, timeout: float | None) -> None:
+        """等待终态，超时抛 ``ActantTimeoutError``。
+
+        ``_set_*`` 在锁内置终态、锁外才 ``set`` future：``wait`` 失败可能
+        落在「终态已写、future 未 set」的窗口（``add_done_callback`` 为
+        同一竞态改用了 ``_state`` 判定）。这里以 ``_state`` 复核终态，
+        使两条等待路径共用同一事实源，消除 `result(timeout=0)` 的假超时。
+        """
+        if self._future.wait(timeout=timeout):
+            return
+        with self._lock:
+            settled = self._state in _TERMINAL_STATES
+        if not settled:
+            raise ActantTimeoutError(f"task {self.task_id!r} did not complete within {timeout}s")
 
     def result(self, timeout: float | None = None) -> Any:
         """阻塞等待任务结果。
@@ -211,22 +263,19 @@ class AsyncResult:
             ActantError: 任务执行失败（重新抛出序列化的异常）。
             TaskCancelledError: 任务被取消。
         """
-        if not self._future.wait(timeout=timeout):
-            raise ActantTimeoutError(f"task {self.task_id!r} did not complete within {timeout}s")
+        self._wait_settled(timeout)
         with self._lock:
             state = self._state
             error_payload = self._error_payload
             result = self._result
         if state == "cancelled":
             raise TaskCancelledError(f"task {self.task_id!r} was cancelled")
-        if error_payload:
-            try:
-                exc = cloudpickle.loads(error_payload)
-            except (pickle.UnpicklingError, ValueError, TypeError) as e:
-                raise ActantError(
-                    f"task {self.task_id!r} failed (error payload undecodable)"
-                ) from e
-            raise exc
+        # 失败判定以 state 为准，不以 error_payload 是否为空为准：载荷缺失
+        # （空字节 / 未来写入方漏传）时绝不能把失败读成成功并返回 None。
+        if state == "failed":
+            if error_payload:
+                raise _decode_error_payload(self.task_id, error_payload)
+            raise ActantError(f"task {self.task_id!r} failed without an error payload")
         # 单一访问路径：内部两态（对象缓存 / Ref）在此收敛。
         if isinstance(result, Ref):
             return result.result()
@@ -257,16 +306,17 @@ class AsyncResult:
             ActantTimeoutError: 等待超时。
             TaskCancelledError: 任务被取消。
         """
-        if not self._future.wait(timeout=timeout):
-            raise ActantTimeoutError(f"task {self.task_id!r} did not complete within {timeout}s")
+        self._wait_settled(timeout)
         with self._lock:
             error_payload = self._error_payload
             state = self._state
         if state == "cancelled":
             raise TaskCancelledError(f"task {self.task_id!r} was cancelled")
-        if error_payload:
-            with _suppress_pickle_errors():
-                return cast(BaseException, cloudpickle.loads(error_payload))
+        if state == "failed":
+            if error_payload:
+                return _decode_error_payload(self.task_id, error_payload)
+            # 与 result() 同源：失败状态不得因载荷缺失而返回 None（假成功）。
+            return ActantError(f"task {self.task_id!r} failed without an error payload")
         return None
 
     def cancel(
@@ -304,7 +354,7 @@ class AsyncResult:
             force_after=force_after,
         )
 
-    def _cancel_context(self, force_after: float | None) -> None:
+    def _cancel_context(self, force_after: float | None = None) -> None:
         """把取消信号置入协作上下文（无上下文时为空操作）。
 
         由 ``_request_cancel`` 调用：上下文属于句柄内部状态，取用与置位都留在
@@ -319,7 +369,12 @@ class AsyncResult:
         Returns:
             ``True`` 若任务在超时前完成，``False`` 若超时。
         """
-        return self._future.wait(timeout=timeout)
+        if self._is_settled():
+            return True
+        if self._future.wait(timeout=timeout):
+            return True
+        # 与 done() 同源：等待窗口内可能已写终态但 future 尚未 set。
+        return self._is_settled()
 
     def add_done_callback(self, fn: Callable[[AsyncResult], None]) -> None:
         """注册回调，任务完成（成功/失败/取消）后调用。
@@ -341,6 +396,36 @@ class AsyncResult:
             self,
             label=f"AsyncResult {self.task_id}: done callback {getattr(fn, '__name__', fn)!r}",
         )
+
+    def _remove_done_callback(self, fn: Callable[[AsyncResult], None]) -> None:
+        """注销一个尚未触发的完成回调（幂等）。
+
+        供 :func:`gather` 在超时后回收本轮注册的回调：不注销会让长期 parked
+        的 handle 在反复 ``gather(timeout=...)`` 下无界累积闭包。
+        """
+        with self._lock:
+            try:
+                self._callbacks.remove(fn)
+            except ValueError:
+                return
+
+    def _try_begin_cancel_event(self) -> bool:
+        """原子抢占取消事件的“一次性发布”资格。
+
+        取消帧有两条到达路径（Rust CANCELLED / COMPLETED 携带取消异常），
+        结果泵与重放线程也可能并发调用。标记必须在句柄锁内检查并置位，
+        否则两条路径会同时通过检查、重复上报 orchestrator 并重复发事件。
+        """
+        with self._lock:
+            if self._cancel_event_published:
+                return False
+            self._cancel_event_published = True
+            return True
+
+    def _reset_cancel_event(self) -> None:
+        """撤销一次性标记（仅用于 superseded：旧代取消不成立）。"""
+        with self._lock:
+            self._cancel_event_published = False
 
     # ------------------------------------------------------------------
     # 内部方法：由 Runtime._on_task_result 调用
@@ -389,6 +474,10 @@ class AsyncResult:
         # 在锁外触发 future.set()，使 Condition.notify_all 与 callback 链
         # 在不持有 self._lock 的状态下执行（避免回调内调用 result() 死锁）。
         self._future.set()
+        # 终态后协作上下文不再有意义：取消 force_after 定时器，避免任务完成后
+        # 定时器仍触发并打出误导性的 "force_after reached" 告警。
+        if self._context is not None:
+            self._context.close()
         _invoke_callbacks(
             callbacks,
             self,
@@ -435,7 +524,13 @@ class AsyncResult:
         if isinstance(error_payload_or_msg, bytes):
             payload = error_payload_or_msg
         elif isinstance(error_payload_or_msg, BaseException):
-            payload = cloudpickle.dumps(error_payload_or_msg)
+            try:
+                payload = cloudpickle.dumps(error_payload_or_msg)
+            except Exception:
+                # 非 picklable / 自定义 __reduce__ 非确定的异常对象：退化为
+                # 文本重建的 ActantError（保证可序列化）。此函数运行在结果
+                # 泵回调线程，逃逸异常会让该结果被丢弃、句柄永久 pending。
+                payload = cloudpickle.dumps(ActantError(str(error_payload_or_msg)))
         else:
             payload = cloudpickle.dumps(ActantError(error_payload_or_msg))
         return self._finish("failed", error_payload=payload)
@@ -469,15 +564,34 @@ class AsyncResult:
                 aio_future.set_exception(exc)
             return aio_future
 
+        # 完成回调在 Rust 结果泵线程执行，该线程没有 Runtime 上下文；
+        # 大结果（Ref）的 `result()` 需要 Runtime 才能经 ValueStore 拉取，
+        # 故在注册时捕获当前 Runtime，并在回调线程内重建上下文。
+        runtime = get_current_runtime()
+
+        def _resolve() -> Any:
+            if runtime is None:
+                return self.result(timeout=0)
+            with use_runtime(runtime):
+                return self.result(timeout=0)
+
         def _on_done(_handle: AsyncResult) -> None:
             try:
-                value = self.result(timeout=0)
+                value = _resolve()
             except BaseException as exc:
                 loop.call_soon_threadsafe(_set_aio_result, aio_future, None, exc)
             else:
                 loop.call_soon_threadsafe(_set_aio_result, aio_future, value, None)
 
         self.add_done_callback(_on_done)
+
+        def _release(_future: Any) -> None:
+            # aio future 已终结（完成 / 异常 / 调用方取消）：注销句柄回调。
+            # 否则 ``gather(timeout=...)`` 反复超时后，长期 parked 的 handle
+            # 上会不断累积桥接闭包（与同步 gather 的超时回收同源）。
+            self._remove_done_callback(_on_done)
+
+        aio_future.add_done_callback(_release)
         return aio_future
 
     def __await__(self) -> Any:
@@ -526,10 +640,11 @@ def _collect_dep_ids(value: Any, seen: set[str], ids: list[str]) -> Any:
     两态判定必须先等终态：``Ref`` 只在结果抵达回调（``_set_result_ref``）中
     才存在。flow 内是**增量提交**的——下游 ``submit`` 通常早于上游完成，此时
     ``ref()`` 恒为 ``None``，若直接落 ``result()`` 会把大值整体反序列化进
-    提交方并触发 ``_degrade_large_values`` 二次落 blob，等于把大值钉在提交方
-    内存里。
+    提交方，等于把大值钉在提交方内存里。
     """
-    if isinstance(value, AsyncResult):
+    def _resolve(value: Any) -> Any:
+        if not isinstance(value, AsyncResult):
+            return value
         if value.task_id not in seen:
             seen.add(value.task_id)
             ids.append(value.task_id)
@@ -538,13 +653,8 @@ def _collect_dep_ids(value: Any, seen: set[str], ids: list[str]) -> Any:
         if ref is not None:
             return ref
         return value.result()
-    if isinstance(value, list):
-        return [_collect_dep_ids(v, seen, ids) for v in value]
-    if isinstance(value, tuple):
-        return tuple(_collect_dep_ids(v, seen, ids) for v in value)
-    if isinstance(value, dict):
-        return {k: _collect_dep_ids(v, seen, ids) for k, v in value.items()}
-    return value
+
+    return walk_args(value, _resolve)
 
 
 def _resolve_args_with_deps(
@@ -608,12 +718,27 @@ class BatchProgress:
         )
 
 
+def _validate_handles(handles: tuple[AsyncResult, ...], *, verb: str) -> None:
+    """同步 / 异步 ``gather`` 共用的入参校验。"""
+    if not handles:
+        raise ValueError(f"{verb}() requires at least one AsyncResult")
+    for i, handle in enumerate(handles):
+        if not isinstance(handle, AsyncResult):
+            raise TypeError(
+                f"{verb}: handles[{i}] must be an AsyncResult, "
+                f"got {type(handle).__name__}"
+            )
+
+
 def gather(
     *handles: AsyncResult,
     timeout: float | None = None,
     return_exceptions: bool = False,
 ) -> list[Any]:
     """并行等待多个 ``AsyncResult`` 完成，返回结果列表。
+
+    这是**同步实现**；公开入口 ``actant.gather`` 由 ``context_dual`` 装配：
+    同步上下文阻塞等待，async 上下文返回协程（异步实现见 :func:`gather_async`）。
 
     与 ``asyncio.gather`` / ``ray.get`` 语义一致：所有任务并行执行，
     等待全部完成后返回结果。与顺序 ``result()`` 不同，``gather`` 等待的是
@@ -630,14 +755,17 @@ def gather(
         *handles: 一个或多个 ``AsyncResult``。
         timeout: 整体最大等待秒数，``None`` 表示无限等待。超时抛 ``ActantTimeoutError``。
         return_exceptions: ``True`` 时，失败任务的结果为异常对象而非抛出；
-            ``False``（默认）时，任一任务失败立即抛出该异常（其他任务不受影响）。
+            ``False``（默认）时，**全部任务完成后**抛首个失败的异常——已失败的
+            结果不会提前暴露，慢任务会拖住整个调用（与 asyncio.gather 的
+            ``return_exceptions=False`` 语义一致）。
 
     Returns:
         结果列表，顺序与输入 ``handles`` 一致。
 
     Raises:
         ActantTimeoutError: 等待超时。
-        ActantError: 任一任务失败（``return_exceptions=False`` 时）。
+        ActantError: 任一任务失败（``return_exceptions=False`` 时，在全部
+            任务完成后抛出）。
         ValueError: 无 handles。
 
     用法::
@@ -651,8 +779,7 @@ def gather(
     Rust 调用投递全部任务（省去 N 次 Python→Rust 边界），``gather`` 并行等待
     全部完成——即高吞吐基准验证的最优路径（``submit_batch(…); gather(*handles)``）。
     """
-    if not handles:
-        raise ValueError("gather() requires at least one AsyncResult")
+    _validate_handles(handles, verb="gather")
 
     # Fast path: 若所有 handle 已完成，跳过共享 event 设置。
     pending = [h for h in handles if not h.done()]
@@ -671,16 +798,28 @@ def gather(
             if last:
                 shared_event.set()
 
+        def _callback(_handle: AsyncResult) -> None:
+            _on_done()
+
+        registered: list[tuple[AsyncResult, Callable[[AsyncResult], None]]] = []
         for h in pending:
             # 复用 handle 的完成回调链；回调本身轻量（仅原子递减 + 条件 set），
             # 不阻塞 handle 完成路径。
-            h.add_done_callback(lambda _h: _on_done())
+            h.add_done_callback(_callback)
+            registered.append((h, _callback))
 
         # 主线程等待：所有 handle 完成或超时。
         # 共享 event 仅在最慢 handle 完成时被 set，因此 wait() 实际等待时长
         # 等于 max(handle_i 完成时间)，而非 sum。
         _raise_if_blocking_in_loop()
-        if not shared_event.wait(timeout=timeout):
+        try:
+            completed = shared_event.wait(timeout=timeout)
+        finally:
+            # 超时/异常退出时注销本轮回调；已完成的 handle 回调列表已清空，
+            # 注销为 no-op。
+            for h, callback in registered:
+                h._remove_done_callback(callback)
+        if not completed:
             raise ActantTimeoutError(
                 f"gather: at least one handle did not complete within {timeout}s"
             )
@@ -707,4 +846,52 @@ def gather(
     return results
 
 
-__all__ = ["AsyncResult", "BatchProgress", "gather"]
+async def gather_async(
+    *handles: AsyncResult,
+    timeout: float | None = None,
+    return_exceptions: bool = False,
+) -> list[Any]:
+    """异步并行等待多个 ``AsyncResult`` 完成。
+
+    与同步 :func:`gather` 语义一致，但等待经 :meth:`AsyncResult._bridge_to_loop`
+    的完成回调直通 event loop，不阻塞线程。结果提取复用同步 :func:`gather`
+    （此时全部 handle 已终态，其 fast path 不会阻塞）。
+
+    Args:
+        *handles: 一个或多个 ``AsyncResult``。
+        timeout: 整体最大等待秒数，``None`` 表示无限等待。
+        return_exceptions: ``True`` 时失败任务的结果为异常对象而非抛出。
+
+    Raises:
+        ActantTimeoutError: 等待超时。
+        ActantError: 任一任务失败（``return_exceptions=False`` 时）。
+        ValueError: 无 handles。
+        TypeError: 某个 handle 不是 ``AsyncResult``。
+    """
+    _validate_handles(handles, verb="gather")
+    loop = asyncio.get_running_loop()
+    if all(h.done() for h in handles):
+        return gather(*handles, timeout=0, return_exceptions=return_exceptions)
+
+    futures = [h._bridge_to_loop(loop) for h in handles]
+    try:
+        _, pending = await asyncio.wait(futures, timeout=timeout)
+    finally:
+        # 调用方取消/超时退出时同样释放桥接引用；迟到完成由 _set_aio_result
+        # 处理为 no-op。已完成桥接 future 上未取回的异常在此消费（含全部退出
+        # 路径），避免 GC 的 "never retrieved" 告警；真实失败语义由下方
+        # gather(timeout=0) 统一抛出。
+        for f in futures:
+            if f.done():
+                if not f.cancelled():
+                    f.exception()
+            else:
+                f.cancel()
+    if pending:
+        raise ActantTimeoutError(
+            f"gather: at least one handle did not complete within {timeout}s"
+        )
+    return gather(*handles, timeout=0, return_exceptions=return_exceptions)
+
+
+__all__ = ["AsyncResult", "BatchProgress", "gather", "gather_async"]

@@ -9,10 +9,10 @@
 ## 从源码构建
 
 ```bash
-git clone https://github.com/actant/actant.git
+git clone https://github.com/krita-frag/actant.git
 cd actant
 uv sync
-uv run maturin develop
+uv run maturin develop --features test-support
 ```
 
 验证安装：
@@ -47,7 +47,7 @@ uv pip install --no-binary actant-engine actant-engine
 
 ## 构建产物说明
 
-`maturin develop` 会编译 Rust workspace 并安装 Python 包。模块名为 `actant.actant`，由 PyO3 生成；纯 Python 层位于 `actant/`。
+`maturin develop` 会编译 Rust workspace 并安装 Python 包；`--features test-support` 打开故障注入钩子（仅测试需要，发布构建不带）。模块名为 `actant.actant`，由 PyO3 生成；纯 Python 层位于 `actant/`。
 
 ## 文档站点
 

@@ -71,6 +71,86 @@ fn failover_validate_rejects_zero_check_interval() {
     assert!(format!("{err}").contains("lease_expiry_check_interval_secs"));
 }
 
+#[test]
+fn failover_validate_rejects_check_interval_over_half_lease() {
+    // 默认 lease_duration_ms=16000，上限为 8000ms；9s 超出半租期约束。
+    let cfg = FailoverConfig {
+        lease_expiry_check_interval_secs: 9,
+        ..FailoverConfig::default()
+    };
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn failover_validate_accepts_check_interval_at_half_lease_boundary() {
+    // 整除边界：lease=16000ms 时 8s * 1000 == 8000ms == lease / 2，恰好合法。
+    let cfg = FailoverConfig {
+        lease_expiry_check_interval_secs: 8,
+        ..FailoverConfig::default()
+    };
+    assert!(cfg.validate().is_ok());
+}
+
+/// 回归测试：校验曾以 `secs * 1000 > lease_ms / 2` 实现，u64 溢出在 debug
+/// 构建下 panic、release 构建下回绕后静默绕过校验。极大 sec 值必须被拒绝
+/// 而非 panic 或放行。
+#[test]
+fn failover_validate_rejects_overflowing_check_interval() {
+    let cfg = FailoverConfig {
+        lease_expiry_check_interval_secs: u64::MAX,
+        ..FailoverConfig::default()
+    };
+    assert!(cfg.validate().is_err());
+}
+
+fn assert_zero_rejected(mutate: impl FnOnce(&mut ActantConfig), field: &str) {
+    let mut cfg = ActantConfig::default();
+    mutate(&mut cfg);
+    let err = cfg.validate().unwrap_err();
+    assert!(
+        format!("{err}").contains(field),
+        "expected error mentioning {field}, got: {err}"
+    );
+}
+
+/// 零值容量/间隔会在运行期触发 tokio channel/interval 的 panic，必须在
+/// 启动期被 validate 拒绝。
+///
+/// `worker.max_concurrent_tasks = 0` 不在此列：它是 submit-only 节点的
+/// 合法配置（见 Worker 派发闸）。
+#[test]
+fn validate_rejects_zero_capacities_and_intervals() {
+    assert_zero_rejected(
+        |c| c.worker.num_worker_processes = 0,
+        "worker.num_worker_processes",
+    );
+    assert_zero_rejected(|c| c.actor.mailbox_capacity = 0, "actor.mailbox_capacity");
+    assert_zero_rejected(
+        |c| c.network.event_channel_capacity = 0,
+        "network.event_channel_capacity",
+    );
+    assert_zero_rejected(
+        |c| c.worker.pending_result_channel_capacity = 0,
+        "worker.pending_result_channel_capacity",
+    );
+    assert_zero_rejected(
+        |c| c.network.max_message_size = 0,
+        "network.max_message_size",
+    );
+    assert_zero_rejected(
+        |c| c.workflow.state_poll_interval_ms = 0,
+        "workflow.state_poll_interval_ms",
+    );
+    assert_zero_rejected(
+        |c| c.workflow.persist_flush_interval_ms = 0,
+        "workflow.persist_flush_interval_ms",
+    );
+    assert_zero_rejected(
+        |c| c.gossip.heads_broadcast_interval_ms = 0,
+        "gossip.heads_broadcast_interval_ms",
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 配置字段读取点门禁
 //

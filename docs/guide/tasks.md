@@ -33,7 +33,8 @@ value = handle.result()             # 阻塞等待
 - `state` / `done()`
 - `ref()`：大结果的内容寻址引用
 
-`gather(...)` / `await aio.gather(...)` 用于并行等待一组任务。
+`gather(...)` 用于并行等待一组任务：同步上下文直接返回结果，async 上下文
+返回协程供 `await`。
 
 ### 等待与回调
 

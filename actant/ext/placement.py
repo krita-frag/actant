@@ -38,8 +38,9 @@ def bind_placement_policy(
 
         rt = Runtime(route_policy=bind_placement_policy(my_policy))
 
-    返回的 callable 只做类型转换；不做重试、不捕获策略异常，也不保证被调用
-    （Rust 热路径拿不到 GIL 时会回退内置策略）。
+    返回的 callable 只做类型转换；不做重试、不捕获策略异常，也不保证被调用。
+    Rust 热路径拿不到 GIL 时返回 ``Defer``（不静默替换用户意图）；只有策略
+    抛异常或返回非法值时才回退内置策略。
     """
 
     if not callable(policy):

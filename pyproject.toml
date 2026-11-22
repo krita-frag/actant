@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "actant-engine"
-version = "0.4.0"
+version = "0.5.0"
 description = "基于 Actor 模型的跨平台通用分布式任务编排引擎"
 readme = "README.md"
 authors = [{ name = "Actant Team" }]
@@ -166,17 +166,13 @@ ignore_missing_imports = true
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
-    "pytest-benchmark>=5.2.3",
     "pytest-xdist>=3.5",
-    "pytest-forked>=1.6.0",
     "pytest-timeout>=2.3",
     "pytest-cov>=4.1",
     "coverage[toml]>=7.4",
     "maturin>=1.14.1",
     "ruff>=0.15.18",
     "mypy>=1.10",
-    "memory-profiler>=0.61.0",
-    "objgraph>=3.6.2",
 ]
 docs = [
     "mkdocs-material>=9.5",

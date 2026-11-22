@@ -2,6 +2,7 @@
 //! Compiled via `#[path]` attribute — retains `super::` access to private items.
 
 use super::*;
+use crate::common::wire::WireEnvelope;
 use crate::common::{NodeHeartbeat, NodeId, StoreConfig, SyncMode, WorkflowId};
 use crate::runtime::actor::ActorSystem;
 use crate::runtime::state::LmdbStore;
@@ -13,11 +14,13 @@ fn make_fm(node_id: &str) -> FailoverManager {
         Arc::new(MockTransport::new(node_id));
     let actor_system = Arc::new(ActorSystem::new());
     let wf_id = ActorId::workflow(&NodeId::from(node_id.to_string()));
-    FailoverManager::new(
+    FailoverManager::with_config(
         NodeId::from(node_id.to_string()),
         network,
         actor_system,
         wf_id,
+        FailoverConfig::default(),
+        None,
     )
 }
 
@@ -28,6 +31,7 @@ fn hb(node_id: &str, ts_ms: u64) -> NodeHeartbeat {
 /// 携带活跃 workflow 清单的心跳：接管时孤儿清单的来源。
 fn hb_with(node_id: &str, ts_ms: u64, workflows: &[&str]) -> NodeHeartbeat {
     NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: BTreeMap::new(),
         available_quotas: BTreeMap::new(),
@@ -65,14 +69,16 @@ fn route_candidates_caches_per_version_and_tracks_peer_changes() {
         "unchanged peers must reuse snapshot"
     );
 
-    // 容量更新使缓存失效。
-    fm.update_peer_capacity(NodeId::from("node-B".to_string()), 1, 8);
+    // 容量更新（随心跳到达）使缓存失效。
+    let mut refreshed = hb("node-B", 1_000);
+    refreshed.available_slots = 1;
+    fm.handle_heartbeat(&refreshed);
     let updated = fm.route_candidates();
     assert_eq!(updated[0].available_slots, 1);
     assert!(!Arc::ptr_eq(&after, &updated));
 
-    // 移除成员后重建为空。
-    fm.remove_peer(&NodeId::from("node-B".to_string()));
+    // 移除成员（生产故障注入路径同样清空 peer 视图）后重建为空。
+    fm.block_peer(&NodeId::from("node-B".to_string()));
     assert!(fm.route_candidates().is_empty());
 }
 
@@ -104,10 +110,23 @@ fn heartbeat_keepalive_refreshes_route_candidate_freshness() {
 
 #[test]
 fn getters_return_configured_values() {
-    let fm = make_fm("node-A")
-        .with_heartbeat_interval(1234)
-        .with_capacity(3, 10);
-    assert_eq!(fm.heartbeat_interval_ms(), 1234);
+    let network: Arc<dyn crate::runtime::network::Transport> =
+        Arc::new(MockTransport::new("node-A"));
+    let actor_system = Arc::new(ActorSystem::new());
+    let wf_id = ActorId::workflow(&NodeId::from("node-A".to_string()));
+    let fm = FailoverManager::with_config(
+        NodeId::from("node-A".to_string()),
+        network,
+        actor_system,
+        wf_id,
+        FailoverConfig {
+            heartbeat_interval_ms: 1234,
+            ..Default::default()
+        },
+        None,
+    )
+    .with_role(crate::common::NodeRole::Both);
+    fm.update_local_capacity(3, 10);
     assert_eq!(
         fm.failure_timeout_ms(),
         FailoverConfig::default().failure_timeout_ms
@@ -159,11 +178,13 @@ fn with_node_metadata_advertises_labels_and_platform() {
     let wf_id = ActorId::workflow(&NodeId::from("node-meta".to_string()));
     let mut labels = BTreeMap::new();
     labels.insert("role".to_string(), "worker".to_string());
-    let fm = FailoverManager::new(
+    let fm = FailoverManager::with_config(
         NodeId::from("node-meta".to_string()),
         network,
         actor_system,
         wf_id,
+        FailoverConfig::default(),
+        None,
     )
     .with_node_metadata(Some(PlatformInfo::detect()), labels);
 
@@ -183,11 +204,13 @@ fn with_node_metadata_drops_oversized_labels() {
     let wf_id = ActorId::workflow(&NodeId::from("node-big".to_string()));
     let mut labels = BTreeMap::new();
     labels.insert("big".to_string(), "x".repeat(8192));
-    let fm = FailoverManager::new(
+    let fm = FailoverManager::with_config(
         NodeId::from("node-big".to_string()),
         network,
         actor_system,
         wf_id,
+        FailoverConfig::default(),
+        None,
     )
     .with_node_metadata(None, labels);
 
@@ -210,11 +233,13 @@ fn make_fm_with_identity(
         Arc::new(MockTransport::new(node_id));
     let actor_system = Arc::new(ActorSystem::new());
     let wf_id = ActorId::workflow(&NodeId::from(node_id.to_string()));
-    FailoverManager::new(
+    FailoverManager::with_config(
         NodeId::from(node_id.to_string()),
         network,
         actor_system,
         wf_id,
+        FailoverConfig::default(),
+        None,
     )
     .with_identity(key, require_signed, allowlist)
 }
@@ -230,6 +255,7 @@ fn signed_hb(key: &iroh::SecretKey, ts_ms: u64) -> NodeHeartbeat {
     let mut hb = hb(key.public().to_string().as_str(), ts_ms);
     hb.endpoint_addr = Some(endpoint_addr);
     let unsigned = NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         ..hb.clone()
     };
@@ -291,6 +317,20 @@ fn stale_signed_heartbeat_rejected_replay_defense() {
     // 新鲜时间戳的同一密钥签名照常接受。
     fm.handle_heartbeat(&signed_hb(&key, crate::common::epoch_millis()));
     assert_eq!(fm.get_peer_infos().len(), 1);
+}
+
+#[test]
+fn future_signed_heartbeat_rejected_replay_defense() {
+    // 合法签名但时间戳远在未来：若不拒绝，同一份签名心跳可被无限重放，
+    // 每次都刷新本地 `last_heartbeat_ms`，把死亡节点永久留在 peer 视图中。
+    let key = iroh::SecretKey::generate();
+    let fm = make_fm_with_identity("node-A", None, true, Vec::new());
+    let future_ts = crate::common::epoch_millis().saturating_add(10_000_000);
+    fm.handle_heartbeat(&signed_hb(&key, future_ts));
+    assert!(
+        fm.get_peer_infos().is_empty(),
+        "future-dated signed heartbeat must be rejected (replay bypass)"
+    );
 }
 
 #[test]
@@ -408,16 +448,6 @@ fn handle_heartbeat_updates_existing_peer() {
 }
 
 #[test]
-fn remove_peer_drops_entry() {
-    let fm = make_fm("node-A");
-    fm.handle_heartbeat(&hb("node-B", crate::common::epoch_millis()));
-    fm.remove_peer(&NodeId::from("node-B".to_string()));
-    assert!(!fm
-        .get_peer_infos()
-        .contains_key(&NodeId::from("node-B".to_string())));
-}
-
-#[test]
 fn expire_stale_peers_removes_only_timed_out() {
     // last_heartbeat_ms 由接收方本地时钟记录，无法用伪造的旧时间戳构造失联；
     // 使用短超时（failure_timeout_ms=5ms）配置并真实等待。
@@ -450,30 +480,24 @@ fn expire_stale_peers_skips_zero_heartbeat() {
 }
 
 #[test]
-fn update_local_capacity_reflected_in_get_peer_capacities() {
+fn update_local_capacity_does_not_touch_peer_table() {
     let fm = make_fm("node-A");
     fm.update_local_capacity(7, 16);
     // 本节点容量不进入 peer 表（仅 peer 容量才进），但 send_heartbeat 会读取。
     // 这里仅验证 update 不 panic 且 peer 表为空。
-    assert!(fm.get_peer_capacities().is_empty());
+    assert!(fm.get_peer_infos().is_empty());
 }
 
 #[test]
-fn update_peer_capacity_modifies_existing_peer() {
+fn heartbeat_updates_peer_capacity() {
     let fm = make_fm("node-A");
-    fm.handle_heartbeat(&hb("node-B", crate::common::epoch_millis()));
-    fm.update_peer_capacity(NodeId::from("node-B".to_string()), 2, 5);
-    let caps = fm.get_peer_capacities();
-    let b_cap = &caps[&NodeId::from("node-B".to_string())];
-    assert_eq!(b_cap.0, 2);
-    assert_eq!(b_cap.1, 5);
-}
-
-#[test]
-fn update_peer_capacity_ignores_unknown_peer() {
-    let fm = make_fm("node-A");
-    fm.update_peer_capacity(NodeId::from("node-X".to_string()), 1, 2);
-    assert!(fm.get_peer_capacities().is_empty());
+    let mut heartbeat = hb("node-B", crate::common::epoch_millis());
+    heartbeat.available_slots = 2;
+    heartbeat.max_slots = 5;
+    fm.handle_heartbeat(&heartbeat);
+    let peer = &fm.get_peer_infos()[&NodeId::from("node-B".to_string())];
+    assert_eq!(peer.available_slots, 2);
+    assert_eq!(peer.max_slots, 5);
 }
 
 #[test]
@@ -535,20 +559,14 @@ fn handle_claim_remote_node_records_lease_and_skips_removal_on_actor_error() {
     );
 }
 
-#[test]
-fn with_capacity_sets_atomic_counters() {
-    let fm = make_fm("node-A").with_capacity(5, 12);
-    // 通过 update_peer_capacity 间接验证 atomic 可用性（不 panic）。
-    fm.update_local_capacity(0, 0);
-}
-
 // ───────────────────────── send_heartbeat ─────────────────────────
 
 #[tokio::test]
 async fn send_heartbeat_does_not_require_workflow_actor() {
     // 心跳要上报活跃 workflow 清单，但查询失败不得让心跳停摆：
     // 没有 actor system 时降级为"清单缺失"，广播照常成功。
-    let fm = make_fm("node-A").with_capacity(3, 10);
+    let fm = make_fm("node-A");
+    fm.update_local_capacity(3, 10);
     fm.send_heartbeat()
         .await
         .expect("heartbeat must not depend on workflow actor");
@@ -557,7 +575,8 @@ async fn send_heartbeat_does_not_require_workflow_actor() {
 #[tokio::test]
 async fn send_heartbeat_with_zero_capacity_succeeds() {
     // 零容量是合法的 drain 状态：心跳照常广播，供对端路由时排除本节点。
-    let fm = make_fm("node-A").with_capacity(0, 0);
+    let fm = make_fm("node-A");
+    fm.update_local_capacity(0, 0);
     fm.send_heartbeat()
         .await
         .expect("zero capacity is a valid state");
@@ -610,24 +629,6 @@ async fn detect_and_claim_failed_nodes_skips_peer_without_leases() {
     fm.handle_heartbeat(&hb("node-C", now.saturating_sub(timeout + 10000)));
     fm.detect_and_claim_failed_nodes().await;
     assert!(fm.active_leases().is_empty());
-}
-
-// ───────────────────────── get_peer_capacities ─────────────────────────
-
-#[test]
-fn get_peer_capacities_returns_endpoint_addr() {
-    let fm = make_fm("node-A");
-    fm.handle_heartbeat(&hb("node-B", crate::common::epoch_millis()));
-    let caps = fm.get_peer_capacities();
-    let b_cap = &caps[&NodeId::from("node-B".to_string())];
-    // endpoint_addr 应为 Some("peer-node-B")
-    assert_eq!(b_cap.2, Some("peer-node-B".to_string()));
-}
-
-#[test]
-fn get_peer_capacities_empty_initially() {
-    let fm = make_fm("node-A");
-    assert!(fm.get_peer_capacities().is_empty());
 }
 
 // ───────────────────────── set_scheduler ─────────────────────────
@@ -709,55 +710,6 @@ fn update_local_capacity_max_values() {
     // 无 panic 即可
 }
 
-// ───────────────────────── update_peer_capacity ─────────────────────────
-
-#[test]
-fn update_peer_capacity_zero_values() {
-    let fm = make_fm("node-A");
-    fm.handle_heartbeat(&hb("node-B", crate::common::epoch_millis()));
-    fm.update_peer_capacity(NodeId::from("node-B".to_string()), 0, 0);
-    let caps = fm.get_peer_capacities();
-    let b_cap = &caps[&NodeId::from("node-B".to_string())];
-    assert_eq!(b_cap.0, 0);
-    assert_eq!(b_cap.1, 0);
-}
-
-// ───────────────────────── with_heartbeat_interval ─────────────────────────
-
-#[test]
-fn with_heartbeat_interval_zero() {
-    let fm = make_fm("node-A").with_heartbeat_interval(0);
-    assert_eq!(fm.heartbeat_interval_ms(), 0);
-}
-
-#[test]
-fn with_heartbeat_interval_large() {
-    let fm = make_fm("node-A").with_heartbeat_interval(u64::MAX);
-    assert_eq!(fm.heartbeat_interval_ms(), u64::MAX);
-}
-
-// ───────────────────────── remove_peer ─────────────────────────
-
-#[test]
-fn remove_peer_unknown_does_not_panic() {
-    let fm = make_fm("node-A");
-    fm.remove_peer(&NodeId::from("nonexistent".to_string()));
-    // 无 panic 即可
-}
-
-#[test]
-fn remove_peer_only_removes_specified() {
-    let fm = make_fm("node-A");
-    let now = crate::common::epoch_millis();
-    fm.handle_heartbeat(&hb("node-B", now));
-    fm.handle_heartbeat(&hb("node-C", now));
-
-    fm.remove_peer(&NodeId::from("node-B".to_string()));
-    let infos = fm.get_peer_infos();
-    assert!(!infos.contains_key(&NodeId::from("node-B".to_string())));
-    assert!(infos.contains_key(&NodeId::from("node-C".to_string())));
-}
-
 // ───────────────────────── active_leases ─────────────────────────
 
 #[tokio::test]
@@ -785,7 +737,6 @@ async fn active_leases_returns_correct_format() {
 #[tokio::test]
 async fn worker_role_never_claims_workflows() {
     let fm = make_fm("node-A").with_role(crate::common::NodeRole::Worker);
-    assert_eq!(fm.role(), crate::common::NodeRole::Worker);
 
     // 直接 claim 是 no-op（不落 lease，也不要求 actor system）。
     let wf = WorkflowId("wf-worker-claim".to_string());
@@ -986,8 +937,10 @@ async fn signed_claim_with_tampered_payload_is_rejected() {
 fn peer_info_preserves_all_fields() {
     let fm = make_fm("node-A");
     let now = crate::common::epoch_millis();
-    fm.handle_heartbeat(&hb("node-B", now));
-    fm.update_peer_capacity(NodeId::from("node-B".to_string()), 6, 12);
+    let mut heartbeat = hb("node-B", now);
+    heartbeat.available_slots = 6;
+    heartbeat.max_slots = 12;
+    fm.handle_heartbeat(&heartbeat);
 
     let infos = fm.get_peer_infos();
     let peer = &infos[&NodeId::from("node-B".to_string())];
@@ -1071,11 +1024,13 @@ async fn make_fm_with_stub_actor(node_id: &str) -> FailoverManager {
         .spawn(wf_id.clone(), StubWorkflowActor)
         .await
         .unwrap();
-    FailoverManager::new(
+    FailoverManager::with_config(
         NodeId::from(node_id.to_string()),
         network,
         actor_system,
         wf_id,
+        FailoverConfig::default(),
+        None,
     )
 }
 
@@ -1183,16 +1138,15 @@ impl Scheduler for RecordingScheduler {
         Ok(())
     }
 
-    async fn dequeue(&self) -> Option<crate::common::TaskDefinition> {
-        None
+    async fn try_dequeue(&self) -> crate::common::Result<Option<crate::common::TaskDefinition>> {
+        Ok(None)
     }
 
-    async fn try_dequeue(&self) -> Option<crate::common::TaskDefinition> {
-        None
-    }
-
-    async fn dequeue_batch(&self, _limit: usize) -> Vec<crate::common::TaskDefinition> {
-        Vec::new()
+    async fn dequeue_batch(
+        &self,
+        _limit: usize,
+    ) -> crate::common::Result<Vec<crate::common::TaskDefinition>> {
+        Ok(Vec::new())
     }
 
     async fn remove_workflow_tasks(&self, workflow_id: &crate::common::WorkflowId) -> usize {
@@ -1239,6 +1193,41 @@ async fn detect_and_claim_failed_nodes_claims_orphaned_workflows() {
     );
 }
 
+/// 心跳窗口外的孤儿：工作流在死者的两次心跳之间提交，死者的活跃清单里从来
+/// 没有出现过它，但幸存节点已经经 heads 发现并落地了状态副本。
+///
+/// 只认心跳清单时，这类工作流没有任何接管入口：租约不存在（origin 从不
+/// claim）、心跳不声明，孤儿判定恒假，任务永久停在 Pending。副本来源表
+/// （"这份状态是从谁那里取来的"）是与心跳无关的独立判据。
+#[tokio::test]
+async fn detect_and_claim_uses_replica_origin_when_heartbeat_list_is_empty() {
+    let origins: crate::runtime::workflow::gossip::ReplicaOrigins =
+        Arc::new(dashmap::DashMap::new());
+    let fm = make_fm_with_short_lease("node-A")
+        .await
+        .with_replica_origins(origins.clone());
+    let wf = WorkflowId("wf-replica".to_string());
+    let dead = NodeId::from("node-B".to_string());
+    origins.insert(wf.clone(), dead.clone());
+
+    // 死者的心跳声明了零个活跃工作流（提交发生在两次心跳之间），随后失联。
+    register_and_age_peer(&fm, "node-B", &[]).await;
+
+    fm.detect_and_claim_failed_nodes().await;
+
+    let leases = fm.active_leases();
+    assert!(
+        leases
+            .iter()
+            .any(|(w, n, _, _)| w == "wf-replica" && n == "node-A"),
+        "副本来源必须让幸存节点接管死者从未上报的工作流: {leases:?}"
+    );
+    assert!(
+        !origins.contains_key(&wf),
+        "接管后本节点即驱动者，来源表不得残留指向死者的条目"
+    );
+}
+
 /// 失联节点不参与接管选举：即使一致性哈希本会把 workflow 分配给死节点，
 /// 也由存活节点接管。
 #[tokio::test]
@@ -1250,11 +1239,8 @@ async fn detect_and_claim_excludes_stale_nodes_from_election() {
     let mut target_wf = None;
     for i in 0..50 {
         let wf = format!("wf-dead-{i}");
-        if !crate::common::should_claim_workflow(
-            &wf,
-            "node-A",
-            vec!["node-A".to_string(), "node-B".to_string()],
-        ) {
+        let candidates = ["node-A".to_string(), "node-B".to_string()];
+        if !crate::common::should_claim_workflow(&wf, "node-A", &candidates) {
             target_wf = Some(wf);
             break;
         }
@@ -1730,9 +1716,8 @@ async fn node_lost_settles_inflight_forwarded_tasks() {
             assert_eq!(c.task_name(), "slow_task");
             assert_eq!(c.workflow_id().as_str(), "wf-x");
             assert_eq!(c.target_node().map(NodeId::as_str), Some("node-B"));
-            assert_eq!(
-                c.as_str(),
-                "Failed",
+            assert!(
+                matches!(c, crate::common::TaskCompletion::Failed { .. }),
                 "settled in-flight task must be a Failed completion"
             );
         }
@@ -1817,7 +1802,7 @@ async fn node_lost_queues_standalone_task_for_lease_redispatch() {
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].0, "task-s");
     assert_eq!(
-        expired[0].1.task.attempt, 0,
+        expired[0].1.attempt, 0,
         "attempt is bumped by the origin when re-enqueueing"
     );
 }
@@ -1839,6 +1824,43 @@ async fn take_expired_standalone_respects_deadline_and_workflow_tasks() {
         "future leases and orchestrated tasks must stay in flight"
     );
     assert_eq!(fm.outbound_len(), 2);
+}
+
+/// 只有直提任务需要在途登记保留完整 payload；编排任务仅保留结算字段。
+#[tokio::test]
+async fn outbound_snapshot_is_kept_only_for_standalone_tasks() {
+    let fm = make_fm("node-A");
+    let target = NodeId::from("node-B".to_string());
+
+    let mut standalone = standalone_task("task-s", None, "standalone");
+    standalone.payload = vec![1, 2, 3];
+    fm.record_outbound(&standalone, &target, None);
+
+    let mut orchestrated = standalone_task("task-w", Some("wf-1"), "orchestrated");
+    orchestrated.payload = vec![9; 1024];
+    fm.record_outbound(&orchestrated, &target, None);
+
+    let standalone_entry = fm
+        .take_outbound_if_not_stale("task-s", 0)
+        .expect("standalone entry must remain registered");
+    assert_eq!(
+        standalone_entry
+            .task
+            .as_ref()
+            .expect("standalone must keep its task snapshot")
+            .payload,
+        vec![1, 2, 3],
+        "standalone re-dispatch needs the original payload"
+    );
+
+    let orchestrated_entry = fm
+        .take_outbound_if_not_stale("task-w", 0)
+        .expect("orchestrated entry must remain registered");
+    assert!(
+        orchestrated_entry.task.is_none(),
+        "orchestrated tasks must not retain payload in the outbound registry"
+    );
+    assert_eq!(orchestrated_entry.attempt, 0);
 }
 
 /// 放弃租约（`lease_deadline_ms` 归零）等价于立刻到期。
@@ -2085,6 +2107,7 @@ fn signed_heartbeat_with_spoofed_node_id_rejected() {
     let mut spoof = hb(&victim.public().to_string(), crate::common::epoch_millis());
     spoof.endpoint_addr = Some(endpoint_addr_of(&attacker));
     let unsigned = NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         ..spoof.clone()
     };
@@ -2111,11 +2134,13 @@ fn make_fm_with_capture(node_id: &str) -> (FailoverManager, Arc<MockTransport>) 
     let network: Arc<dyn crate::runtime::network::Transport> = transport.clone();
     let actor_system = Arc::new(ActorSystem::new());
     let wf_id = ActorId::workflow(&NodeId::from(node_id.to_string()));
-    let fm = FailoverManager::new(
+    let fm = FailoverManager::with_config(
         NodeId::from(node_id.to_string()),
         network,
         actor_system,
         wf_id,
+        FailoverConfig::default(),
+        None,
     );
     (fm, transport)
 }
@@ -2337,4 +2362,87 @@ async fn dispatch_permitted_follows_lease_ownership() {
         !fm.dispatch_permitted(&foreign_wf),
         "对端持有租约时必须拒绝——这是让位后拦住已出队任务的唯一闸口"
     );
+}
+
+// ───────────────────────── 活跃清单增量同步（R-2） ─────────────────────────
+
+/// 接收侧：代际相同保留缓存；代际变化按本拍清单覆盖（空 = 确实为空）；
+/// 代际回退（对端重启）同样以本拍全量为准。
+#[test]
+fn heartbeat_inventory_is_applied_by_version() {
+    let fm = make_fm("node-A");
+    let peer = NodeId::from("node-B");
+    let workflows = |fm: &FailoverManager| -> HashSet<WorkflowId> {
+        fm.get_peer_infos()
+            .get(&peer)
+            .map(|info| info.active_workflows.clone())
+            .unwrap_or_default()
+    };
+
+    fm.handle_heartbeat(&hb_with("node-B", 1, &["wf-1"]));
+    assert_eq!(workflows(&fm).len(), 1);
+
+    // 同代 + 空清单 = 未变化：保留缓存。
+    let mut unchanged = hb_with("node-B", 2, &[]);
+    unchanged.inventory_version = 1;
+    fm.handle_heartbeat(&unchanged);
+    assert!(
+        workflows(&fm).contains(&WorkflowId::from("wf-1")),
+        "same-generation delta must keep the cached inventory"
+    );
+
+    // 新一代 + 空清单 = 对端确实没有活跃工作流。
+    let mut cleared = hb_with("node-B", 3, &[]);
+    cleared.inventory_version = 2;
+    fm.handle_heartbeat(&cleared);
+    assert!(workflows(&fm).is_empty());
+
+    // 代际回退（对端重启）以本拍全量为准。
+    let mut restarted = hb_with("node-B", 4, &["wf-2"]);
+    restarted.inventory_version = 1;
+    fm.handle_heartbeat(&restarted);
+    assert_eq!(workflows(&fm), HashSet::from([WorkflowId::from("wf-2")]));
+}
+
+/// 发送侧：代际未变时心跳只带版本号（清单为空），变化后才带全量。
+#[tokio::test]
+async fn heartbeat_sends_inventory_only_when_generation_changes() {
+    use crate::runtime::workflow::orchestrator::types::{ActiveInventory, SlotState, WorkflowSlot};
+    use crate::runtime::workflow::WorkflowExecution;
+    use dashmap::DashMap;
+
+    let slots: Arc<DashMap<WorkflowId, WorkflowSlot>> = Arc::new(DashMap::new());
+    let inventory = Arc::new(ActiveInventory::new(Arc::clone(&slots)));
+    let fm = make_fm("node-A").with_active_inventory(Arc::clone(&inventory));
+
+    // 首拍必为全量（空清单）。
+    let (v, ids, full) = fm.local_inventory().await;
+    assert!(full);
+    assert_eq!(v, 0);
+    assert!(ids.is_empty());
+    fm.last_sent_inventory_version
+        .store(v, std::sync::atomic::Ordering::Relaxed);
+
+    // 代际未变：增量，只带版本号。
+    let (v2, ids2, full2) = fm.local_inventory().await;
+    assert!(!full2);
+    assert_eq!(v2, v);
+    assert!(ids2.is_empty());
+
+    // 插入工作流 → 代际递增 → 下一拍带全量。
+    let wf = WorkflowId::from("wf-inventory-delta");
+    slots.insert(
+        wf.clone(),
+        WorkflowSlot {
+            dag: crate::runtime::workflow::Dag::new(),
+            execution: WorkflowExecution::new(wf.clone(), vec![]),
+            pending: HashMap::new(),
+            state: SlotState::Ready,
+        },
+    );
+    inventory.bump();
+    let (v3, ids3, full3) = fm.local_inventory().await;
+    assert!(full3);
+    assert!(v3 > v2);
+    assert_eq!(ids3, vec![wf]);
 }

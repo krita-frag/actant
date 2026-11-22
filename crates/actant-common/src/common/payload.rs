@@ -146,43 +146,64 @@ pub const MAC_LEN: usize = 32;
 pub const MAC_PREFIX: &[u8] = b"ACT1";
 
 /// 从用户提供的密钥材料派生 32 字节 BLAKE3 key。
-fn derive_key(key: &[u8]) -> [u8; 32] {
-    blake3::hash(key).into()
+///
+/// `blake3::derive_key`（keyed KDF，context 进入 hash）而非裸 `hash`：
+/// ① context 域分隔 payload MAC 与 wire MAC 两用途，杜绝跨协议密钥混用；
+/// ② 对低熵用户密钥提供标准的密钥拉伸路径。注意这不替代高熵密钥要求——
+/// 弱口令仍可被离线枚举，`payload_signing_key` 应为随机生成值。
+fn derive_key(context: &str, key: &[u8]) -> [u8; 32] {
+    blake3::derive_key(context, key)
 }
+
+/// payload MAC 的派生域。
+const KDF_CONTEXT_PAYLOAD: &str = "actant payload MAC v1";
+/// wire envelope MAC 的派生域。
+const KDF_CONTEXT_WIRE: &str = "actant wire MAC v1";
 
 /// 使用共享密钥对 payload 签名。
 ///
 /// 返回格式: `[MAC_PREFIX(4) | mac(32) | payload]`。
 ///
 /// - 非空密钥：生成 BLAKE3 keyed MAC 并前置到 payload。
-/// - 空密钥：直接返回原始 payload，表示禁用签名验证（仅用于开发/测试）。
-pub fn sign(key: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
+/// - 空密钥：原样返回入参所有权，表示禁用签名验证（仅用于开发/测试）——
+///   零拷贝，MB 级载荷的提交热路径不再多一次全量复制。
+///
+/// 按值消费 payload：非空密钥路径反正要重组缓冲，空密钥路径直接 move，
+/// 两种形态都不引入额外拷贝。不返回 `Result`：签名全程为内存操作
+/// （BLAKE3 keyed MAC + 缓冲拼接），无可失败环节。
+pub fn sign(key: &[u8], payload: Vec<u8>) -> Vec<u8> {
     if key.is_empty() {
-        return Ok(payload.to_vec());
+        return payload;
     }
-    let derived = derive_key(key);
-    let mac = blake3::keyed_hash(&derived, payload);
+    let derived = derive_key(KDF_CONTEXT_PAYLOAD, key);
+    let mac = blake3::keyed_hash(&derived, &payload);
     let mut signed = Vec::with_capacity(MAC_PREFIX.len() + MAC_LEN + payload.len());
     signed.extend_from_slice(MAC_PREFIX);
     signed.extend_from_slice(mac.as_bytes());
-    signed.extend_from_slice(payload);
-    Ok(signed)
+    signed.extend_from_slice(&payload);
+    signed
 }
 
 /// 验证并提取 payload。签名不匹配时返回 `Err`。
+///
+/// 按值消费 `data`：验证成功后原缓冲上剥离 MAC 头返回 payload 正文，
+/// 全程零拷贝（与 [`sign`] 的所有权语义对称，派发热路径的 MB 级载荷
+/// 不再翻倍复制）。
 ///
 /// - 非空密钥：要求数据以 `MAC_PREFIX` 开头并验证 MAC；拒绝未签名 payload。
 /// - 空密钥：禁用签名验证，直接返回原始数据；若数据以 `MAC_PREFIX` 开头则报错，
 ///   避免在禁用签名的节点上误处理本应签名的 payload。空密钥意味着**任意来源的
 ///   payload 都被接受**（cloudpickle 反序列化即任意代码执行）——首次在空密钥
 ///   下接收载荷时 warn 一次，提醒公网多节点部署显式启用签名。
-pub fn verify(key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn verify(key: &[u8], mut data: Vec<u8>) -> crate::common::Result<Vec<u8>> {
     // 签名禁用的提醒只发一次：重复 warn 在热路径刷屏；完全静默会让用户按
     // "默认安全"的预期部署公网集群而无人提醒。
     static UNSIGNED_PAYLOAD_WARN: std::sync::Once = std::sync::Once::new();
     if key.is_empty() {
         if data.len() >= MAC_PREFIX.len() && &data[..MAC_PREFIX.len()] == MAC_PREFIX {
-            return Err("signing disabled but payload appears signed".into());
+            return Err(crate::common::ActantError::Unauthorized(
+                "signing disabled but payload appears signed".into(),
+            ));
         }
         UNSIGNED_PAYLOAD_WARN.call_once_force(|_| {
             tracing::warn!(
@@ -191,29 +212,38 @@ pub fn verify(key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
                  cloudpickle deserialization is arbitrary code execution."
             );
         });
-        return Ok(data.to_vec());
+        return Ok(data);
     }
     if data.len() < MAC_PREFIX.len() + MAC_LEN {
-        return Err("payload too short: missing MAC header".into());
+        return Err(crate::common::ActantError::Unauthorized(
+            "payload too short: missing MAC header".into(),
+        ));
     }
 
     if &data[..MAC_PREFIX.len()] != MAC_PREFIX {
-        return Err("payload missing MAC prefix (unsigned payload rejected)".into());
+        return Err(crate::common::ActantError::Unauthorized(
+            "payload missing MAC prefix (unsigned payload rejected)".into(),
+        ));
     }
 
     let mac_bytes = &data[MAC_PREFIX.len()..MAC_PREFIX.len() + MAC_LEN];
     let payload = &data[MAC_PREFIX.len() + MAC_LEN..];
 
-    let derived = derive_key(key);
+    let derived = derive_key(KDF_CONTEXT_PAYLOAD, key);
     let expected = blake3::keyed_hash(&derived, payload);
 
     // 恒定时间比较，避免时序侧信道泄露 MAC 字节前缀。
     // `ct_eq` 要求双方长度相等；mac_bytes 与 expected.as_bytes() 均为 MAC_LEN=32 字节。
     use subtle::ConstantTimeEq;
     if mac_bytes.ct_eq(expected.as_bytes()).into() {
-        Ok(payload.to_vec())
+        // 原缓冲剥离 MAC 头：split_off 返回后半段（payload 正文），
+        // 头部留在原缓冲随作用域释放，零拷贝。
+        let header_len = MAC_PREFIX.len() + MAC_LEN;
+        Ok(data.split_off(header_len))
     } else {
-        Err("payload MAC verification failed: signature mismatch".into())
+        Err(crate::common::ActantError::Unauthorized(
+            "payload MAC verification failed: signature mismatch".into(),
+        ))
     }
 }
 
@@ -233,7 +263,7 @@ pub fn wire_mac_incremental(key: &[u8], segments: &[&[u8]]) -> Option<[u8; WIRE_
     if key.is_empty() {
         return None;
     }
-    let derived = derive_key(key);
+    let derived = derive_key(KDF_CONTEXT_WIRE, key);
     let mut hasher = blake3::Hasher::new_keyed(&derived);
     for seg in segments {
         hasher.update(seg);

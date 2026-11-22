@@ -74,9 +74,13 @@ class TestJournalContract:
 
         done = next(e for e in journal if e["kind"] == "task_completed")
         assert done["task_id"], done
-        success, value = cloudpickle.loads(done["payload"])
-        assert success is True
-        assert value == 42
+        from actant._internal.tasks.helpers import (
+            RESULT_FLAG_SUCCESS,
+            _decode_result_value,
+        )
+
+        assert done["payload"][:1] == RESULT_FLAG_SUCCESS
+        assert _decode_result_value(done["payload"]) == 42
 
         node_added = next(e for e in journal if e["kind"] == "node_added")
         assert isinstance(node_added["payload"], bytes) and node_added["payload"]

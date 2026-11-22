@@ -25,12 +25,9 @@
 //! 读取侧拉式背压（消费慢 → fsm 停读 → QUIC 流控限住 provider）。
 
 use std::path::Path;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::Stream;
 use iroh::endpoint::VarInt;
 use iroh::{Endpoint, EndpointAddr};
 use iroh_blobs::get::fsm::{self, RequestCounters};
@@ -108,6 +105,19 @@ impl BlobStore {
             .map_err(|e| ActantError::Storage(format!("failed to read blob {hash}: {e}")))
     }
 
+    /// 本地是否已存在该 blob（不含远端探测）。
+    ///
+    /// 调用方用它区分「本地未命中（预期路径，降级远端拉取）」与「本地读
+    /// 失败（故障可见）」，避免对错误文案做子串匹配。
+    pub async fn has(&self, hash: &BlobHash) -> Result<bool> {
+        let hash = iroh_blobs::Hash::from(*hash.as_bytes());
+        self.store
+            .blobs()
+            .has(hash)
+            .await
+            .map_err(|e| ActantError::Storage(format!("failed to query blob {hash}: {e}")))
+    }
+
     /// iroh Router accept 所需的协议 handler（仅仓内装配，不进公共 API）。
     pub(crate) fn protocol_handler(&self) -> iroh_blobs::BlobsProtocol {
         iroh_blobs::BlobsProtocol::new(&self.store, None)
@@ -116,24 +126,24 @@ impl BlobStore {
 
 /// 流式拉取句柄：逐 leaf 产出已通过 bao/blake3 校验的数据块。
 ///
-/// 同时实现 [`Stream`]；[`Drop`] 与 [`close`](Self::close) 均显式关闭底层
-/// QUIC 连接（取消语义见模块文档）。传输中途数据损坏表现为 `Err` 块
-/// （hash mismatch），不会静默产出未校验数据。
+/// [`Drop`] 与 [`close`](Self::close) 均显式关闭底层 QUIC 连接（取消语义见
+/// 模块文档）。传输中途数据损坏表现为 `Err` 块（hash mismatch），不会静默
+/// 产出未校验数据。
 ///
 /// ## 停滞防护
 ///
 /// [`next_chunk`](Self::next_chunk) 的单次等待受 `start` 的 `idle_timeout`
 /// 约束：provider 在 size 头之后停滞不发也不 FIN 时，调用方拿到
 /// `Err(Timeout)` 而不是依赖 QUIC idle timeout 兜底（时长不可配置且远大于
-/// 请求超时，恢复流程的取值路径会被拖住）。`Stream` 实现是直通读
-/// （无界）——走 [`Stream`] 的消费者需自行处理停滞；本仓生产消费者
-/// （`value_fetch`）走 `next_chunk`。
+/// 请求超时，恢复流程的取值路径会被拖住）。
 #[derive(Debug)]
 pub struct BlobFetch {
     rx: mpsc::Receiver<Result<Bytes>>,
     conn: Option<iroh::endpoint::Connection>,
-    hash: BlobHash,
     idle_timeout: Duration,
+    /// provider 在 size 头里宣告的内容总字节数；供调用方预分配缓冲，
+    /// 避免 `Vec` 逐块增长到峰值 2× blob 大小。未知时为 0。
+    total_size: u64,
 }
 
 impl BlobFetch {
@@ -154,46 +164,82 @@ impl BlobFetch {
         hash: BlobHash,
         idle_timeout: Duration,
     ) -> Result<Self> {
-        let conn = endpoint
-            .connect(addr, iroh_blobs::ALPN)
+        // 连接阶段有界：connect future 自身可被安全取消（QUIC 握手未建立
+        // 则无连接残留），drop 即清理。
+        let conn = tokio::time::timeout(idle_timeout, endpoint.connect(addr, iroh_blobs::ALPN))
             .await
+            .map_err(|_| {
+                ActantError::Timeout(format!(
+                    "blob fetch connect timed out after {idle_timeout:?}"
+                ))
+            })?
             .map_err(|e| ActantError::Network(format!("blob fetch connect failed: {e}")))?;
 
-        // 驱动 fsm 至内容态：NotFound（provider 无此 hash）在此显式暴露。
-        let connected = fsm::start(
-            conn.clone(),
-            GetRequest::blob(iroh_blobs::Hash::from(*hash.as_bytes())),
-            RequestCounters::default(),
-        )
-        .next()
-        .await
-        .map_err(|e| ActantError::Network(format!("blob fetch handshake failed: {e}")))?;
-        let header = match connected
+        // fsm 握手阶段整体有界，且超时路径显式关连接：quinn/iroh 的
+        // Connection Drop 不发送关闭帧，若把整个 future（连同 conn）一起
+        // drop，连接会滞留到 QUIC idle timeout（30s 级）。timeout 因此
+        // 放在 start 内部闭环，conn 留在作用域内，与下方各 Err 分支的
+        // 显式 close 纪律一致。
+        let handshake = async {
+            // 驱动 fsm 至内容态：NotFound（provider 无此 hash）在此显式暴露。
+            let connected = fsm::start(
+                conn.clone(),
+                GetRequest::blob(iroh_blobs::Hash::from(*hash.as_bytes())),
+                RequestCounters::default(),
+            )
             .next()
             .await
-            .map_err(|e| ActantError::Network(format!("blob fetch request failed: {e}")))?
-        {
-            fsm::ConnectedNext::StartRoot(root) => root.next(),
-            fsm::ConnectedNext::StartChild(_) | fsm::ConnectedNext::Closing(_) => {
-                return Err(ActantError::Network(
-                    "unexpected blob response state for single-blob request".into(),
-                ));
+            .map_err(|e| ActantError::Network(format!("blob fetch handshake failed: {e}")))?;
+            let header = match connected
+                .next()
+                .await
+                .map_err(|e| ActantError::Network(format!("blob fetch request failed: {e}")))?
+            {
+                fsm::ConnectedNext::StartRoot(root) => root.next(),
+                fsm::ConnectedNext::StartChild(_) | fsm::ConnectedNext::Closing(_) => {
+                    // Err 分支没有句柄持有 conn，必须显式关闭：quinn/iroh 的
+                    // Connection Drop 不发送关闭帧，连接会滞留到 idle timeout。
+                    conn.close(0u32.into(), b"unexpected blob response state");
+                    return Err(ActantError::Network(
+                        "unexpected blob response state for single-blob request".into(),
+                    ));
+                }
+            };
+            let (content, size) = header.next().await.map_err(|e| {
+                // 同上：Err 分支显式关闭连接，避免滞留窗口。
+                conn.close(0u32.into(), b"blob fetch header failed");
+                match e {
+                    // 干净 EOF：iroh 语义上的 not found。
+                    fsm::AtBlobHeaderNextError::NotFound { .. } => not_found_error(&hash),
+                    // FsStore 上缺失 blob 的实际表现：provider 在发出 size 头之前以
+                    // ERR_INTERNAL reset 掉发送流（iroh-blobs provider 对导出失败的
+                    // 统一处理），客户端只看到连接重置。header 阶段（尚未收到任何
+                    // 数据）的重置即视为"该 provider 无法提供此 blob"。
+                    fsm::AtBlobHeaderNextError::Read { source, .. }
+                        if source.to_string().contains("stream reset") =>
+                    {
+                        not_found_error(&hash)
+                    }
+                    other => ActantError::Network(format!("blob fetch header failed: {other}")),
+                }
+            })?;
+            Ok((content, size))
+        };
+        let (content, _size) = match tokio::time::timeout(idle_timeout, handshake).await {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(e)) => {
+                // 握手块的 `?` 早期返回（fsm 启动/状态读失败）不经过块内
+                // 各 Err 分支的显式 close——在此统一兜底，与超时臂同纪律。
+                conn.close(0u32.into(), b"blob fetch handshake failed");
+                return Err(e);
+            }
+            Err(_) => {
+                conn.close(0u32.into(), b"blob fetch handshake timed out");
+                return Err(ActantError::Timeout(format!(
+                    "blob fetch handshake timed out after {idle_timeout:?}"
+                )));
             }
         };
-        let (content, _size) = header.next().await.map_err(|e| match e {
-            // 干净 EOF：iroh 语义上的 not found。
-            fsm::AtBlobHeaderNextError::NotFound { .. } => not_found_error(&hash),
-            // FsStore 上缺失 blob 的实际表现：provider 在发出 size 头之前以
-            // ERR_INTERNAL reset 掉发送流（iroh-blobs provider 对导出失败的
-            // 统一处理），客户端只看到连接重置。header 阶段（尚未收到任何
-            // 数据）的重置即视为"该 provider 无法提供此 blob"。
-            fsm::AtBlobHeaderNextError::Read { source, .. }
-                if source.to_string().contains("stream reset") =>
-            {
-                not_found_error(&hash)
-            }
-            other => ActantError::Network(format!("blob fetch header failed: {other}")),
-        })?;
 
         let (tx, rx) = mpsc::channel(FETCH_CHANNEL_CAPACITY);
         // 连接克隆留在句柄中供 Drop/close 显式关闭；驱动任务仅持有 fsm 状态。
@@ -201,14 +247,14 @@ impl BlobFetch {
         Ok(Self {
             rx,
             conn: Some(conn),
-            hash,
             idle_timeout,
+            total_size: _size,
         })
     }
 
-    /// 拉取目标的内容寻址 hash。
-    pub fn hash(&self) -> &BlobHash {
-        &self.hash
+    /// provider 宣告的内容总字节数（未知为 0）。调用方可用它预分配缓冲。
+    pub fn total_size(&self) -> u64 {
+        self.total_size
     }
 
     /// 接收下一个已校验数据块；流结束（传输完成或已出错）返回 `None`。
@@ -241,14 +287,6 @@ impl Drop for BlobFetch {
         if let Some(conn) = self.conn.take() {
             conn.close(VarInt::from_u32(0), b"actant blob fetch dropped");
         }
-    }
-}
-
-impl Stream for BlobFetch {
-    type Item = Result<Bytes>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.rx).poll_recv(cx)
     }
 }
 

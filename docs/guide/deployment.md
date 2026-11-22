@@ -23,7 +23,7 @@
 - 存储指标：`actant.store.map_size_bytes`、`actant.store.used_bytes`、
   `actant.store.file_bytes`、`actant.store.utilization_ratio`、
   `actant.store.readers`、`actant.store.max_readers`、
-  `actant.store.capacity_errors`。运维侧可周期性调用 `Store::storage_stats()`
+  `actant.store.capacity_errors`。运维侧可周期性调用 `Runtime.storage_stats()`
   刷新快照。
 - Capability 指标：`actant.capability.invocations`（Prometheus 名为
   `actant_capability_invocations_total`）按 `capability` / `effect`
@@ -31,9 +31,30 @@
   高频业务 capability 与异常重试。Rust 内部分派、以及框架内部经 Store /
   ValueStore 的持久化与 payload offload 读写都不计入，避免内部流量淹没业务
   计数。
-- 备份：调用 `Store::backup_to(path)` 做在线热备份；备份带 compaction，会回收
-  长期运行积累的空闲页。恢复时停止节点，用备份文件替换目标环境的 `data.mdb`
-  后重新启动。
+- Worker 进程池指标：`actant.workers.process_lost`（`reason` 标签：
+  `exited` / `probe_failed` / `dispatch_write_failed` / `result_read_error` /
+  `cancel_race` / `cancel_grace_exceeded` / `hard_timeout`）与
+  `actant.workers.replacement_failed`。用于区分业务失败与 worker 基础设施抖动。
+- Python 路由策略指标：`actant.route_policy.python_decisions`（`outcome` 标签：
+  `applied` / `abstain` / `error` / `gil_unavailable`）。`abstain` 表示回调弃权
+  后走内置策略，`error` 表示回调异常后回退，`gil_unavailable` 表示路由线程拿不到
+  GIL 而 Defer。上述 Worker / 路由指标均为 Counter，Prometheus 名分别为
+  `actant_workers_process_lost_total`、`actant_workers_replacement_failed_total`、
+  `actant_route_policy_python_decisions_total`。
+- 健康检查：`Runtime.health()` 返回当前快照
+  `{started, ready, worker_state, draining, peer_count, store, store_error}`。
+  未启动时 `started=False`；`ready` 由 worker 为 `healthy`、未 draining、主 Store
+  可读共同决定，不依赖可丢的 lifecycle 事件。
+- 建议告警：`actant.store.capacity_errors` / `actant.workers.replacement_failed`
+  / `actant.actors.failed` / `actant.workflows.recovered_corrupt` 任意增长；
+  `actant.workers.process_lost` 速率超过基线；
+  `actant.route_policy.python_decisions{outcome="error"|"gil_unavailable"}` 任意
+  增长；`actant.tap.lagged` 持续增长；`data_dir` 磁盘使用率超过 80%。
+- 保留策略：`max_history_events` 默认 `0` 表示不裁剪，长期运行建议设有限值；
+  `completed_retention_count` 按业务保留期设置，避免终态工作流无限累积。
+- 备份：`Runtime.backup_to(path)` 备份主 Store；`Runtime.backup_data_dir(dest)`
+  在线备份主 Store 与 orchestrator Store（两份 LMDB，带 compaction）。
+  `data_dir/blobs` 需停机后做文件系统快照，不能在线逐文件复制。
 
 ## 发现 preset
 
@@ -43,7 +64,7 @@
 | --- | --- | --- |
 | `none` | 测试 / CI / 内网离线 | 无 DNS Pkarr；默认无 relay（`relay_endpoints` 可覆盖）；监听地址由 `listen_ip` / `listen_port` 决定；须配置 `bootstrap_nodes`（完整 endpoint_addr，其 endpoint id 自动用于 gossip 引导） |
 | `local` | 互联网节点通用模式（默认） | iroh N0 preset：DNS Pkarr 发现 + relay 兜底 |
-| `dns` | 有公网出站的内网 | 自定义 DNS 查询域；发布端仍固定为 n0 Pkarr，纯离线不可用 |
+| `dns` | 有公网出站的内网 | 自定义 DNS 查询域；自定义域下不向 n0 Pkarr 发布，TXT 记录由运维侧维护 |
 
 `Runtime()` 的默认 preset 取决于 `data_dir`：**未显式传 `data_dir` 时为 `none`**，**显式给了 `data_dir` 时为 `local`**。
 
@@ -202,9 +223,28 @@ rt = Runtime(route_policy="label_affinity")
 > `Runtime.production()`（同时强制成员白名单与记录签名）。
 
 
-- `NetworkConfig.allowed_peer_ids` 非空时校验 gossip 成员资格；直连侧另有 ALPN 白名单与 wire MAC。元素必须是 iroh endpoint id（如 `rt.peer_id`），写成完整 `endpoint_addr` 会在启动期报 `Config` 错误。
-- `require_signed_records=True` 时拒绝缺签/坏签心跳，并要求 `node_id` 等于 endpoint id：`name` 留空即自动采用持久身份，友好展示名请用 `node_labels`。
+- `NetworkConfig.allowed_peer_ids` 的实际覆盖面：**直连通道**（ALPN accept 级
+  白名单）为连接级拒绝；**blob 通道不做白名单**——任何网络可达对端获知
+  内容 hash 即可拉取对应 blob（内容寻址使未知 hash 无从枚举，但已知 hash
+  的数据无机密性保障），blob 服务的暴露面依赖部署层网络隔离；**gossip 通道**
+  只校验最后一跳（`delivered_from`），iroh-gossip 的库内中继会把消息扩散到
+  全部邻居——恶意对端加入 swarm 后经诚实成员中继的伪造帧不会被白名单拦截。
+  **gossip 面的真实防线是 wire MAC**（随 `payload_signing_key` 自动启用）；
+  "白名单 + 空密钥"的组合对能连上集群的对端实际不设防，生产部署必须配置
+  签名密钥。元素必须是 iroh endpoint id（如 `rt.peer_id`），写成完整
+  `endpoint_addr` 会在启动期报 `Config` 错误。
+- `require_signed_records=True` 时拒绝缺签/坏签心跳，并要求 `node_id` 等于
+  endpoint id：`name` 留空即自动采用持久身份，友好展示名请用 `node_labels`。
+  `False`（默认）时**任何能注入 gossip 消息的对端可伪造心跳/claim**（劫持
+  路由容量视图、抢接管）——多节点部署应视为必开项。
+- 心跳时间戳按 `failure_timeout_ms` 双向校验：签名覆盖 `timestamp_ms`，接收方
+  比较它与本地时钟，过旧与过新都拒绝。容差必须双向——只拒过去时间戳时，
+  一条签了「远未来」时间戳的心跳可被反复重放且每次都被判新鲜（每次重放都
+  刷新本地 `last_heartbeat_ms`），等于绕开整套重放防御。
 - `Runtime.production()` 强制：非空 `payload_signing_key`、非空 `allowed_peer_ids`（空则拒启）、`require_signed_records=True`。
+- 密钥要求：`payload_signing_key` 应为高熵随机值（如 `openssl rand -hex 32`）。
+  弱口令可被离线枚举（MAC 帧即离线验证材料）；MAC 派生已按用途域分隔
+  （payload/wire 各自独立子密钥），但共享主密钥的强度仍是单点。
 
 ## 启动 Worker 节点
 
@@ -219,10 +259,9 @@ uv run actant worker --max-concurrent-tasks 8 --scheduler priority
 uv run actant worker --resume
 ```
 
-显式指定 `--data-dir` 后节点默认使用 `local`（公网 DNS + relay）发现；内网部署请加
+显式指定 `--data-dir` 后节点使用上文表格中 `local` 的默认 preset；内网部署请加
 `--discovery none`，并同时提供 `--bootstrap-nodes` 与 `--gossip-bootstrap-peers`
-（见上文「内网 / 离线部署」）。不指定 `--data-dir` 时 CLI 不启动 iroh，只是单进程
-worker，不参与 P2P。
+（见上文「内网 / 离线部署」）。
 
 ## 节点标签与配额
 

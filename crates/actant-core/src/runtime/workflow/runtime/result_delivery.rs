@@ -1,8 +1,8 @@
 //! 远端任务结果投递重试队列。
 //!
 //! 当 Worker 无法把任务结果直连投递回 origin 节点时，结果会进入 bounded
-//! retry queue。队列满时调用方会降级为发布失败事件，避免任务执行线程在网络
-//! 背压下无限阻塞。
+//! retry queue。队列满时入队阻塞等待（背压）而不是丢弃——远端结果一旦
+//! 丢弃，origin 可能永久等待。
 //!
 //! ## 重试模型
 //!
@@ -127,73 +127,94 @@ pub(super) fn start_pending_result_loop(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = retry_cancel.changed() => {
-                    tracing::info!("pending result retry loop shutting down");
-                    break;
-                }
-                Some(pending) = pending_rx.recv() => {
-                    if pending.attempts >= RESULT_RETRY_WARN_AFTER {
-                        // 不做本地补偿（origin 在远端，收不到本地事件）；
-                        // 继续按封顶退避重试，直到投递成功或节点停机。
-                        tracing::warn!(
-                            target = %pending.target,
-                            attempts = pending.attempts,
-                            "result still undeliverable; keeping for retry"
+                        _ = retry_cancel.changed() => {
+                            tracing::info!("pending result retry loop shutting down");
+                            break;
+                        }
+                        Some(pending) = pending_rx.recv() => {
+                            if pending.attempts >= RESULT_RETRY_WARN_AFTER {
+                                // 不做本地补偿（origin 在远端，收不到本地事件）；
+                                // 继续按封顶退避重试，直到投递成功或节点停机。
+                                tracing::warn!(
+                                    target = %pending.target,
+                                    attempts = pending.attempts,
+                                    "result still undeliverable; keeping for retry"
+                                );
+                            }
+                            let delay = backoff.delay_for(pending.attempts as u32);
+                            // 并发上限背压：在途重试任务达到上限时阻塞接收循环，
+                            // 使 retry queue 逐渐填满并最终触发调用方的背压路径。
+                            let Ok(permit) = retry_semaphore.clone().acquire_owned().await else {
+                                break;
+                            };
+                            let network = network.clone();
+                            let retry_tx = retry_tx.clone();
+                            let mut retry_cancel = retry_cancel.clone();
+            tokio::spawn(async move {
+                /// 失败后延迟再入队（队列满时等待而非丢弃；只有停机关闭通道才终止）。
+                async fn reenqueue_or_log(
+                    retry_tx: &tokio::sync::mpsc::Sender<PendingResult>,
+                    pending: PendingResult,
+                ) {
+                    let attempts = pending.attempts + 1;
+                    // 通道关闭意味着节点在停机、origin 会重投；失败原因由
+                    // `enqueue_pending_result` 内部记 warn，这里只补一条 debug
+                    // 说明本次重投链终止。
+                    if !enqueue_pending_result(
+                        retry_tx,
+                        pending.target,
+                        pending.request,
+                        attempts,
+                    )
+                    .await
+                    {
+                        tracing::debug!(
+                            "pending result retry loop shut down; dropping in-flight retry"
                         );
                     }
-                    let delay = backoff.delay_for(pending.attempts as u32);
-                    // 并发上限背压：在途重试任务达到上限时阻塞接收循环，
-                    // 使 retry queue 逐渐填满并最终触发调用方的背压路径。
-                    let Ok(permit) = retry_semaphore.clone().acquire_owned().await else {
-                        break;
-                    };
-                    let network = network.clone();
-                    let retry_tx = retry_tx.clone();
-                    let mut retry_cancel = retry_cancel.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        tokio::select! {
-                            _ = retry_cancel.changed() => {
-                                // shutdown：放弃本次重试（节点在停机，origin 会重投）。
-                            }
-                            _ = tokio::time::sleep(delay) => {
-                                // 重投失败（retry channel 满或已关闭）：队列满时
-                                // `enqueue_pending_result` 会等待而不是丢弃；只有
-                                // 停机关闭通道才返回 false。
-                                async fn reenqueue_or_log(
-                                    retry_tx: &tokio::sync::mpsc::Sender<PendingResult>,
-                                    pending: PendingResult,
-                                ) {
-                                    let attempts = pending.attempts + 1;
-                                    // 返回值只表示本次是否入队成功；停机关闭通道
-                                    // 时无人可收，重投自然终止，无需上报。
-                                    let _ = enqueue_pending_result(
-                                        retry_tx,
-                                        pending.target.clone(),
-                                        pending.request.clone(),
-                                        attempts,
-                                    )
-                                    .await;
+                }
+
+                // 许可只覆盖「退避 + 投递」段，并在再入队之前释放：再入队在队列满时
+                // 阻塞等待本循环 recv() 腾出空位，而空位恰由本循环产生——若持许可
+                // 阻塞入队，许可耗尽后本循环阻塞在信号量上、队列永不排空，形成
+                // 三方互等死锁。
+                enum RetryStep {
+                    Delivered,
+                    Reenqueue,
+                    Shutdown,
+                }
+                let step = {
+                    let _permit = permit;
+                    tokio::select! {
+                        _ = retry_cancel.changed() => {
+                            // shutdown：放弃本次重试（节点在停机，origin 会重投）。
+                            RetryStep::Shutdown
+                        }
+                        _ = tokio::time::sleep(delay) => {
+                            match network.send_direct_request(&pending.target, pending.request.clone()).await {
+                                Ok(crate::runtime::network::DirectResponse::TaskResultAck { accepted: true }) => {
+                                    tracing::debug!("pending result delivered to {}", pending.target);
+                                    RetryStep::Delivered
                                 }
-                                match network.send_direct_request(&pending.target, pending.request.clone()).await {
-                                    Ok(crate::runtime::network::DirectResponse::TaskResultAck { accepted: true }) => {
-                                        tracing::debug!("pending result delivered to {}", pending.target);
-                                    }
-                                    Ok(crate::runtime::network::DirectResponse::TaskResultAck { accepted: false }) => {
-                                        tracing::warn!("pending result rejected by {}, will retry", pending.target);
-                                        reenqueue_or_log(&retry_tx, pending).await;
-                                    }
-                                    Ok(_) | Err(_) => {
-                                        tracing::debug!("pending result delivery to {} failed, will retry (attempt {})", pending.target, pending.attempts + 1);
-                                        reenqueue_or_log(&retry_tx, pending).await;
-                                    }
+                                Ok(crate::runtime::network::DirectResponse::TaskResultAck { accepted: false }) => {
+                                    tracing::warn!("pending result rejected by {}, will retry", pending.target);
+                                    RetryStep::Reenqueue
+                                }
+                                Ok(_) | Err(_) => {
+                                    tracing::debug!("pending result delivery to {} failed, will retry (attempt {})", pending.target, pending.attempts + 1);
+                                    RetryStep::Reenqueue
                                 }
                             }
                         }
-                    });
+                    }
+                };
+                if matches!(step, RetryStep::Reenqueue) {
+                    reenqueue_or_log(&retry_tx, pending).await;
                 }
-                else => break,
-            }
+            });
+                        }
+                        else => break,
+                    }
         }
     });
 

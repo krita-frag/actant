@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from actant import Runtime, metrics_text
-from actant.testkit import close_peer, delay_heartbeat, inject_hlc_drift, reopen_peer
+from actant.testkit import close_peer, delay_heartbeat, reopen_peer
 
 from .node import NodeConfig
 
@@ -31,18 +31,12 @@ def send(message: dict[str, Any]) -> None:
 
 
 def lifecycle_event(event: Any) -> dict[str, Any]:
-    """把 ``TaskEvent`` 转为协议事件。"""
-    payload = getattr(event, "result_payload", b"") or b""
-    return {
-        "kind": str(getattr(event, "kind", "")),
-        "task_id": str(getattr(event, "task_id", "")),
-        "workflow_id": str(getattr(event, "workflow_id", "")),
-        "attempt": int(getattr(event, "attempt", 0) or 0),
-        "next_attempt": int(getattr(event, "next_attempt", 0) or 0),
-        "error": str(getattr(event, "error", "") or ""),
-        "payload_size": len(payload) if isinstance(payload, (bytes, bytearray)) else 0,
-        "data": {},
-    }
+    """把 ``TaskEvent`` 转为协议事件（字段归一委托 contract 单源）。"""
+    from .contract import task_event_fields
+
+    data = task_event_fields(event)
+    data["data"] = {}
+    return data
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -135,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
                 break
     finally:
         try:
-            runtime.stop(timeout=30.0)
+            runtime.stop()
         except Exception as exc:  # 退出阶段仍需尽量关闭；错误写 stderr
             print(f"runtime stop failed: {exc}", file=sys.stderr)
     return 0
@@ -144,14 +138,6 @@ def main(argv: list[str] | None = None) -> int:
 def _dispatch(runtime: Runtime, request: dict[str, Any]) -> Any:
     cmd = str(request.get("cmd", ""))
     args = dict(request.get("args", {}))
-    if cmd == "ping":
-        return "pong"
-    if cmd == "node_id":
-        return runtime.node_id
-    if cmd == "peer_id":
-        return runtime.peer_id
-    if cmd == "listen_addresses":
-        return runtime.listen_addresses()
     if cmd == "peers":
         return runtime.peers()
     if cmd == "dial":
@@ -169,16 +155,13 @@ def _dispatch(runtime: Runtime, request: dict[str, Any]) -> Any:
     if cmd == "delay_heartbeat":
         delay_heartbeat(runtime, int(args["ms"]))
         return None
-    if cmd == "inject_hlc_drift":
-        inject_hlc_drift(runtime, int(args["ms"]))
-        return None
     if cmd == "set_max_concurrent_tasks":
         runtime.set_max_concurrent_tasks(int(args["new_max"]))
         return None
     if cmd == "metrics_text":
         return metrics_text()
     if cmd == "stop":
-        return {"stopping": True, "timeout_s": float(args.get("timeout_s_arg", 30.0))}
+        return {"stopping": True}
     raise ValueError(f"unsupported command: {cmd!r}")
 
 

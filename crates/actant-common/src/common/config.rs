@@ -182,10 +182,10 @@ pub struct ActantConfig {
 }
 
 impl ActantConfig {
-    /// 校验所有策略名称字段是否在对应注册表中。
+    /// 校验策略名称、零值容量/间隔与签名约束。
     ///
-    /// 在启动时、反序列化或 PyConfig 转换后调用，以明确的错误拒绝未知发现模式
-    /// 和调度器类型。
+    /// 在启动时、反序列化或 PyConfig 转换后调用，以明确的错误拒绝未知发现模式、
+    /// 调度器类型，以及会在运行期 panic 或永久阻塞的零值配置。
     ///
     /// # Payload 签名约束
     ///
@@ -196,6 +196,44 @@ impl ActantConfig {
         self.worker.scheduler_kind.validate()?;
         self.network.discovery_mode.validate()?;
         self.failover.validate()?;
+        // 零值容量/间隔会让 tokio channel 或 interval 在运行期 panic，
+        // 在启动期一次性拒绝。`worker.max_concurrent_tasks = 0` 例外：
+        // 它是 submit-only 节点的合法配置，由 Worker 派发闸显式处理。
+        require_nonzero(
+            "worker.num_worker_processes",
+            self.worker.num_worker_processes as u64,
+        )?;
+        require_nonzero("actor.mailbox_capacity", self.actor.mailbox_capacity as u64)?;
+        require_nonzero(
+            "network.event_channel_capacity",
+            self.network.event_channel_capacity as u64,
+        )?;
+        require_nonzero(
+            "worker.pending_result_channel_capacity",
+            self.worker.pending_result_channel_capacity as u64,
+        )?;
+        require_nonzero(
+            "network.max_message_size",
+            self.network.max_message_size as u64,
+        )?;
+        require_nonzero(
+            "workflow.state_poll_interval_ms",
+            self.workflow.state_poll_interval_ms,
+        )?;
+        require_nonzero(
+            "workflow.persist_flush_interval_ms",
+            self.workflow.persist_flush_interval_ms,
+        )?;
+        require_nonzero(
+            "gossip.heads_broadcast_interval_ms",
+            self.gossip.heads_broadcast_interval_ms,
+        )?;
+        // 0 会让 dispatch 侧的硬超时 sleep 立即到期：任务派发即被判超时、
+        // worker 进程被强杀替补，节点表现为"所有任务秒杀 + 进程池持续重建"。
+        require_nonzero(
+            "worker.default_task_timeout_ms",
+            self.worker.default_task_timeout_ms,
+        )?;
         if self.require_payload_signing && self.payload_signing_key.is_empty() {
             return Err(crate::common::ActantError::Config(
                 "require_payload_signing=true but payload_signing_key is empty; \
@@ -204,15 +242,32 @@ impl ActantConfig {
                     .into(),
             ));
         }
+        // map_size=0 会让 LMDB open 直接失败（mmap 长度非法），启动期拒绝。
+        // `worker.worker_program` 为空不在此拒绝：纯 Rust 嵌入方注入
+        // TaskDispatcher 时不 spawn worker 进程，空串是合法默认。
+        if self.store.map_size == 0 {
+            return Err(crate::common::ActantError::Config(
+                "store.map_size must be non-zero (LMDB mmap length)".into(),
+            ));
+        }
         Ok(())
     }
+}
+
+fn require_nonzero(name: &str, value: u64) -> Result<(), crate::common::ActantError> {
+    if value == 0 {
+        return Err(crate::common::ActantError::Config(format!(
+            "{name} must be >= 1"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActorConfig {
     pub mailbox_capacity: usize,
     /// 单个 Actor stop 超时（毫秒）。超时后放弃等待，使 shutdown 路径总能完成
-    /// （如 network.shutdown）。默认 500ms（从硬编码提取为配置）。
+    /// （如 network.shutdown）。默认 500ms。
     pub stop_timeout_ms: u64,
 }
 
@@ -416,8 +471,6 @@ pub struct NetworkConfig {
     pub discovery_mode: DiscoveryMode,
     /// 引导节点 endpoint 地址（iroh EndpointAddr 格式）。
     pub bootstrap_nodes: Vec<String>,
-    /// 节点间可接受的最大时钟漂移（毫秒）。
-    pub hlc_max_drift_ms: u64,
     /// 并发直连请求-响应调用的排队上限：超出上限的调用在信号量上等待
     /// （受调用方超时钳制），不会被拒绝。
     pub max_pending_direct_requests: usize,
@@ -496,8 +549,6 @@ fn default_event_channel_capacity() -> usize {
 }
 
 impl NetworkConfig {
-    /// 默认 HLC 最大时钟漂移（毫秒）。
-    pub const DEFAULT_HLC_MAX_DRIFT_MS: u64 = 500;
     /// 默认在途直连请求-响应调用上限。
     pub const DEFAULT_MAX_PENDING_DIRECT_REQUESTS: usize = 1024;
     /// 默认直连请求消息帧最大尺寸（16 MiB）。
@@ -525,7 +576,6 @@ impl Default for NetworkConfig {
         Self {
             discovery_mode: default_discovery_mode(),
             bootstrap_nodes: Vec::new(),
-            hlc_max_drift_ms: Self::DEFAULT_HLC_MAX_DRIFT_MS,
             max_pending_direct_requests: Self::DEFAULT_MAX_PENDING_DIRECT_REQUESTS,
             gossip_bootstrap_peers: Vec::new(),
             max_message_size: default_max_message_size(),
@@ -571,45 +621,25 @@ impl Default for WorkflowConfig {
 
 /// Store 持久化同步策略。
 ///
-/// 控制单 key 写入路径（`Store::put` / `Store::delete`）的 fsync 行为。
-/// 批量写入路径（`Store::put_batch`）始终单事务提交，不受此配置影响。
+/// 控制写入路径的 fsync 行为，在 LMDB 打开时定稿（`MDB_NOSYNC`）。
 ///
-/// # 模式对比
-///
-/// | 模式 | 单 key 写延迟 | 数据丢失窗口 | 适用场景 |
-/// |------|---------------|--------------|----------|
-/// | `Sync` | ~2.9 ms（含 fsync） | 0（提交即持久） | 关键状态、低写入速率 |
-/// | `GroupCommit(ms)` | ~1-10 µs（仅入队） | `ms` 毫秒 | 高吞吐 event_log / 等待点快照 |
-/// | `NoSync` | ~10-50 µs（mmap 写入） | 进程崩溃时未 fsync 部分 | 可重建的缓存型数据 |
-///
-/// # `GroupCommit` 语义
-///
-/// `GroupCommit(ms)` 启用 [`crate::common::runtime::state::WriteBatcher`]：单 key 写入
-/// 进入有界通道，后台任务每 `ms` 毫秒或满 `BATCH_FLUSH_THRESHOLD` 条时
-/// 合并为单次 LMDB 事务提交（一次 fsync）。崩溃时丢失最近 `ms` 毫秒内的写入。
-///
-/// 高频写入路径（工作流快照 / 事件水位）由此把多次单 key 写的 fsync
-/// 合并为一次事务提交；正确性语义不依赖该合并（崩溃丢失窗口见上表）。
+/// | 模式 | 写延迟 | 数据丢失窗口 | 适用场景 |
+/// |------|--------|--------------|----------|
+/// | `Sync` | ~2.9 ms（含 fsync） | 0（提交即持久） | 关键状态（默认） |
+/// | `NoSync` | ~10-50 µs（mmap 写入） | OS 崩溃时未刷盘部分 | 可重建的缓存型数据 |
 ///
 /// # `NoSync` 语义
 ///
 /// `NoSync` 在 LMDB 打开时设置 `MDB_NOSYNC`：写事务 commit 时跳过 fsync，
 /// 由 OS page cache 异步刷盘。进程崩溃但 OS 正常运行时数据不丢失；
-/// OS 崩溃或断电时丢失最近未刷盘的写入。需配合周期性
-/// [`crate::common::runtime::state::Store::sync`] 显式刷盘。
+/// OS 崩溃或断电时丢失最近未刷盘的写入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "mode", content = "flush_interval_ms")]
+#[serde(tag = "mode")]
 pub enum SyncMode {
     /// 每次写事务 commit 即 fsync（默认，最强持久性）。
     #[default]
     Sync,
-    /// 后台合并提交：单 key 写入入队，每 `flush_interval_ms` 毫秒合并提交一次。
-    ///
-    /// 单位：毫秒。建议 1-10ms；过小退化为 Sync，过大增加丢失窗口。
-    GroupCommit(u64),
     /// 跳过 fsync，依赖 OS page cache 异步刷盘。
-    ///
-    /// 调用方需周期性调用 [`crate::common::runtime::state::Store::sync`] 显式持久化。
     NoSync,
 }
 
@@ -728,19 +758,10 @@ impl Default for FailoverConfig {
 impl FailoverConfig {
     /// 校验时序参数关系满足故障转移安全约束。
     ///
-    /// 调用方：[`ActantConfig::validate`]。在启动时调用以尽早发现配置错误。
-    ///
-    /// # 约束
-    ///
-    /// 1. `heartbeat_interval_ms > 0`：心跳间隔必须为正。
-    /// 2. `failure_timeout_ms > heartbeat_interval_ms`：超时阈值必须大于心跳间隔，
-    ///    确保至少一次心跳机会（建议 3 倍以上，但此处仅强制最小约束）。
-    /// 3. `lease_duration_ms > failure_timeout_ms`：租约时长必须大于故障检测阈值，
-    ///    防止双主。
-    /// 4. `lease_expiry_check_interval_secs > 0`：扫描周期必须为正。
-    /// 5. `lease_expiry_check_interval_secs * 1000 <= lease_duration_ms / 2`：
-    ///    扫描周期超过半个租期时，失效租约滞留与本节点「无有效租约仍在驱动」
-    ///    的双主窗口被放大（字段文档约束升级为强制）。
+    /// 启动时由 [`ActantConfig::validate`] 调用，违反即启动失败。五条约束的
+    /// 清单、单位与违反后果见 `docs/architecture/failover.md`「时间参数」；
+    /// 字段级约束写在各自字段文档里。返回
+    /// [`ActantError::Config`](crate::common::ActantError::Config) 指明不满足项。
     pub fn validate(&self) -> Result<(), crate::common::ActantError> {
         if self.heartbeat_interval_ms == 0 {
             return Err(crate::common::ActantError::Config(format!(
@@ -766,13 +787,16 @@ impl FailoverConfig {
                 self.lease_expiry_check_interval_secs
             )));
         }
-        if self.lease_expiry_check_interval_secs * 1000 > self.lease_duration_ms / 2 {
+        // 等价于 secs * 1000 > lease_ms / 2，但不做乘法：u64 用户输入下
+        // 乘法在 debug 构建会 panic、release 构建回绕绕过校验（嵌套下取整
+        // 等价：floor(floor(x/2)/1000) == floor(x/2000)）。
+        if self.lease_expiry_check_interval_secs > self.lease_duration_ms / 2000 {
             return Err(crate::common::ActantError::Config(format!(
                 "failover.lease_expiry_check_interval_secs ({}) must satisfy \
-                 {}ms <= lease_duration_ms / 2 ({}), to keep stale-lease latency \
+                 {}s <= lease_duration_ms / 2 ({}ms), to keep stale-lease latency \
                  within half a lease period",
                 self.lease_expiry_check_interval_secs,
-                self.lease_expiry_check_interval_secs * 1000,
+                self.lease_expiry_check_interval_secs,
                 self.lease_duration_ms / 2
             )));
         }

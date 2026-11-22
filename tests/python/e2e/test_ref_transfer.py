@@ -44,11 +44,11 @@ from typing import Any
 import pytest
 
 import actant
-from actant import Runtime
+from actant import Runtime, flow
 from actant._internal.tasks.ref import Ref
 from actant.exceptions import NotFoundError
 from actant.tasks import task
-from tests.python._helpers import connect_peers
+from tests.python._helpers import connect_peers, wait_until
 from tests.python._helpers import ref_tasks as rt
 
 # 100MB 验收值：e2e 分层超时 180s（conftest），实测远低于上限。
@@ -105,6 +105,49 @@ def two_nodes() -> Iterator[tuple[Runtime, Runtime]]:
     rt_b.start()
     try:
         assert connect_peers(rt_a, rt_b, timeout_s=15.0), "P2P connection failed"
+        yield rt_a, rt_b
+    finally:
+        rt_b.stop()
+        rt_a.stop()
+        shutil.rmtree(dir_a, ignore_errors=True)
+        shutil.rmtree(dir_b, ignore_errors=True)
+
+
+@pytest.fixture
+def two_labeled_nodes() -> Iterator[tuple[Runtime, Runtime]]:
+    """两个带 ``node`` 标签的双节点：A 用 ``label_affinity`` 把 node=b 的
+    flow 节点派发到 B。"""
+    from actant.actant import _ActantConfig, _NetworkConfig
+
+    dir_a = tempfile.mkdtemp(prefix="actant-flow-a-")
+    dir_b = tempfile.mkdtemp(prefix="actant-flow-b-")
+    rt_a = Runtime(
+        name="flow-a",
+        data_dir=dir_a,
+        config=_ActantConfig(
+            payload_signing_key="",
+            network=_NetworkConfig(preset="local"),
+            node_labels={"node": "a"},
+        ),
+        route_policy="label_affinity",
+    )
+    rt_b = Runtime(
+        name="flow-b",
+        data_dir=dir_b,
+        config=_ActantConfig(
+            payload_signing_key="",
+            network=_NetworkConfig(preset="local"),
+            node_labels={"node": "b"},
+        ),
+    )
+    rt_a.start()
+    rt_b.start()
+    try:
+        assert connect_peers(rt_a, rt_b, timeout_s=15.0), "P2P connection failed"
+        assert wait_until(
+            lambda: any(p["node_id"] == rt_b.node_id for p in rt_a.peers()),
+            timeout_s=15.0,
+        ), "B 的心跳未出现在 A 的路由视图，无法把 flow 节点派发到 B"
         yield rt_a, rt_b
     finally:
         rt_b.stop()
@@ -199,6 +242,56 @@ class TestRefTransfer:
 
         assert digest == _sha(expected)
         assert consumer.ref() is None
+
+    def test_remote_node_large_result_back_to_origin(self, two_nodes) -> None:
+        """远端执行节点的大结果回传 origin：控制面只传引用，origin 按引用拉取。
+
+        执行节点（B）产出 >4MiB 结果时，回传路径若直接内联正文会撞上 wire 帧
+        上限与 origin 的解码上限。修复后 B 先把结果落本地 blob，wire 只传引用
+        帧；origin（A）按引用跨节点拉取还原。
+        """
+        rt_a, rt_b = two_nodes
+        # 32MiB：超过默认 16 MiB wire 帧上限。未引用化时结果正文会在回传时被
+        # 接收方按帧上限拒绝并无限重投；引用化后 wire 只传引用。
+        size = 32 * 1024 * 1024
+        expected = _sha_streamed(size)
+
+        with actant.use_runtime(rt_a):
+            handle = task(rt.produce_big).submit_to(
+                rt_b.node_id,
+                size,
+                endpoint_addr=rt_b.listen_addresses()["endpoint_addr"],
+            )
+            value = handle.result(timeout=150)
+
+        assert isinstance(value, bytes)
+        assert len(value) == size
+        assert _sha(value) == expected
+
+    def test_remote_flow_node_large_result(self, two_labeled_nodes) -> None:
+        """远端执行的 flow 节点大结果：执行节点引用化 → origin actor 入账 → 拉取。
+
+        这是 ``>4MiB 挂起`` P0 的远端组合路径：节点在 B 执行，结果经 wire 回到
+        A 的 workflow actor（引用帧），flow 正常封口，``.result()`` 跨节点拉取。
+        """
+        rt_a, _ = two_labeled_nodes
+        size = 5 * 1024 * 1024
+        expected = _sha_streamed(size)
+
+        @task(tags=["node=b"], timeout_ms=60_000)
+        def produce(size: int) -> bytes:
+            return (bytes(range(256)) * (size // 256 + 1))[:size]
+
+        @flow(name="wf-remote-large")
+        def pipeline(size: int) -> bytes:
+            return produce.submit(size).result()
+
+        with actant.use_runtime(rt_a):
+            result = pipeline(size)
+
+        assert isinstance(result, bytes)
+        assert len(result) == size
+        assert _sha(result) == expected
 
     def test_ref_survives_blob_missing(self, two_nodes) -> None:
         """Ref 指向的 blob 缺失：消费方收到语义化错误，节点不挂起不崩溃。

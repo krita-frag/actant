@@ -12,10 +12,10 @@ Actant 采用 **Rust + iroh** 构建核心运行时，通过 **PyO3** 暴露给 
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-git clone https://github.com/actant/actant.git
+git clone https://github.com/krita-frag/actant.git
 cd actant
 uv sync
-uv run maturin develop
+uv run maturin develop --features test-support          # test-support: 开发/测试需要故障注入钩子
 
 uv run python -c "import actant; print(actant.__version__)"
 ```
@@ -32,7 +32,7 @@ def add(a: int, b: int) -> int:
 
 @task(retries=3, retry_delay_ms=100, timeout_ms=5000)
 def fetch(url: str) -> str:
-    ...  # 自动重试 3 次，每次间隔 100ms，单次超时 5s
+    ...  # 自动重试 3 次，基础间隔 100ms（指数退避），单次超时 5s
 
 with Runtime() as rt:
     handle = add.submit(2, 3)    # 异步提交，返回 AsyncResult
@@ -68,14 +68,16 @@ with Runtime():
     print(pipeline(2, 3))  # (2+3)*2 = 10
 ```
 
-`@flow` 广播 `submitted` → `started` → `completed` / `failed` 生命周期事件。工作流惰性创建：函数体第一次 `Task.submit` 或进入等待点时建槽。
+`@flow` 广播 `submitted` → `started` → `completed` / `failed` / `cancelled` 生命周期事件。工作流惰性创建：函数体第一次 `Task.submit` 或进入等待点时建槽。
 
 ## 示例
 
 ```bash
-uv run python examples/quickstart.py            # ERH 全流程：ask/perform/emit/impossible
+uv run python examples/quickstart.py            # ERH 全流程：ask/emit/impossible
 uv run python examples/custom_capability.py     # 自定义 capability、handler 链组合
 uv run python examples/flow_pipeline.py         # 真实 DAG 流水线：分支/汇合/依赖/失败路径
+uv run python examples/lan_discovery.py         # 局域网 PeerBeacon 组播发现 + Dialer 直连
+uv run python examples/metrics_server.py        # Prometheus /metrics HTTP 端点
 ```
 
 ## 文档
@@ -104,7 +106,7 @@ cargo clippy --all-targets -- -D warnings
 ruff check actant tests/python
 mypy actant
 
-uv run pytest benches/python/ --benchmark-only
+uv run python benches/python/run_bench.py
 cargo bench
 ```
 
@@ -122,4 +124,4 @@ uv run actant worker --max-concurrent-tasks 8 --scheduler priority
 uv run actant worker --resume
 ```
 
-显式指定 `--data-dir`（或 `Runtime(data_dir=...)`）时，节点默认使用 `preset="local"`（公网 DNS + relay 发现）；不指定时使用临时目录并默认 `preset="none"`（仅 loopback）。内网部署应显式使用 `--discovery none` 并配置 bootstrap。部署与发现配置见 `docs/guide/deployment.md`。
+节点的默认发现 preset 由是否显式指定 `--data-dir`（或 `Runtime(data_dir=...)`）决定；内网部署应显式使用 `--discovery none` 并配置 bootstrap。规则与部署配置见 `docs/guide/deployment.md`。

@@ -6,10 +6,7 @@ use super::*;
 /// 构造一个不拉取任何 worker 子进程的进程池分发器，供 `init_worker` 传递
 /// （`init_worker` 仅存储调度器，不在测试中真正派发任务）。
 fn hermetic_dispatcher() -> Arc<dyn TaskDispatcher> {
-    Arc::new(
-        ProcessTaskDispatcher::new(0, WorkerLaunchSpec::default(), 1, Vec::new(), None)
-            .expect("process task dispatcher init"),
-    )
+    Arc::new(ProcessTaskDispatcher::without_workers(Vec::new()))
 }
 
 #[test]
@@ -125,7 +122,6 @@ fn similar_named_path_not_rejected_by_ancestor_check() {
 // ───────────────────────── init_actor_system 测试 ─────────────────────────
 
 use crate::common::WorkerConfig;
-use crate::runtime::dispatcher::WorkerLaunchSpec;
 use crate::runtime::workflow::FailoverManager;
 use crate::test_support::MockTransport;
 use tempfile::tempdir;
@@ -135,16 +131,21 @@ fn make_node(id: &str) -> NodeId {
 }
 
 #[test]
-fn init_actor_system_binds_node_id_without_persistence() {
-    // actor 系统为系统 actor 专用本地运行时：只绑定 node_id 与事件总线，
-    // 不接 data_dir——mailbox 与 actor 状态是进程内存活对象，跨重启不保留
+fn init_actor_system_binds_node_id_and_config_without_persistence() {
+    // actor 系统为系统 actor 专用本地运行时：绑定 node_id、ActorConfig 与事件
+    // 总线，不接 data_dir——mailbox 与 actor 状态是进程内存活对象，跨重启不保留
     //（工作流恢复由 orchestrator 的统一历史承载）。
     let node_id = make_node("node-A");
     let tap = EventTap::new();
-    let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
-    let _ = &result_feed;
-    let system = init_actor_system(&node_id, &tap).unwrap();
+    let config = crate::common::ActorConfig {
+        mailbox_capacity: 7,
+        stop_timeout_ms: 123,
+    };
+    let system = init_actor_system(&node_id, &config, &tap).unwrap();
     assert_eq!(system.node_id(), Some(&node_id));
+    // 配置必须真正进入 ActorSystem；否则 mailbox_capacity 会静默退回默认值。
+    assert_eq!(system.config.mailbox_capacity, 7);
+    assert_eq!(system.config.stop_timeout_ms, 123);
 }
 
 // ───────────────────────── 节点身份（identity.key）测试 ─────────────────────────
@@ -183,7 +184,8 @@ async fn init_orchestrator_without_data_dir_returns_new_orchestrator() {
     let orchestrator = init_orchestrator(None, &node_id, &config, None)
         .await
         .unwrap();
-    assert!(Arc::strong_count(&orchestrator) >= 1);
+    // 内存路径：新编排器无任何已注册工作流，无待恢复任务。
+    assert!(orchestrator.recover_ready_tasks().is_empty());
 }
 
 #[tokio::test]
@@ -227,11 +229,13 @@ fn runtime_builder_with_data_dir_chains() {
 async fn make_failover(node_id: &NodeId, network: &Arc<dyn Transport>) -> Arc<FailoverManager> {
     let actor_system = Arc::new(ActorSystem::new());
     let workflow_actor_id = ActorId::workflow(node_id);
-    Arc::new(FailoverManager::new(
+    Arc::new(FailoverManager::with_config(
         node_id.clone(),
         network.clone(),
         actor_system,
         workflow_actor_id,
+        crate::common::FailoverConfig::default(),
+        None,
     ))
 }
 
@@ -249,6 +253,7 @@ async fn init_worker_with_fifo_scheduler_spawns_actor_and_returns_worker() {
     let labels = std::collections::BTreeMap::new();
 
     let worker = init_worker(WorkerInitParams {
+        signing_key: &[],
         scheduler: None,
         orchestrator_ingest: false,
         node_id: &node_id,
@@ -270,7 +275,6 @@ async fn init_worker_with_fifo_scheduler_spawns_actor_and_returns_worker() {
     .expect("init_worker FIFO ok");
 
     assert_eq!(worker.node_id(), &node_id);
-    assert!(worker.scheduler_actor_id().is_some());
 }
 
 #[tokio::test]
@@ -287,6 +291,7 @@ async fn init_worker_with_priority_scheduler_spawns_actor() {
     let labels = std::collections::BTreeMap::new();
 
     let worker = init_worker(WorkerInitParams {
+        signing_key: &[],
         scheduler: None,
         orchestrator_ingest: false,
         node_id: &node_id,
@@ -324,6 +329,7 @@ async fn init_worker_with_unknown_scheduler_kind_returns_config_error() {
     let labels = std::collections::BTreeMap::new();
 
     let result = init_worker(WorkerInitParams {
+        signing_key: &[],
         scheduler: None,
         orchestrator_ingest: false,
         node_id: &node_id,
@@ -350,7 +356,7 @@ async fn init_worker_with_unknown_scheduler_kind_returns_config_error() {
 }
 
 #[tokio::test]
-async fn init_worker_attaches_optional_actor_ids_when_provided() {
+async fn init_worker_accepts_optional_actor_ids() {
     let node_id = make_node("node-I");
     let network: Arc<dyn Transport> = Arc::new(MockTransport::new("node-I"));
     let tap = EventTap::new();
@@ -364,7 +370,8 @@ async fn init_worker_attaches_optional_actor_ids_when_provided() {
     let workflow_actor_id = ActorId::workflow(&node_id);
     let dag_gossip_actor_id = ActorId::dag_gossip(&node_id);
 
-    let worker = init_worker(WorkerInitParams {
+    init_worker(WorkerInitParams {
+        signing_key: &[],
         scheduler: None,
         orchestrator_ingest: false,
         node_id: &node_id,
@@ -384,9 +391,6 @@ async fn init_worker_attaches_optional_actor_ids_when_provided() {
     })
     .await
     .expect("init_worker with actor ids ok");
-
-    // 通过 worker 的 scheduler_actor_id 验证 spawn 成功。
-    assert!(worker.scheduler_actor_id().is_some());
 }
 
 // ───────────────────────── RuntimeBuilder 测试 ─────────────────────────
@@ -467,6 +471,7 @@ async fn failed_build_after_key_registration_does_not_leak_wire_key() {
 
     let envelope = crate::common::WireEnvelope::wrap(crate::common::WireMessage::NodeHeartbeat(
         crate::common::NodeHeartbeat {
+            inventory_version: 1,
             signature: None,
             labels: std::collections::BTreeMap::new(),
             platform: None,
@@ -497,6 +502,28 @@ async fn failed_build_after_key_registration_does_not_leak_wire_key() {
             "failed build must not leave the node's wire key registered"
         );
     }
+}
+
+#[tokio::test]
+async fn build_passes_actor_config_to_actor_system() {
+    let dir = tempdir().unwrap();
+    let node_id = make_node("node-build-actor-config");
+    let mut config = make_test_config();
+    config.actor.mailbox_capacity = 9;
+    config.actor.stop_timeout_ms = 77;
+
+    let runtime = RuntimeBuilder::new(node_id, config)
+        .with_data_dir(dir.path().to_str().unwrap().to_string())
+        .build()
+        .await
+        .expect("build should succeed");
+
+    // 配置必须真正进入 ActorSystem；否则 mailbox_capacity / stop_timeout_ms
+    // 会在生产路径静默退回默认值。
+    assert_eq!(runtime.actor_system().config.mailbox_capacity, 9);
+    assert_eq!(runtime.actor_system().config.stop_timeout_ms, 77);
+
+    runtime.shutdown().await.expect("shutdown should succeed");
 }
 
 #[tokio::test]
@@ -585,10 +612,6 @@ async fn build_worker_has_scheduler_and_failover() {
         .expect("build should succeed");
 
     let worker = runtime.worker().expect("worker should be set");
-    assert!(
-        worker.scheduler_actor_id().is_some(),
-        "scheduler actor should be spawned"
-    );
     assert_eq!(
         worker.node_id(),
         runtime.node_id(),
@@ -599,7 +622,9 @@ async fn build_worker_has_scheduler_and_failover() {
 }
 
 #[tokio::test]
-async fn build_capability_runtime_has_handlers_registered() {
+async fn build_capability_runtime_has_store_handler_registered() {
+    use crate::runtime::capability::StoreReq;
+
     let dir = tempdir().unwrap();
     let node_id = make_node("node-build-6");
     let config = make_test_config();
@@ -610,11 +635,23 @@ async fn build_capability_runtime_has_handlers_registered() {
         .await
         .expect("build should succeed");
 
-    // build 应注册内置 capability handlers。
-    let cap = runtime.capability();
-    assert!(
-        cap.capability_count() > 0,
-        "capability metas should be registered"
+    // build 必须把本节点 LMDB 安装进 capability runtime：真实读写一次。
+    let capability = runtime.capability();
+    capability
+        .perform_store(StoreReq::Put {
+            key: b"cap".to_vec(),
+            value: b"wired".to_vec(),
+        })
+        .await
+        .expect("store handler should be registered and writable");
+    assert_eq!(
+        capability
+            .perform_store(StoreReq::Get {
+                key: b"cap".to_vec()
+            })
+            .await
+            .expect("store read should succeed"),
+        Some(b"wired".to_vec())
     );
 
     runtime.shutdown().await.expect("shutdown ok");
@@ -633,30 +670,17 @@ async fn build_actor_system_has_workflow_and_failover_actors() {
         .expect("build should succeed");
 
     let actor_system = runtime.actor_system();
-    // WorkflowActor、FailoverActor、DagGossipActor、SchedulerActor 应均已 spawn。
+    // WorkflowActor、DagGossipActor 应均已 spawn（FailoverManager 无 Actor
+    // 消息面，由后台循环驱动，不在 Actor 系统中）。
+    let actors = actor_system.list_actors();
+    let spawned = |id: &crate::common::ActorId| actors.iter().any(|a| a == id);
     assert!(
-        actor_system
-            .actor_status(&ActorId::workflow(&node_id))
-            .is_some(),
+        spawned(&ActorId::workflow(&node_id)),
         "WorkflowActor should be spawned"
     );
     assert!(
-        actor_system
-            .actor_status(&ActorId::failover(&node_id))
-            .is_some(),
-        "FailoverActor should be spawned"
-    );
-    assert!(
-        actor_system
-            .actor_status(&ActorId::dag_gossip(&node_id))
-            .is_some(),
+        spawned(&ActorId::dag_gossip(&node_id)),
         "DagGossipActor should be spawned"
-    );
-    assert!(
-        actor_system
-            .actor_status(&ActorId::scheduler(&node_id))
-            .is_some(),
-        "SchedulerActor should be spawned"
     );
 
     runtime.shutdown().await.expect("shutdown ok");
@@ -697,7 +721,7 @@ fn lease_key(workflow_id: &crate::common::WorkflowId) -> String {
 /// 端到端验证「租约写盘 → 重启恢复 → 过期清理」在生产装配下真的通电。
 ///
 /// 这三条路径都以 `FailoverManager::with_config(.., Some(store))` 为前提。
-/// 若 `RuntimeBuilder::build` 退回 `FailoverManager::new()`（`store: None`），
+/// 若 `RuntimeBuilder::build` 退回 `FailoverManager::with_config(.., None)`（`store: None`），
 /// 它们会全部静默变成 no-op：重启后租约表清零（控制面可能重复接管同一
 /// 工作流）、过期键永不清理。断言因此只走 builder，不手工构造 manager。
 #[tokio::test]
@@ -779,11 +803,10 @@ fn make_signed_node(id: &str, name: &str, signing_key: &[u8]) -> DagNode {
     DagNode {
         task_id: crate::common::TaskId::from(id.to_string()),
         name: name.to_string(),
-        payload: crate::common::payload::sign(signing_key, b"").unwrap(),
+        payload: crate::common::payload::sign(signing_key, Vec::new()),
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        metadata: std::collections::HashMap::new(),
         tags: Vec::new(),
         quota: None,
     }
@@ -856,13 +879,19 @@ async fn build_redispatches_recovered_pending_tasks_only() {
 
     let worker = runtime.worker().expect("worker injected");
     let task = worker
-        .scheduler()
+        .scheduler_clone()
         .try_dequeue()
         .await
+        .expect("dequeue must succeed")
         .expect("recovered ready task t2 should be re-enqueued");
     assert_eq!(task.id.to_string(), "t2", "only t2 should be redispatched");
     assert!(
-        worker.scheduler().try_dequeue().await.is_none(),
+        worker
+            .scheduler_clone()
+            .try_dequeue()
+            .await
+            .expect("dequeue must succeed")
+            .is_none(),
         "no other task may be redispatched: t1 is Completed (no re-run), t3 has unfinished dependencies"
     );
 
@@ -870,19 +899,17 @@ async fn build_redispatches_recovered_pending_tasks_only() {
 }
 
 // ───────────────────────── 注入缝「真实接入」验证 ─────────────────────────
-// 6 个 `RuntimeBuilder::with_*` 缝中，`with_event_log`/`with_task_dispatcher`/
-// `with_orchestrator_ingest` 已被既有测试与 `examples/rust_embed.rs` 接入验证。
-// `with_scheduler` 由下方哨兵调度器用例断言「真实接管」，`with_transport` 由
-// `build_uses_injected_transport` 断言「传送层原样采纳」。
+// `with_event_log`/`with_task_dispatcher`/`with_orchestrator_ingest` 已被既有
+// 测试与 `examples/rust_embed.rs` 接入验证。`with_scheduler` 由下方哨兵调度器
+// 用例断言「真实接管」，`with_transport` 由 `build_uses_injected_transport`
+// 断言「传送层原样采纳」。
 //
-// `with_discovery` 无法端到端断言：它唯一的作用点是内置 `NetworkManager`
-// 的 iroh endpoint 构造，需要真实身份与网络绑定；它与 `with_transport` 的
-// 互斥关系由 `build_rejects_transport_and_discovery_together` 守护。
+// `with_discovery` / `with_role` 因零生产调用方删除（未接线缝不保留）。
 
 /// 始终报告 `len() == 7`、`is_empty() == false` 的哨兵调度器。
 ///
 /// 默认 FIFO/priority 在空队列下 `len()` 为 0。注入后若能通过
-/// `worker.scheduler().len()` 读到哨兵值，即证明注入策略被 `SchedulerActor`
+/// `worker.scheduler_clone()` 读到哨兵值，即证明注入策略被 `TaskQueue`
 /// 包装并权威接管（而非回退到 config 选的内置策略）。
 struct SentinelScheduler;
 
@@ -900,14 +927,17 @@ impl crate::runtime::workflow::Scheduler for SentinelScheduler {
     ) -> std::result::Result<(), crate::common::ActantError> {
         Ok(())
     }
-    async fn dequeue(&self) -> Option<crate::common::TaskDefinition> {
-        None
+    async fn try_dequeue(
+        &self,
+    ) -> std::result::Result<Option<crate::common::TaskDefinition>, crate::common::ActantError>
+    {
+        Ok(None)
     }
-    async fn try_dequeue(&self) -> Option<crate::common::TaskDefinition> {
-        None
-    }
-    async fn dequeue_batch(&self, _limit: usize) -> Vec<crate::common::TaskDefinition> {
-        Vec::new()
+    async fn dequeue_batch(
+        &self,
+        _limit: usize,
+    ) -> std::result::Result<Vec<crate::common::TaskDefinition>, crate::common::ActantError> {
+        Ok(Vec::new())
     }
     async fn remove_workflow_tasks(&self, _workflow_id: &crate::common::WorkflowId) -> usize {
         // 哨兵值：注入接管断言的观察点（纯队列操作、无副作用）。
@@ -915,49 +945,35 @@ impl crate::runtime::workflow::Scheduler for SentinelScheduler {
     }
 }
 
-/// 注入缝 `with_scheduler` 的「真实接管」断言：注入后 `worker.scheduler()`
-/// 必须就是该实现——回退到内置 FIFO/priority 时哨兵值不会透传。
+/// 注入缝 `with_scheduler` 的「真实接管」断言：必须**经 `RuntimeBuilder` 构建**，
+/// 注入后 worker 的调度器就是该实现——builder 漏传时会退回内置 FIFO，
+/// 哨兵值不会出现。
 #[tokio::test]
-async fn init_worker_uses_injected_scheduler() {
-    let node_id = make_node("node-Sentinel");
-    let network: Arc<dyn Transport> = Arc::new(MockTransport::new("node-Sentinel"));
-    let tap = EventTap::new();
-    let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
-    let actor_system = Arc::new(ActorSystem::new());
-    let dispatcher = hermetic_dispatcher();
-    let failover = make_failover(&node_id, &network).await;
-    let handle = tokio::runtime::Handle::current();
-    let labels = std::collections::BTreeMap::new();
+async fn runtime_builder_with_scheduler_takes_effect() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node_id = make_node("node-SEAM-scheduler");
+    let mut mock = MockTransport::new("node-SEAM-scheduler");
+    mock.local_peer_id = node_id.as_str().to_string();
 
-    let worker = init_worker(WorkerInitParams {
-        scheduler: Some(Arc::new(SentinelScheduler)),
-        orchestrator_ingest: false,
-        node_id: &node_id,
-        network: &network,
-        tap,
-        result_feed,
-        node_labels: &labels,
-        route_policy: None,
-        scheduler_kind: scheduler_kind::FIFO,
-        worker_config: &WorkerConfig::default(),
-        actor_system: actor_system.clone(),
-        task_dispatcher: dispatcher,
-        failover: &failover,
-        tokio_handle: handle,
-        workflow_actor_id: None,
-        dag_gossip_actor_id: None,
-    })
-    .await
-    .expect("init_worker with injected scheduler ok");
+    let runtime = RuntimeBuilder::new(node_id, ActantConfig::default())
+        .with_data_dir(dir.path().to_string_lossy().into_owned())
+        .with_transport(Arc::new(mock))
+        .with_scheduler(Arc::new(SentinelScheduler))
+        .with_task_dispatcher(hermetic_dispatcher())
+        .build()
+        .await
+        .expect("build with injected scheduler");
 
+    let worker = runtime.worker().expect("worker must be initialized");
     assert_eq!(
         worker
-            .scheduler()
+            .scheduler_clone()
             .remove_workflow_tasks(&crate::common::WorkflowId::from("sentinel-wf"))
             .await,
         42,
-        "哨兵调度器必须真实接管（remove_workflow_tasks 透传哨兵值），而不是回退到内置 FIFO"
+        "哨兵调度器必须经 builder 真实接管，而不是回退到内置 FIFO"
     );
+    runtime.shutdown().await.expect("shutdown ok");
 }
 
 /// `with_transport` 的「真实接管」：注入的传输层必须被 Runtime 原样采纳。
@@ -987,32 +1003,6 @@ async fn build_uses_injected_transport() {
         "注入的传输层必须原样采纳，而不是换成内置 NetworkManager"
     );
     runtime.shutdown().await.expect("shutdown ok");
-}
-
-/// `with_transport` 与 `with_discovery` 互斥。
-///
-/// `discovery` 的唯一消费者是内置 `NetworkManager`；注入 transport 后它会被
-/// 静默丢弃。两者同给属于装配误解，必须在启动期失败而不是留下「配了没生效」。
-#[tokio::test]
-async fn build_rejects_transport_and_discovery_together() {
-    use crate::runtime::network::NoDiscovery;
-
-    let transport: Arc<dyn Transport> = Arc::new(MockTransport::new("node-SEAM-both"));
-    // `Runtime` 不是 `Debug`，因此不能直接用 `expect_err`。
-    let err = match RuntimeBuilder::new(make_node("node-SEAM-both"), ActantConfig::default())
-        .with_transport(transport)
-        .with_discovery(Arc::new(NoDiscovery))
-        .build()
-        .await
-    {
-        Ok(_) => panic!("transport + discovery must be rejected at build time"),
-        Err(e) => e,
-    };
-
-    assert!(
-        matches!(&err, ActantError::Config(msg) if msg.contains("mutually exclusive")),
-        "expected Config error mentioning mutual exclusion, got: {err:?}"
-    );
 }
 
 /// 记录 `append` 次数的事件日志桩：委托 `MemoryEventLog` 并统计 append 批次，
@@ -1050,17 +1040,6 @@ impl crate::runtime::state::event_log::EventLog for RecordingEventLog {
         self.inner.read_after(topic, after)
     }
 
-    fn latest(
-        &self,
-        topic: &str,
-    ) -> crate::common::Result<Option<crate::runtime::state::event_log::LogEntry>> {
-        self.inner.latest(topic)
-    }
-
-    fn count(&self, topic: &str) -> crate::common::Result<usize> {
-        self.inner.count(topic)
-    }
-
     fn append_batch(
         &self,
         topic: &str,
@@ -1089,19 +1068,28 @@ impl crate::runtime::state::event_log::EventLog for RecordingEventLog {
     }
 }
 
+/// 注入缝 `with_event_log` 的「真实接管」断言：必须**经 `RuntimeBuilder` 构建**，
+/// 工作流提交事件要落在注入实现里，而不是内置 LMDB 日志。
 #[tokio::test]
-async fn injected_event_log_receives_workflow_submission() {
-    let dir = tempdir().unwrap();
+async fn runtime_builder_with_event_log_takes_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let node_id = make_node("node-SEAM-eventlog");
+    let mut mock = MockTransport::new("node-SEAM-eventlog");
+    mock.local_peer_id = node_id.as_str().to_string();
     let log = Arc::new(RecordingEventLog::new());
-    let orchestrator = init_orchestrator(
-        Some(dir.path().to_str().unwrap()),
-        &make_node("node-event-log-seam"),
-        &ActantConfig::default(),
-        Some(log.clone()),
-    )
-    .await
-    .unwrap();
 
+    let runtime = RuntimeBuilder::new(node_id, ActantConfig::default())
+        .with_data_dir(dir.path().to_string_lossy().into_owned())
+        .with_transport(Arc::new(mock))
+        .with_event_log(log.clone())
+        .with_task_dispatcher(hermetic_dispatcher())
+        .build()
+        .await
+        .expect("build with injected event log");
+
+    let orchestrator = runtime
+        .orchestrator_handle()
+        .expect("orchestrator must be initialized");
     let wf = crate::common::WorkflowId::from("wf-event-log-seam");
     let mut dag = Dag::new();
     dag.add_node(make_signed_node("t1", "only", b"test-signing-key"))
@@ -1112,6 +1100,7 @@ async fn injected_event_log_receives_workflow_submission() {
         log.appends.load(std::sync::atomic::Ordering::Relaxed) >= 2,
         "submit must append Submitted + NodeAdded through the injected EventLog"
     );
+    runtime.shutdown().await.expect("shutdown ok");
 }
 
 /// build 在无持久化（内存模式编排器）时不应重派发任何任务。
@@ -1124,7 +1113,6 @@ async fn build_without_store_redispatches_nothing() {
     let orchestrator = init_orchestrator(None, &node_id, &config, None)
         .await
         .unwrap();
-    assert!(Arc::strong_count(&orchestrator) >= 1);
     let recovered = orchestrator.recover_ready_tasks();
     assert!(
         recovered.is_empty(),
@@ -1185,4 +1173,26 @@ fn read_node_id_rejects_corrupt_identity_file() {
 
     let err = read_node_id(&path).expect_err("corrupt identity must fail");
     assert!(err.to_string().contains("identity.key corrupt"));
+}
+
+// ───────────────────────── store 接线冒烟 ─────────────────────────
+
+/// 主存储经 builder 装配后可用：配置线程贯通，put 即写即读。
+#[tokio::test]
+async fn build_wires_store_sync_mode_sync() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut config = make_test_config();
+    config.store.sync_mode = crate::common::SyncMode::Sync;
+
+    let node_id = make_node("node-build-sync");
+    let runtime = RuntimeBuilder::new(node_id, config)
+        .with_data_dir(dir.path().to_str().unwrap().to_string())
+        .with_task_dispatcher(hermetic_dispatcher())
+        .build()
+        .await
+        .expect("build with sync store");
+
+    runtime.store().put("wired-key", b"wired").await.unwrap();
+    let seen = runtime.store().get("wired-key").await.unwrap();
+    assert_eq!(seen, Some(b"wired".to_vec()));
 }

@@ -47,24 +47,74 @@ Kernel 是事实源；Driver 与 Worker 都可以崩溃重启，不能持有唯�
 - 结果通过 `AsyncResult` 回传；大结果走 `ValueStore`，小结果走内联值。
 - 任务节点完成后不会因重放再次执行；未完成节点在 failover 后可能被重新调度。
 
-## 驱动模型（当前基线）
+## 结果回灌与裁决
+
+本地 worker 的结果帧正文**对 Rust 不透明**：业务失败由 worker 编码进正文
+（`[1B 成功标志][payload]`），`ProcessTaskDispatcher` 对成功与失败都返回
+`Ok(Ok(body))`。只有 Python 侧能区分二者，因此编排推进与重试裁决由 Python 事件
+泵解析后经 `report_task_result` 发起，Rust 侧再经 `ON_TASK_RESULT` 单入口回灌
+orchestrator。
+
+裁决取值：
+
+| 裁决 | 含义 | 提交方句柄 |
+| --- | --- | --- |
+| `retry` | 已按 `delay_ms` 把重试任务重新入队本节点调度器 | 保持等待，不发布失败事件 |
+| `final` | 终局失败 | 结算为失败 |
+| `ignored` | 迟到重复失败被忽略（结果回灌是 at-least-once，重复不得翻转已裁决状态） | 保持等待真实终态 |
+| `superseded` | 本代已被放弃，新代结果在途 | 保持等待 |
+| `none` | fencing 拒绝 / 淘汰守卫 / 完成 / 取消入账 / actor 确定性拒绝 | 结算（不会再有结果帧） |
+
+未绑定 `ActorSystem` 的 Worker 测试路径返回 `none`：编排是可选能力，缺失不应让
+任务本身失败，与本地事件发布路径的降级语义一致。
+
+### orchestrator 侧失败裁决
+
+`handle_task_failure` 是 flow 任务的唯一重试执行者。节点 `RetryPolicy` 仍有余量
+且任务/工作流未终态时，把任务从 `Running` 直接重置回 `Pending`（`attempt` 同步
+递增，fencing 前提），返回 `Retry` 与重试间隔；余量耗尽或不可重试则回退到工作流级
+失败语义并返回 `Final`。派发侧 payload 头部 retries 为 0（Python flow 提交路径置
+0），worker 层不重试，两层不会叠加。
+
+裁决按「后续是否还有结果帧」二分：
+
+- `Ignored`：仅限重试在途（任务 `Pending` 且 `retry_count > 0`）——真实终态会经
+  重试结果帧到达，调用方保持等待，不得把已排定重试的任务改写为 Failed；
+- `Settled`：任务已终态（重复回灌）或本地已终态化的未封口合成失败——不会再有结果
+  帧，调用方须结算句柄。
+
+`Ignored` 与 `Final` 必须可区分：结果回灌整体是 at-least-once（重试队列重投 +
+直连 / gossip 三路），把迟到重复失败当终局发布会让提交方句柄在重试在途时被错误置
+为失败，甚至已 `Completed` 之后被翻转。
+
+## 状态查询的两个面
+
+`get_workflow_state` 返回完整快照（含 `tasks[*].result`）；`get_workflow_state_summary`
+只返回 `state` / `error` / 计数，不构造 `tasks` 子字典、不克隆任何结果字节。
+
+等待终态的轮询必须用 summary：一个 M 任务的 flow 在 50ms 轮询下，完整快照意味着
+每秒约 20·M 次结果拷贝。收尾路径同理——确认终态后再按需取一次完整快照。
+
+## 驱动模型
 
 Rust 侧的等待点是异步的：等待不会阻塞 actor 消息循环。  
-Python 侧的 `host_flows` 默认仍是**串行阻塞驱动**（`BlockingDriver`）：一个 flow 在
-`wait_signal` / `sleep` 上 park 时，同一 host 的后续 workflow 不会被驱动。
+Python 侧的 `host_flows` 负责扫描 journal、跳过 `continue_as_new` 后代与裁决
+工作流级超时；驱动只执行重放闭包。替换驱动不改变本文描述的 journal 与重放契约。
 
-驱动通过 `FlowDriver` 协议注入（`actant/driver.py`）：`host_flows` 负责扫描 journal、
-跳过 `continue_as_new` 后代与裁决工作流级超时，驱动只执行重放闭包。替换驱动不改变
-本文描述的 journal 与重放契约。
+`host_flows(driver=None)` 默认使用唯一内建驱动 `EventLoopDriver`：
 
-- `BlockingDriver`（默认）：在当前线程同步重放，并发上限为 1。
-- `ThreadedDriver(max_workers=N)`：每个 flow 一个线程，park 不再阻塞其他 flow；
-  并发上限为 N，超限显式抛 `InvalidStateError`，不无限建线程。`once=True` 返回时
-  只保证重放已派发，调用方需在停止 Runtime 前 `driver.join()`。
-- `AsyncDriver`：单个 event loop 承载全部 `@aio.flow`，park 只挂起协程、不占线程；
-  同步 `@flow` 交给有界线程池，避免阻塞 loop。每次 `spawn` 后须 `join()`，停止前
-  `close()`（或使用 `with AsyncDriver() as driver:`）。
-- 线程数与内存随并发数线性增长，千级是线程模型的实际上界；万级并发使用 `AsyncDriver`。
+- 所有重放闭包统一是协程：`async def` flow 在单个 event loop 上 `await`，
+  park 只挂起协程、不占线程；
+- 同步 flow 体由 `run_in_executor` 交给该 loop 的默认执行器，阻塞等待点不会
+  卡住 loop；
+- 执行器线程懒创建、上限固定（32），不随 flow 数量增长，loop 关闭时统一回收；
+- `@flow` 的同步直接调用同样走协程重放，由一次性 loop + 单 worker 执行器驱动，
+  调用返回时回收；
+- 同步 flow 体不在调用线程执行：调用方 `ContextVar` 经 `copy_context` 传递，
+  `threading.local` 状态不会跨线程，请用 `ContextVar` 承载 flow 内上下文。
+
+自动创建的驱动由 `host_flows` 自己收尾：`once=True` 会在全部重放完成后才返回。
+显式传入驱动时由调用方负责 `join()` / `close()`。
 
 绑定层另提供 `Runtime._wait_wait_point_async`：返回 asyncio awaitable，等待点唤醒时
 通过 `call_soon_threadsafe` 完成 Future，语义与阻塞版 `_wait_wait_point` 相同。它复用
@@ -74,15 +124,16 @@ Python 侧的 `host_flows` 默认仍是**串行阻塞驱动**（`BlockingDriver`
 
 ## 异步工作流
 
-`@aio.flow` 与 `@flow` 共享**同一套** journal、重放与等待点语义，差别只是函数体为
-`async def`，等待时 `await` 而不是阻塞线程。函数体首个参数是 `AsyncFlowContext`：
+只有一个 `@flow` 装饰器：`def` 与 `async def` 共享**同一套** journal、重放与等待点
+语义，差别只是 `async def` 在等待时 `await` 而不是阻塞线程。`async def` 的函数体
+首个参数是 `AsyncFlowContext`：
 
 ```python
 import actant
-from actant.aio import AsyncDriver
-from actant.aio import AsyncFlowContext
+from actant.driver import EventLoopDriver
+from actant.workflow import AsyncFlowContext
 
-@actant.aio.flow
+@actant.flow
 async def approve(ctx: AsyncFlowContext, doc: str) -> str:
     await ctx.sleep(60)                                  # timer 等待点
     decision = (await ctx.wait_signal("approval")).decode()
@@ -91,12 +142,16 @@ async def approve(ctx: AsyncFlowContext, doc: str) -> str:
 
 with actant.Runtime() as rt:
     handle = actant.start_flow("approve", "doc-1", runtime=rt)
-    with AsyncDriver() as driver:
-        actant.host_flows(runtime=rt, once=True, driver=driver)
+    # 常驻 host 或需要中途投递信号时显式持有驱动：
+    with EventLoopDriver() as driver:
+        actant.host_flows(runtime=rt, driver=driver)
         rt.signal_wait_point(handle.workflow_id, "approval", b"ok")
         driver.join()
     print(handle.result())
 ```
+
+直接调用 `await approve("doc-1")` 时无需手动创建驱动；`host_flows` 会在未传
+`driver` 时自动选择 `EventLoopDriver`。
 
 约束与语义：
 
@@ -106,8 +161,8 @@ with actant.Runtime() as rt:
   上游 `task_id` 仍作为 DAG 依赖传给 orchestrator；完成后节点不因重放再执行。
 - 流程上下文用 `ContextVar` 隔离：同一 event loop 上的多个协程在 `await` 之间不会
   互相污染线程局部状态。
-- `AsyncDriver` 是单一 loop + 惰性线程；10,000 个 parked flow 的线程数保持恒定，
-  结果与唤醒延迟见 `tests/python/integration/test_async_driver.py`。
+- `EventLoopDriver` 是单一 loop + 惰性线程；10,000 个 parked flow 的线程数保持恒定，
+  结果与唤醒延迟见 `tests/python/integration/test_event_loop_driver.py`。
 
 ## 基线测量
 
@@ -138,7 +193,7 @@ uv run python benches/python/task_throughput.py --tasks 20 --timeout-case --cras
 | journal 事件契约 | `tests/python/integration/test_journal_contract.py` |
 | worker 崩溃恢复 | `tests/python/e2e/test_multi_node_reliability.py`（`TestWorkerKillIsolation`；心跳与判死单测见 `tests/rust/unit/runtime/workflow/failover.rs`） |
 | async flow 复用等待点 / 重放 | `tests/python/integration/test_async_flow.py` |
-| 万级 async flow 并发与恒定线程数 | `tests/python/integration/test_async_driver.py` |
+| 万级 async flow 并发与恒定线程数 | `tests/python/integration/test_event_loop_driver.py` |
 
 新增或修改上述语义时，必须同时更新对应测试；测试是契约的可执行定义。
 

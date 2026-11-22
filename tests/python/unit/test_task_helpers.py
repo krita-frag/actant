@@ -9,11 +9,12 @@ import pytest
 
 from actant._internal.tasks.context import TaskContext, _task_context_scope
 from actant._internal.tasks.helpers import (
+    RETRY_MAX_DELAY_MS,
     _emit_task_event,
     _execute_with_cancellation,
     _interruptible_sleep,
+    _retry_delay_ms,
     _safe_serialize,
-    _suppress_pickle_errors,
 )
 from actant.exceptions import SerializationError, TaskCancelledError
 
@@ -29,6 +30,12 @@ class _FakeCancelToken:
 
     def cancel(self) -> None:
         self._event.set()
+
+
+def test_retry_delay_saturates_at_extreme_index() -> None:
+    """极大重试序号不得让指数溢出为 inf（会抛 OverflowError 中断重试）。"""
+    assert _retry_delay_ms(100, 10_000) == RETRY_MAX_DELAY_MS
+    assert _retry_delay_ms(0, 10_000) == 0
 
 
 def test_interruptible_sleep_returns_on_cancel() -> None:
@@ -182,34 +189,6 @@ def test_task_context_scope_restores_on_exception() -> None:
         assert get_task_context() is outer
 
 
-def test_suppress_pickle_errors_swallows_pickle_related_exception() -> None:
-    """抑制范围限定为 pickle 反序列化相关异常族（UnpicklingError/TypeError/
-    AttributeError/ValueError），族内异常静默。"""
-
-    class _Bad:
-        def __reduce__(self) -> None:
-            raise ValueError("bad")
-
-    with _suppress_pickle_errors():
-        cloudpickle.dumps(_Bad())
-
-
-def test_suppress_pickle_errors_reraises_other_exceptions() -> None:
-    """pickle 相关异常族之外的异常（如 RuntimeError）照常向上抛出，不静默。"""
-
-    class _Bad:
-        def __reduce__(self) -> None:
-            raise RuntimeError("bad")
-
-    with pytest.raises(RuntimeError, match="bad"), _suppress_pickle_errors():
-        cloudpickle.dumps(_Bad())
-
-
-def test_suppress_pickle_errors_no_exception() -> None:
-    with _suppress_pickle_errors() as mgr:
-        assert isinstance(mgr, _suppress_pickle_errors)
-
-
 def test_fake_cancel_token() -> None:
     token = _FakeCancelToken()
     assert not token.is_cancelled()
@@ -276,6 +255,46 @@ def test_event_batcher_close_joins_flush_thread() -> None:
     # 重复 close 应为 no-op（不阻塞、不抛异常）。
     batcher.close()
     assert batcher._flush_thread is None
+
+
+def test_event_batcher_flush_serializes_concurrent_batches() -> None:
+    """并发 flush 不得交错派发：后一批必须等前一批派发完。
+
+    ``buffer`` 的锁只保护「取批」，不保护「派发」。两个 flush 并发时，各自取走
+    一批后交错执行 ``_render``，订阅者看到的事件顺序就与入队顺序相反。
+    ``_flush_lock`` 把「取批 + 派发」串成一整段，本用例守住这条不变量。
+    """
+    from actant._internal.tasks.helpers import _EventBatcher
+
+    rendered: list[str] = []
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def _render(kind: str, task_id: str, workflow_id: str, kwargs: dict[str, object]) -> None:
+        if task_id == "first":
+            first_started.set()
+            release_first.wait(timeout=5.0)
+        rendered.append(task_id)
+
+    batcher = _EventBatcher(render=_render, flush_interval_ms=0, flush_threshold=100)
+    batcher.add("started", "first", "wf1")
+
+    first_flush = threading.Thread(target=batcher.flush)
+    first_flush.start()
+    assert first_started.wait(timeout=2.0), "first batch should have entered render"
+
+    batcher.add("started", "second", "wf1")
+    second_flush = threading.Thread(target=batcher.flush)
+    second_flush.start()
+    # 第一批仍卡在 render 上：第二批必须被 _flush_lock 挡住。
+    time.sleep(0.2)
+    assert rendered == [], "second flush interleaved with the in-flight batch"
+
+    release_first.set()
+    first_flush.join(timeout=5.0)
+    second_flush.join(timeout=5.0)
+    assert rendered == ["first", "second"], "batches must dispatch in admission order"
+    batcher.close()
 
 
 def test_event_batcher_close_flushes_pending_events(monkeypatch: pytest.MonkeyPatch) -> None:

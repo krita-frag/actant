@@ -48,6 +48,13 @@ pub struct RouteContext {
     /// 本地剩余并发槽位，供"远端是否真的更空"的比较
     /// （内置策略据此避免把任务转发到比本地更拥挤的节点）。
     pub local_available_slots: u32,
+    /// 本地最大并发槽位（`max_concurrent_tasks`）。`0` 表示提交专用节点——
+    /// 无论何时都不可能本地执行；内置策略据此把"无候选可转"的提交专用
+    /// 节点交给 Defer/starvation 语义（30s 上界），而不是落入弹跳预算
+    /// （总时长 ≈ 5×500ms，小于一个心跳间隔，健康但慢的环境会把任务
+    /// 推入永久 Failed）。与 `local_available_slots == 0`（暂时满载，
+    /// 本地排队是合法语义）严格区分。
+    pub local_max_slots: u32,
     /// 心跳 TTL（毫秒）：距上次心跳超过该时长的 peer 视为失联。
     /// 与 failover 的 `failure_timeout_ms` 同源，由 Worker 传入。
     pub heartbeat_ttl_ms: u64,
@@ -130,6 +137,20 @@ pub(crate) fn is_eligible(ctx: &RouteContext, candidate: &RouteCandidate, now_ms
         && quota_available(&candidate.available_quotas, ctx.required_quota.as_deref())
 }
 
+/// 本节点能否直接承接该任务：角色可执行 + 未 draining + 标签匹配 + 配额可用。
+///
+/// 两个内置策略都要做这项判断（「本地是否可用」是路由的共同前提），
+/// 集中一处避免四条件谓词各写一遍后条件漂移。
+fn local_fits(ctx: &RouteContext) -> bool {
+    ctx.local_role.can_execute_locally()
+        && !ctx.local_draining
+        // 提交专用节点（max=0）永远无法本地执行：不纳入会让"无候选可转"
+        // 的任务坠入转发弹跳预算（活性缺陷），而非 Defer 的 starvation 上界。
+        && ctx.local_max_slots > 0
+        && labels_match(&ctx.local_labels, &ctx.required_tags)
+        && quota_available(&ctx.local_available_quotas, ctx.required_quota.as_deref())
+}
+
 /// 候选的全序：角色优先、槽位降序、最大槽位降序、节点名稳定排序。
 ///
 /// 排序之后的首元素与 [`best_peer`] 的单遍结果一致。
@@ -197,13 +218,10 @@ pub struct DefaultRoutePolicy;
 
 impl RoutePolicy for DefaultRoutePolicy {
     fn select_target(&self, ctx: &RouteContext, candidates: &[RouteCandidate]) -> RouteDecision {
-        let local_fits = ctx.local_role.can_execute_locally()
-            && !ctx.local_draining
-            && labels_match(&ctx.local_labels, &ctx.required_tags)
-            && quota_available(&ctx.local_available_quotas, ctx.required_quota.as_deref());
+        let local_ok = local_fits(ctx);
         let best = best_peer(ctx, candidates);
         let Some(best) = best else {
-            return if local_fits {
+            return if local_ok {
                 RouteDecision::Local
             } else {
                 RouteDecision::Defer {
@@ -211,7 +229,7 @@ impl RoutePolicy for DefaultRoutePolicy {
                 }
             };
         };
-        if local_fits && best.available_slots <= ctx.local_available_slots {
+        if local_ok && best.available_slots <= ctx.local_available_slots {
             return RouteDecision::Local;
         }
         remote(best)
@@ -227,11 +245,7 @@ pub struct LabelAffinityRoutePolicy;
 
 impl RoutePolicy for LabelAffinityRoutePolicy {
     fn select_target(&self, ctx: &RouteContext, candidates: &[RouteCandidate]) -> RouteDecision {
-        if ctx.local_role.can_execute_locally()
-            && !ctx.local_draining
-            && labels_match(&ctx.local_labels, &ctx.required_tags)
-            && quota_available(&ctx.local_available_quotas, ctx.required_quota.as_deref())
-        {
+        if local_fits(ctx) {
             return RouteDecision::Local;
         }
         match best_peer(ctx, candidates) {
@@ -268,6 +282,7 @@ mod tests {
             local_role: NodeRole::Both,
             local_draining: false,
             local_available_slots: 0,
+            local_max_slots: 2,
             heartbeat_ttl_ms: 15_000,
             local_labels: BTreeMap::new(),
             required_tags: Vec::new(),
@@ -384,6 +399,25 @@ mod tests {
         );
     }
 
+    /// 提交专用节点（max=0）在无候选可转时走 Defer（30s starvation 上界），
+    /// 而非坠入转发弹跳预算——弹跳总时长（≈5×500ms）小于一个心跳间隔，
+    /// 健康但慢的收敛环境曾把任务推入永久 Failed（活性缺陷）。
+    #[test]
+    fn submit_only_node_without_candidates_defers() {
+        let mut ctx = ctx();
+        ctx.local_max_slots = 0;
+        assert_eq!(
+            DefaultRoutePolicy.select_target(&ctx, &[]),
+            RouteDecision::Defer {
+                reason: defer_reason(&ctx)
+            }
+        );
+        // 有合格候选时照常转发（提交专用节点的常态路径）。
+        let c = cand("b", 5, 8, 100);
+        let expected = remote(&c);
+        assert_eq!(DefaultRoutePolicy.select_target(&ctx, &[c]), expected);
+    }
+
     #[test]
     fn skips_never_heartbeat_peers() {
         let mut c = cand("never", 5, 8, 0);
@@ -400,6 +434,7 @@ mod tests {
         // 本地 3 槽空闲 ≥ peer 3：转发无收益，本地执行。
         let local = RouteContext {
             local_available_slots: 3,
+            local_max_slots: 4,
             ..ctx()
         };
         assert_eq!(

@@ -17,11 +17,23 @@ pub fn decode_postcard<T>(bytes: &[u8]) -> Result<T>
 where
     T: serde::de::DeserializeOwned,
 {
-    if bytes.len() > MAX_DECODE_SIZE {
+    decode_postcard_with_limit(bytes, MAX_DECODE_SIZE)
+}
+
+/// 与 [`decode_postcard`] 相同，但使用调用方提供的上限。
+///
+/// 传输层已按 `max_message_size` 拒绝超限帧；合法的大载荷（如远端任务结果）
+/// 可能大于默认的 [`MAX_DECODE_SIZE`]（4 MiB）。这类边界按帧上限解码，
+/// 避免“帧被接受、解码被拒绝”造成结果永久重试。
+pub fn decode_postcard_with_limit<T>(bytes: &[u8], limit: usize) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    if bytes.len() > limit {
         return Err(ActantError::Serialization(format!(
-            "decode rejected: {} bytes exceeds MAX_DECODE_SIZE ({} bytes)",
+            "decode rejected: {} bytes exceeds decode limit ({} bytes)",
             bytes.len(),
-            MAX_DECODE_SIZE
+            limit
         )));
     }
     postcard::from_bytes(bytes).map_err(|e| ActantError::Serialization(e.to_string()))

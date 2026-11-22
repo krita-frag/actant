@@ -102,9 +102,6 @@ class FakeNode:
     def delay_heartbeat(self, ms: int) -> None:
         self.heartbeat_delay = ms
 
-    def inject_hlc_drift(self, ms: int) -> None:
-        self.clock_drift = ms
-
     def set_max_concurrent_tasks(self, new_max: int) -> None:
         self.max_concurrent = new_max
 
@@ -150,7 +147,6 @@ class FakeBackend:
                 FaultKind.SPLIT,
                 FaultKind.ISOLATE,
                 FaultKind.PAUSE_HEARTBEAT,
-                FaultKind.CLOCK_DRIFT,
             }
         ),
         resources=True,

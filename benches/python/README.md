@@ -1,11 +1,12 @@
 # Python 层性能基准测试
 
-Actant Python API 性能基准测试套件，覆盖任务调度、gather 并行等待、
-flow 编译执行、事件批量化、payload 大小、并发扩展性等热点路径。
+Actant Python API 性能基准：独立脚本形态（run_bench.py 与三个可独立运行的
+观测脚本），覆盖任务调度与 flow 端到端路径。pytest-benchmark 风格的
+bench_*.py 轨道已删除（不在 CI 执行范围，属双轨死设施）。
 
 ## 运行方式
 
-### 1. 独立运行（推荐：输出 Markdown 表格，无需 pytest-benchmark）
+### 1. 独立运行（推荐：输出 Markdown 表格）
 
 ```bash
 # 完整运行（约 5-10 分钟）
@@ -19,13 +20,10 @@ flow 编译执行、事件批量化、payload 大小、并发扩展性等热点�
 
 # 输出 JSON 报告供后续对比
 .venv/bin/python benches/python/run_bench.py --json /tmp/bench.json
-```
 
-### 2. 通过 pytest-benchmark 运行（CI 友好，可对比基线）
-
-```bash
-.venv/bin/python -m pytest benches/python/ --benchmark-only
-.venv/bin/python -m pytest benches/python/ --benchmark-only -k gather
+# 延后项基准证据（host 扫描 / flow 结果落盘 / worker 大帧）
+.venv/bin/python benches/python/deferred_bench.py
+.venv/bin/python benches/python/deferred_bench.py --quick
 ```
 
 ## 前置条件
@@ -53,15 +51,13 @@ flow 编译执行、事件批量化、payload 大小、并发扩展性等热点�
 
 ## 测试覆盖
 
-| 文件 | 分组 | 测量内容 |
+| 文件 | 形态 | 测量内容 |
 |------|------|----------|
-| `bench_task_dispatch.py` | task_dispatch | 单任务 submit→result 端到端延迟 |
-| `bench_gather.py` | gather | `actant.gather` 并行等待吞吐 |
-| `bench_flow.py` | flow | 命令式 vs DAG 编译式 flow 对比 |
-| `bench_events.py` | events | 事件批量化 + silent 跳过开销 |
-| `bench_payload.py` | payload | 输入/输出大小对延迟的影响 |
-| `bench_concurrency.py` | concurrency | 10/100/1000 并发任务扩展性 |
-| `bench_pool.py` | pool | 进程池冷启动、池化收益、超时强杀回收延迟（独立脚本） |
+| `run_bench.py` | 独立驱动 | 调度与 flow 端到端分组基准（nightly bench.yml 执行） |
+| `bench_pool.py` | 独立脚本 | 进程池冷启动、池化收益、超时强杀回收延迟 |
+| `deferred_bench.py` | 独立脚本 | 延后项证据：host 扫描、flow 返回值落盘、worker 大帧读取 |
+| `task_throughput.py` | 独立脚本 | 任务吞吐观测 |
+| `flow_concurrency.py` | 独立脚本 | flow 并发观测 |
 
 ## 输出指标
 

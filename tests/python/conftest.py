@@ -96,7 +96,7 @@ def _check_native_extension_freshness() -> None:
 
     过期 ``.so`` 的典型症状是大量 ``Broken pipe`` 或 worker 模块入口不一致；
     在 session 启动时直接失败并指向 ``maturin develop``，比逐个测试报错更可
-    行动。设置 ``ACTANT_SKIP_BUILD_CHECK=1`` 可跳过（仅用于无法重建的排查）。
+    行动（测试需要 ``--features test-support`` 才有故障注入钩子）。设置 ``ACTANT_SKIP_BUILD_CHECK=1`` 可跳过（仅用于无法重建的排查）。
     """
     if os.environ.get("ACTANT_SKIP_BUILD_CHECK") == "1":
         return
@@ -111,7 +111,7 @@ def _check_native_extension_freshness() -> None:
         "原生扩展早于 Rust 源码，测试可能跑在过期实现上：\n"
         f"  extension: {extension}\n"
         f"  source:    {newest[1]}\n"
-        "请先运行 `uv run maturin develop` 重建，再重跑测试；"
+        "请先运行 `uv run maturin develop --features test-support` 重建，再重跑测试；"
         "确需跳过可设置 ACTANT_SKIP_BUILD_CHECK=1。",
         pytrace=False,
     )
@@ -149,8 +149,8 @@ def _force_offline_discovery():
     """强制离线发现 for 整个测试 session。
 
     设置 ``ACTANT_DISCOVERY=none`` 让 Rust 运行时使用 iroh Minimal preset
-    （loopback bind，无 DNS Pkarr，无 relay）。否则默认 local preset 在
-    sandbox/CI 环境会阻塞 15s ready timeout。
+    （loopback bind，无 DNS Pkarr，无 relay）。否则 local preset（显式 --data-dir
+    时的默认）在 sandbox/CI 环境会阻塞 15s ready timeout。
 
     跨节点 e2e 用例通过显式 ``connect_peers`` 建立连接，不依赖发现；本
     fixture 对整个 session 无条件生效，没有 opt-out 标记。
@@ -335,22 +335,9 @@ def pytest_sessionfinish(session: Session, exitstatus: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def wait_until(predicate, timeout_s: float = 10.0, interval_s: float = 0.05):
-    """轮询同步 predicate 直到返回真或超时。
-
-    返回 predicate 最后一次结果。用于非异步场景等待状态就绪。
-    """
-    deadline = time.monotonic() + timeout_s
-    last = None
-    while time.monotonic() < deadline:
-        last = predicate()
-        if last:
-            return last
-        time.sleep(interval_s)
-    return last
-
-
 @pytest.fixture(name="wait_until")
 def wait_until_fixture():
-    """提供 wait_until 同步轮询辅助。"""
+    """提供 wait_until 同步轮询辅助（权威实现见 ``_helpers.network``）。"""
+    from tests.python._helpers.network import wait_until
+
     return wait_until

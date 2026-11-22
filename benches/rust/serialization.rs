@@ -43,7 +43,7 @@ fn make_node(idx: usize) -> DagNode {
         retry_policy: Some(RetryPolicy::default()),
         timeout_ms: Some(30_000),
         priority: 0,
-        metadata: std::collections::HashMap::new(),
+
         tags: Vec::new(),
         quota: None,
     }

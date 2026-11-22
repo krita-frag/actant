@@ -61,8 +61,8 @@ fn make_pyerr(cls: &RwLock<Option<Py<PyAny>>>, message: &str) -> PyErr {
 /// 使用 `register_exceptions` 中缓存的 Python 端异常类构造 `PyErr`，
 /// 确保 Rust 抛出的异常与 Python 用户 `except` 的类是同一个，
 /// 跨语言边界保留错误类型信息。
-/// 孤儿规则禁止跨 crate 实现 `From<ActantError> for PyErr`——
-/// 改用自由函数；调用点经 `actant_error_to_pyerr(x)` 的全部替换为 `actant_error_to_pyerr(x)`。
+/// 孤儿规则禁止在绑定层为外部的 `ActantError` 实现
+/// `From<ActantError> for PyErr`，故以自由函数形式提供类型保留转换。
 pub fn actant_error_to_pyerr(err: ActantError) -> PyErr {
     let message = err.to_string();
     match &err {
@@ -70,9 +70,7 @@ pub fn actant_error_to_pyerr(err: ActantError) -> PyErr {
             make_pyerr(&EXC_STORAGE, &message)
         }
         ActantError::Network(_) => make_pyerr(&EXC_NETWORK, &message),
-        ActantError::Serialization(_) | ActantError::Postcard(_) => {
-            make_pyerr(&EXC_SERIALIZATION, &message)
-        }
+        ActantError::Serialization(_) => make_pyerr(&EXC_SERIALIZATION, &message),
         ActantError::Actor(_) => make_pyerr(&EXC_ACTOR, &message),
         ActantError::Workflow(_) => make_pyerr(&EXC_WORKFLOW, &message),
         ActantError::Task(_) => make_pyerr(&EXC_TASK, &message),
@@ -84,6 +82,8 @@ pub fn actant_error_to_pyerr(err: ActantError) -> PyErr {
         ActantError::Timeout(_) => make_pyerr(&EXC_TIMEOUT, &message),
         ActantError::Cancelled(_) => make_pyerr(&EXC_CANCELLED, &message),
         ActantError::InvalidState(_) => make_pyerr(&EXC_INVALID_STATE, &message),
+        // 无专用 Python 异常类：认证失败以 `ActantError` 基类抛出，kind 保留在消息里。
+        ActantError::Unauthorized(_) => make_pyerr(&EXC_ACTANT, &message),
         ActantError::Replay(_) => make_pyerr(&EXC_REPLAY, &message),
         ActantError::Internal(_) => make_pyerr(&EXC_INTERNAL, &message),
     }

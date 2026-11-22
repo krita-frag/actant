@@ -42,19 +42,6 @@ def test_layer_clear() -> None:
     assert len(rt.handlers("MyRouter")) == 0
 
 
-def test_replace_handler() -> None:
-    rt = Runtime()
-    rt.layer("MyRouter", kind="ask").chain(lambda x: x)
-    rt.replace_handler("MyRouter", lambda x: "new")
-    assert len(rt.handlers("MyRouter")) == 1
-
-
-def test_replace_handler_unknown_capability() -> None:
-    rt = Runtime()
-    with pytest.raises(KeyError):
-        rt.replace_handler("Unknown", lambda x: x)
-
-
 def test_custom_capability_requires_kind() -> None:
     rt = Runtime()
     with pytest.raises(ValueError, match="requires explicit kind"):

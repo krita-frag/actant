@@ -11,9 +11,9 @@ use crate::common::{
     STORE_KEY_WAIT,
 };
 use crate::runtime::state::event_log::{EventId, EventLog};
-use crate::runtime::state::{HybridLogicalClock, Store};
+use crate::runtime::state::Store;
 use crate::runtime::workflow::{
-    Dag, FailureScope, Phase, Terminal, WaitCondition, WaitPoint, WaitPointState, WorkflowExecution,
+    Dag, Phase, Terminal, WaitCondition, WaitPoint, WaitPointState, WorkflowExecution,
 };
 
 use super::{keys::*, types::*, Orchestrator, WorkflowStateSummary};
@@ -114,25 +114,7 @@ async fn discard_corrupt_workflow(
         return;
     }
     state.remove_workflow(workflow_id);
-    for key in [
-        dag_key(workflow_id),
-        exec_key(workflow_id),
-        pending_key(workflow_id),
-        result_key(workflow_id),
-        wait_key(workflow_id),
-        signal_buf_key(workflow_id),
-        context_key(workflow_id),
-        event_seq_key(workflow_id),
-    ] {
-        if let Err(e) = store.delete(&key).await {
-            tracing::warn!(
-                workflow = %workflow_id.as_str(),
-                key = %key,
-                error = %e,
-                "recover: failed to delete corrupt entry"
-            );
-        }
-    }
+    delete_all_workflow_keys(store, workflow_id).await;
     crate::metrics::inc_workflows_recovered_corrupt();
     tracing::warn!(
         workflow = %workflow_id.as_str(),
@@ -153,14 +135,77 @@ async fn discard_corrupt_workflow(
     }
 }
 
+/// 删除一个 workflow 的全部持久化槽位 key。
+///
+/// `discard_corrupt_workflow` 与 `evict_workflow` 共用：删除清单逐字重复
+/// 会让新增槽位时漏删其一，留下孤儿 key。结果分槽数量随完成任务数增长，
+/// 按前缀扫描合并进同一个删除事务——逐 key 提交在 `Sync` 模式下会退化为
+/// 同等数量的 fsync。
+async fn delete_all_workflow_keys(store: &crate::runtime::state::Store, workflow_id: &WorkflowId) {
+    let mut keys = vec![
+        dag_key(workflow_id),
+        exec_key(workflow_id),
+        pending_key(workflow_id),
+        result_key(workflow_id),
+        wait_key(workflow_id),
+        signal_buf_key(workflow_id),
+        context_key(workflow_id),
+        event_seq_key(workflow_id),
+    ];
+    match store.scan_prefix(&task_result_prefix(workflow_id)).await {
+        Ok(entries) => keys.extend(entries.into_iter().map(|(key, _)| key)),
+        Err(e) => tracing::warn!(
+            workflow = %workflow_id.as_str(),
+            error = %e,
+            "failed to scan task result slots for deletion"
+        ),
+    }
+    if let Err(e) = store.delete_batch(&keys).await {
+        tracing::warn!(
+            workflow = %workflow_id.as_str(),
+            count = keys.len(),
+            error = %e,
+            "failed to delete workflow keys"
+        );
+    }
+}
+
+/// 删除某工作流的全部任务结果分槽（终态打包后或淘汰时调用）。
+pub(super) async fn delete_task_result_keys(
+    store: &crate::runtime::state::Store,
+    workflow_id: &WorkflowId,
+) {
+    let prefix = task_result_prefix(workflow_id);
+    let entries = match store.scan_prefix(&prefix).await {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!(
+                workflow = %workflow_id.as_str(),
+                error = %e,
+                "failed to scan task result slots for deletion"
+            );
+            return;
+        }
+    };
+    let keys: Vec<String> = entries.into_iter().map(|(key, _)| key).collect();
+    if let Err(e) = store.delete_batch(&keys).await {
+        tracing::warn!(
+            workflow = %workflow_id.as_str(),
+            count = keys.len(),
+            error = %e,
+            "failed to delete task result slots"
+        );
+    }
+}
+
 /// 序列化单个持久化槽位；失败时记录日志并返回 `None`。
 fn encode_slot<E: std::fmt::Display>(
     slot_name: &str,
     workflow_id: &WorkflowId,
     encoded: std::result::Result<Vec<u8>, E>,
-) -> Option<Vec<u8>> {
+) -> Option<Arc<Vec<u8>>> {
     match encoded {
-        Ok(bytes) => Some(bytes),
+        Ok(bytes) => Some(Arc::new(bytes)),
         Err(e) => {
             tracing::error!(
                 workflow = %workflow_id.as_str(),
@@ -176,7 +221,9 @@ fn encode_slot<E: std::fmt::Display>(
 /// 单个工作流一轮落盘的全部槽位，以及该轮**捕获时**的事件水位。
 struct SlotSnapshot {
     workflow_id: WorkflowId,
-    entries: Vec<(String, Vec<u8>)>,
+    entries: Vec<(String, Arc<Vec<u8>>)>,
+    /// 本轮写入的结果分槽任务 ID。写盘成功后据此清除待写标记。
+    result_ids: Vec<TaskId>,
     /// 捕获时的水位。裁剪必须用它（而不是裁剪时刻的实时水位），否则会把
     /// 「捕获之后、落盘之前」新增的事件当成已吸收而删掉。
     watermark: Option<EventId>,
@@ -197,14 +244,48 @@ enum SlotOutcome {
 /// **全成全败**：exec/pending 快照与事件水位若分裂成「一个成功一个失败」，
 /// 重启后那段历史已被按水位裁剪，而快照里又没有它，历史不可恢复。因此任一
 /// 槽位失败即整体放弃，由调用方重新标脏、下一轮重试。
+/// 单次落盘 pass 的公共腿：collect → 写 → 重标脏 → 裁剪。后台循环与
+/// `flush_dirty` 共用同一序列，避免两处口径漂移（历史上"取消按 Cancelled
+/// 结算"一类口径修补曾因此双写）。
+///
+/// 写入失败返回 `Err`，且 drained 的工作流已整批重标脏（状态不丢，下一轮
+/// flush 重试）；快照序列化全失败不视为错误（重新标脏，下一轮拾取）。
+/// 调用方负责持有 `flush_lock` 并先 `drain_dirty`。
+async fn run_flush_pass(
+    state: &OrchestratorState,
+    store: &Store,
+    event_log: Option<&Arc<dyn EventLog>>,
+    config: &ActantConfig,
+    dirty_ids: &[WorkflowId],
+) -> Result<()> {
+    let plan = FlushPlan::collect(state, dirty_ids);
+    if plan.snapshots.is_empty() {
+        // 序列化全失败（或工作流已被淘汰）：重新标脏，不当作错误。
+        plan.mark_retry(state, false);
+        return Ok(());
+    }
+    if let Err(e) = store.put_batch_shared(&plan.entries()).await {
+        plan.mark_retry(state, true);
+        return Err(e);
+    }
+    plan.mark_retry(state, false);
+    // 水位已落盘：此刻裁剪"已进快照"的历史才是安全的。
+    plan.clear_persisted_results(state);
+    plan.trim_persisted(event_log, config);
+    Ok(())
+}
+
 fn collect_slots(state: &OrchestratorState, workflow_id: &WorkflowId) -> SlotOutcome {
-    let (watermark, exec_bytes, pending_bytes) = {
+    let (watermark, result_ids, exec_bytes, pending_bytes, dag_bytes) = {
         let Some(slot) = state.slots.get(workflow_id) else {
             return SlotOutcome::Gone;
         };
         // 水位先于快照捕获：保证任何已计入水位的状态变更必然已包含在快照中；
         // 反向窗口（捕获后、序列化前的变更）由重放幂等守卫兜底。
         let watermark = state.event_seq(workflow_id);
+        // 待写结果集合只读不清理：写盘成功后才按这些 ID 清除，收集后新完成
+        // 的任务留在集合里交给下一轮，不会被误标为已落盘。
+        let result_ids = state.pending_result_ids(workflow_id);
         let exec_bytes =
             match encode_slot("execution", workflow_id, serialize_rkyv(&slot.execution)) {
                 Some(b) => b,
@@ -215,10 +296,20 @@ fn collect_slots(state: &OrchestratorState, workflow_id: &WorkflowId) -> SlotOut
             Some(b) => b,
             None => return SlotOutcome::Failed,
         };
-        (watermark, exec_bytes, pending_bytes)
+        // dag 与 exec/pending/水位同批捕获：恢复闭合性要求「磁盘四元组
+        // {dag, exec, pending, 水位} 恒为同一时刻的一致快照」——dag 此前
+        // 只由 add_node/submit 的同步写推进，任何「journal 而不同步写 dag」
+        // 的路径都会重开「水位 ≥ NodeAdded 但 dag 缺节点」的缺口（重放命中
+        // 检测仅查 dag，缺节点会把已完成任务重建派发）。
+        let dag_bytes = match encode_slot("dag", workflow_id, serialize_rkyv(&slot.dag)) {
+            Some(b) => b,
+            None => return SlotOutcome::Failed,
+        };
+        (watermark, result_ids, exec_bytes, pending_bytes, dag_bytes)
     };
 
     let mut entries = vec![
+        (dag_key(workflow_id), dag_bytes),
         (exec_key(workflow_id), exec_bytes),
         (pending_key(workflow_id), pending_bytes),
     ];
@@ -247,9 +338,38 @@ fn collect_slots(state: &OrchestratorState, workflow_id: &WorkflowId) -> SlotOut
         }
     }
 
+    // 结果分槽：只写本轮新增的完成任务。每个结果只在首次落盘时拷贝一次，
+    // 之后不再随执行快照重编码。没有结果字节的待写条目（理论上不可达）保留
+    // 在待写集合里，由下一轮继续尝试。
+    let mut written_result_ids = Vec::with_capacity(result_ids.len());
+    if !result_ids.is_empty() {
+        let Some(slot) = state.slots.get(workflow_id) else {
+            return SlotOutcome::Gone;
+        };
+        for task_id in result_ids {
+            let Some(result) = slot
+                .execution
+                .tasks
+                .get(&task_id)
+                .and_then(|task| task.result.as_ref())
+            else {
+                tracing::warn!(
+                    workflow = %workflow_id.as_str(),
+                    task = %task_id.as_str(),
+                    "pending task result has no payload in execution; skipping result slot"
+                );
+                continue;
+            };
+            // 直接共享 `Arc`：写入线程只借切片，不再复制一份结果字节。
+            entries.push((task_result_key(workflow_id, &task_id), Arc::clone(result)));
+            written_result_ids.push(task_id);
+        }
+    }
+
     SlotOutcome::Ready(SlotSnapshot {
         workflow_id: workflow_id.clone(),
         entries,
+        result_ids: written_result_ids,
         watermark,
     })
 }
@@ -274,7 +394,7 @@ impl FlushPlan {
         Self { snapshots, retry }
     }
 
-    fn entries(&self) -> Vec<(String, Vec<u8>)> {
+    fn entries(&self) -> Vec<(String, Arc<Vec<u8>>)> {
         self.snapshots
             .iter()
             .flat_map(|s| s.entries.iter().cloned())
@@ -282,6 +402,9 @@ impl FlushPlan {
     }
 
     /// 把本轮未写成的工作流重新标脏（序列化失败与写入失败都走这里）。
+    ///
+    /// 结果分槽标记不在此清理：只有 `put_batch` 成功后才由
+    /// [`Self::clear_persisted_results`] 清除，失败时保持待写、下一轮重试。
     fn mark_retry(&self, state: &OrchestratorState, write_failed: bool) {
         for workflow_id in &self.retry {
             state.mark_dirty(workflow_id);
@@ -290,6 +413,13 @@ impl FlushPlan {
             for snapshot in &self.snapshots {
                 state.mark_dirty(&snapshot.workflow_id);
             }
+        }
+    }
+
+    /// 结果分槽与本轮快照同一事务提交成功：清除对应的待写标记。
+    fn clear_persisted_results(&self, state: &OrchestratorState) {
+        for snapshot in &self.snapshots {
+            state.clear_result_dirty(&snapshot.workflow_id, &snapshot.result_ids);
         }
     }
 
@@ -304,6 +434,158 @@ impl FlushPlan {
             );
         }
     }
+}
+
+/// 从 Store 恢复任务结果（执行快照的 rkyv 布局不携带结果）。
+///
+/// 优先按任务分槽读取；仍有 Completed 任务缺结果时回退到终态打包结果
+/// （终态落盘会删除分槽，二者必有其一）。返回最终仍缺结果的任务 ID。
+pub(super) async fn restore_task_results(
+    store: &crate::runtime::state::Store,
+    workflow_id: &WorkflowId,
+    execution: &mut WorkflowExecution,
+) -> Vec<TaskId> {
+    let prefix = task_result_prefix(workflow_id);
+    match store.scan_prefix(&prefix).await {
+        Ok(entries) => {
+            for (key, bytes) in entries {
+                let Some(task_id_str) = key.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let task_id = TaskId::from(task_id_str.to_string());
+                if let Some(task) = execution.tasks.get_mut(&task_id) {
+                    if task.state == Phase::Completed && task.result.is_none() {
+                        task.result = Some(Arc::new(bytes));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                workflow = %workflow_id.as_str(),
+                error = %e,
+                "failed to scan task result slots during recovery"
+            );
+        }
+    }
+
+    let missing = |execution: &WorkflowExecution| -> Vec<TaskId> {
+        execution
+            .tasks
+            .iter()
+            .filter(|(_, task)| task.state == Phase::Completed && task.result.is_none())
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    if missing(execution).is_empty() {
+        return Vec::new();
+    }
+
+    // 终态打包结果：按 task_id 升序包含全部 Completed 结果。
+    let packed = match store.get(&result_key(workflow_id)).await {
+        Ok(value) => value,
+        Err(e) => {
+            tracing::warn!(
+                workflow = %workflow_id.as_str(),
+                error = %e,
+                "failed to read packed workflow result during recovery"
+            );
+            None
+        }
+    };
+    if let Some(packed) = packed {
+        let items = match crate::common::unpack_payload(&packed) {
+            Ok(items) => items,
+            Err(e) => {
+                tracing::debug!(
+                    workflow = %workflow_id.as_str(),
+                    error = %e,
+                    "packed result is a single payload; treating as one result"
+                );
+                vec![packed]
+            }
+        };
+        let mut completed: Vec<TaskId> = execution
+            .tasks
+            .iter()
+            .filter(|(_, task)| task.state == Phase::Completed)
+            .map(|(id, _)| id.clone())
+            .collect();
+        completed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        if completed.len() == items.len() {
+            for (task_id, bytes) in completed.into_iter().zip(items) {
+                if let Some(task) = execution.tasks.get_mut(&task_id) {
+                    task.result = Some(Arc::new(bytes));
+                }
+            }
+        } else {
+            tracing::warn!(
+                workflow = %workflow_id.as_str(),
+                completed = completed.len(),
+                packed = items.len(),
+                "packed result count does not match completed tasks"
+            );
+        }
+    }
+
+    missing(execution)
+}
+
+/// 把 gossip 收到的结果分槽应用到执行快照（只填充 Completed 任务）。
+fn apply_task_results(execution: &mut WorkflowExecution, results: HashMap<TaskId, Arc<Vec<u8>>>) {
+    for (task_id, bytes) in results {
+        if let Some(task) = execution.tasks.get_mut(&task_id) {
+            if task.state == Phase::Completed {
+                task.result = Some(bytes);
+            }
+        }
+    }
+}
+
+/// 非终态执行快照的 Running→Pending 重置（recover / adopt / restore 共用）。
+///
+/// 只重置崩溃或接管时仍在 Running 的任务，attempt 同步递增（重派发推进派发
+/// 代数，旧代在途结果被 fencing 丢弃）。Failed 是已裁决的终态（Continue 策略
+/// 下工作流可能仍未终态），重置为 Pending 会让失败任务在恢复后绕过重试预算
+/// 重跑，故保持终态不动。
+fn reset_running_tasks(execution: &mut WorkflowExecution) {
+    if execution.is_terminal() {
+        return;
+    }
+    let task_ids: Vec<TaskId> = execution.tasks.keys().cloned().collect();
+    for tid in &task_ids {
+        if execution
+            .tasks
+            .get(tid)
+            .is_some_and(|task| task.state == Phase::Running)
+        {
+            execution.reset_task(tid, false, true);
+        }
+    }
+}
+
+/// 缺失 pending 快照时按「未完成前驱数」重建 pending 计数（降级重建）。
+///
+/// 已终态前驱（Completed/Failed/Cancelled）不应继续挡住后继；用总前驱数兜底
+/// 会把已完成前驱仍算作阻塞，恢复后没有任何 ready 任务，工作流停在 Running
+/// 永不推进。
+fn rebuild_pending(dag: &Dag, execution: &WorkflowExecution) -> HashMap<TaskId, usize> {
+    let mut pending = HashMap::new();
+    for node in dag.nodes() {
+        let unfinished = dag
+            .predecessors_of(&node.task_id)
+            .into_iter()
+            .filter(|pred| {
+                execution
+                    .tasks
+                    .get(&pred.task_id)
+                    .map(|task| !task.state.is_terminal())
+                    .unwrap_or(true)
+            })
+            .count();
+        pending.insert(node.task_id.clone(), unfinished);
+    }
+    pending
 }
 
 impl Orchestrator {
@@ -368,12 +650,17 @@ impl Orchestrator {
     }
 
     /// 记录任务派发事件。由 Worker 在任务被本地接受执行时经
-    /// WorkflowActor 调用，进入工作流统一历史。
+    /// WorkflowActor 调用。
+    ///
+    /// `TaskDispatched` 与 `TaskRunning` 一样不写 journal：重放对二者显式
+    /// no-op（派发/运行状态在快照加载时重置），journal 追加的同步 fsync 是
+    /// 纯审计成本；审计价值由 tracing 承担。
     pub(crate) fn log_task_dispatched(&self, workflow_id: &WorkflowId, task_id: &TaskId) {
-        self.log_event(JournalEvent::TaskDispatched {
-            workflow_id: workflow_id.clone(),
-            task_id: task_id.clone(),
-        });
+        tracing::debug!(
+            workflow = %workflow_id.as_str(),
+            task = %task_id.as_str(),
+            "task dispatched"
+        );
     }
 
     /// 从持久化 [Store] 恢复 orchestrator 状态。
@@ -427,21 +714,20 @@ impl Orchestrator {
             let wf_id = WorkflowId::from(wf_id_str.to_string());
             match rkyv::from_bytes::<WorkflowExecution, rkyv::rancor::Error>(&data) {
                 Ok(mut execution) => {
-                    if !execution.is_terminal() {
-                        let task_ids: Vec<TaskId> = execution.tasks.keys().cloned().collect();
-                        for tid in &task_ids {
-                            // 只重置崩溃时仍在 Running 的任务。Failed 是已裁决的
-                            // 终态（Continue 策略下工作流可能仍未终态），重置为
-                            // Pending 会让失败任务在重启后绕过重试预算重跑。
-                            if execution
-                                .tasks
-                                .get(tid)
-                                .is_some_and(|task| task.state == Phase::Running)
-                            {
-                                execution.reset_task(tid, false, true);
-                            }
-                        }
+                    // 执行快照不含结果：从分槽（或终态打包）补回。缺结果是
+                    // 数据损坏——分槽与快照同批写入、打包结果覆盖全部完成
+                    // 任务，正常路径不可能出现缺口。
+                    let missing = restore_task_results(&store, &wf_id, &mut execution).await;
+                    if !missing.is_empty() {
+                        tracing::warn!(
+                            workflow = %wf_id_str,
+                            missing = missing.len(),
+                            "recover: completed tasks missing result payload; marking workflow as corrupt"
+                        );
+                        corrupt.insert(wf_id);
+                        continue;
                     }
+                    reset_running_tasks(&mut execution);
                     if let Some(mut slot) = state.slots.get_mut(&wf_id) {
                         slot.execution = execution;
                     }
@@ -458,6 +744,7 @@ impl Orchestrator {
         }
 
         let pending_entries = store.scan_prefix(STORE_KEY_PENDING).await?;
+        let mut pending_restored: HashSet<WorkflowId> = HashSet::new();
         for (key, data) in pending_entries {
             let wf_id_str = key.strip_prefix(STORE_KEY_PENDING).unwrap_or(&key);
             let wf_id = WorkflowId::from(wf_id_str.to_string());
@@ -466,6 +753,7 @@ impl Orchestrator {
                     if let Some(mut slot) = state.slots.get_mut(&wf_id) {
                         slot.pending = pending;
                     }
+                    pending_restored.insert(wf_id);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -476,6 +764,18 @@ impl Orchestrator {
                     corrupt.insert(wf_id);
                 }
             }
+        }
+
+        // pending 快照缺失的工作流（journal-first 提交后未 flush 即崩溃，或
+        // 旧版本数据）：按「未完成前驱数」降级重建，对齐 adopt / restore 的
+        // 容错语义。此时 execution 已加载完毕，已完成前驱不再阻塞后继；
+        // DAG 阶段的占位 pending（全量前驱数，当时 execution 尚未加载）被覆盖。
+        for mut entry in state.slots.iter_mut() {
+            if pending_restored.contains(entry.key()) || corrupt.contains(entry.key()) {
+                continue;
+            }
+            let slot = entry.value_mut();
+            slot.pending = rebuild_pending(&slot.dag, &slot.execution);
         }
 
         // 等待点快照与事件水位：与 exec/pending 同批落盘的加速缓存。
@@ -697,10 +997,8 @@ impl Orchestrator {
             store: Some(store),
             event_log: event_log.clone(),
             node_id: None,
-            hlc: Arc::new(HybridLogicalClock::with_max_drift_ms(
-                config.network.hlc_max_drift_ms,
-            )),
             network: None,
+            origin_endpoint_cache: parking_lot::Mutex::new(None),
         };
 
         // 快照加载完成后重放其后的事件，恢复语义唯一化（快照 + 事件重放）。
@@ -752,26 +1050,22 @@ impl Orchestrator {
             }
         }
 
+        // 活跃工作流 gauge 播种：恢复出的非终态 slot 在本节点到达终态时
+        // complete_terminal 会 dec，此处不播种会负漂移。损坏剔除发生在
+        // 本点之前，不会误计。
+        for entry in orchestrator.state.slots.iter() {
+            if !entry.execution.is_terminal() {
+                crate::metrics::inc_active_workflows();
+            }
+        }
+
         Ok(orchestrator)
     }
 
     /// 重放各工作流水位之后的事件：recover = 快照 + 事件重放。
     ///
-    /// 事件按追加顺序重放，逐条按语义幂等推进：
-    /// - 任务事件复用 `WorkflowExecution::mark_task_completed` / `fail_task` /
-    ///   `cancel_task` 的既有守卫（终态守卫 + attempt fencing），重复/迟到
-    ///   事件被拒绝，不产生二次状态变更；
-    /// - 等待点事件幂等：已注册的 wait_key 跳过、已 Signaled 的等待点跳过；
-    /// - 节点事件：DAG 中已存在的节点跳过（快照加速），缺失节点从事件重建
-    ///   （增量提交的前置能力）。
-    ///
-    /// 重放不追加新事件、不发网络消息、不触发等待者唤醒（恢复期尚无等待者）。
-    /// 重放产生变更的工作流被标记脏，由后台 flush 把水位后的增量并入快照；
-    /// 重放中进入终态的工作流立即同步落盘（对齐 `fail_task` 的终态崩溃安全）。
-    ///
-    /// 返回**重放不可信**的工作流：读取失败或任一条事件无法解码。调用方必须
-    /// 丢弃它们（`discard_corrupt_workflow`）——只跳过重放会让快照里被重置为
-    /// Pending 的已完成任务重新入队。
+    /// 逐类事件的幂等依据、重放期不做哪些副作用、以及返回的「不可信清单」
+    /// 必须由调用方丢弃见 `docs/architecture/recovery.md`「事件重放」。
     async fn replay_events_after_watermarks(
         &self,
         event_log: Option<&dyn EventLog>,
@@ -876,13 +1170,21 @@ impl Orchestrator {
                 // mark_task_completed 内置终态守卫 + attempt fencing：快照已
                 // 包含的完成被拒绝，仅水位后的增量真正推进。
                 if slot.execution.mark_task_completed(&task_id, result, None) {
-                    // 与 compute_ready_successors 一致地递减后继 pending，
-                    // 保证 recover_ready_tasks 的 "pending == 0 且 Pending"
-                    // 过滤与崩溃前状态一致。
-                    for succ in slot.dag.successor_ids(&task_id) {
-                        if let Some(count) = slot.pending.get_mut(&succ) {
-                            *count = count.saturating_sub(1);
-                        }
+                    // 重放出来的结果同样需要分槽落盘：本轮快照不携带结果，
+                    // 下一次 flush 的 exec 快照无法承载它。
+                    self.state.mark_result_dirty(&workflow_id, &task_id);
+                    // 与在线完成路径共用同一 pending 递减实现，保证
+                    // recover_ready_tasks 的 "pending == 0 且 Pending" 过滤
+                    // 与崩溃前状态一致。
+                    if let Err(e) =
+                        super::execution::decrement_pending_for_successors(&mut slot, &task_id)
+                    {
+                        tracing::warn!(
+                            workflow = %workflow_id.as_str(),
+                            task = %task_id.as_str(),
+                            error = %e,
+                            "replay: failed to decrement successor pending counts"
+                        );
                     }
                     self.state.mark_dirty(&workflow_id);
                     if slot.execution.is_terminal() {
@@ -910,7 +1212,7 @@ impl Orchestrator {
                         execution,
                         ..
                     } = &mut *slot;
-                    execution.fail_task(dag, &task_id, error, FailureScope::WorkflowLevel, None);
+                    execution.fail_task(dag, &task_id, error, None);
                     self.state.mark_dirty(&workflow_id);
                     if slot.execution.is_terminal() {
                         drop(slot);
@@ -1162,32 +1464,11 @@ impl Orchestrator {
         let Some(slot) = self.state.slots.get(workflow_id) else {
             return;
         };
-        let Some(ref store) = self.store else {
-            return;
-        };
         let exec_snapshot = slot.execution.clone();
         drop(slot);
-        let mut batch = match serialize_rkyv(&exec_snapshot) {
-            Ok(bytes) => vec![(exec_key(workflow_id), bytes)],
-            Err(e) => {
-                tracing::error!(
-                    workflow = %workflow_id.as_str(),
-                    error = %e,
-                    "replay: failed to serialize terminal execution"
-                );
-                self.state.mark_dirty(workflow_id);
-                return;
-            }
-        };
-        if matches!(exec_snapshot.state, Phase::Completed) {
-            let results = exec_snapshot.collected_results();
-            if !results.is_empty() {
-                if let Ok(result_bytes) = crate::common::pack_group(&results) {
-                    batch.push((result_key(workflow_id), result_bytes));
-                }
-            }
-        }
-        if let Err(e) = store.put_batch(&batch).await {
+        // 与在线终态收尾共用同一落盘实现（含 flush 互斥、Completed 聚合结果
+        // 与分槽清理），避免两条路径的持久化语义漂移。
+        if let Err(e) = self.persist_terminal(workflow_id, &exec_snapshot).await {
             tracing::error!(
                 workflow = %workflow_id.as_str(),
                 error = %e,
@@ -1253,29 +1534,28 @@ impl Orchestrator {
                     _ = interval.tick() => {
                         // 与 on_stop 的 flush_dirty 互斥：整段（drain → 写 → 裁剪）
                         // 持锁，否则旧快照可能覆盖新快照并裁掉中间历史。
+                        // 无 store 时整个 pass 不可能发生，先短路再 drain——
+                        // 否则 drain 出的条目会被无声丢弃。
                         let _flush_guard = state.flush_lock.lock().await;
+                        let Some(ref store) = store else {
+                            continue;
+                        };
                         let dirty_ids = state.drain_dirty();
                         if dirty_ids.is_empty() {
                             continue;
                         }
-                        let Some(ref store) = store else {
-                            continue;
-                        };
-
-                        let plan = FlushPlan::collect(state.as_ref(), &dirty_ids);
-                        if plan.snapshots.is_empty() {
-                            plan.mark_retry(state.as_ref(), false);
-                            continue;
-                        }
-                        let batch = plan.entries();
-                        if let Err(e) = store.put_batch(&batch).await {
-                            // 写入失败时把本轮 drained 的 workflow 重新加入脏集合，
-                            // 避免状态丢失直到下一轮 flush 重试。
+                        // 后台循环吞错只记日志：drained 的工作流已在
+                        // run_flush_pass 内整批重标脏，下一轮 flush 重试。
+                        if let Err(e) = run_flush_pass(
+                            state.as_ref(),
+                            store,
+                            event_log.as_ref(),
+                            &config,
+                            &dirty_ids,
+                        )
+                        .await
+                        {
                             tracing::error!("persist flush failed: {}", e);
-                            plan.mark_retry(state.as_ref(), true);
-                        } else {
-                            // 水位已落盘：此刻裁剪"已进快照"的历史才是安全的。
-                            plan.trim_persisted(event_log.as_ref(), &config);
                         }
                     }
                 }
@@ -1296,22 +1576,16 @@ impl Orchestrator {
         if dirty_ids.is_empty() {
             return Ok(());
         }
-
-        let plan = FlushPlan::collect(self.state.as_ref(), &dirty_ids);
-        if plan.snapshots.is_empty() {
-            // 序列化全失败（或工作流已被淘汰）：重新标脏后返回，不当作错误。
-            plan.mark_retry(self.state.as_ref(), false);
-            return Ok(());
-        }
-        // 写入失败时必须先整批重标脏再上抛：drain 已经把这批移出脏集合，
-        // 直接 `?` 会让它们永久停在「内存最新、磁盘缺失」的状态。
-        if let Err(e) = store.put_batch(&plan.entries()).await {
-            plan.mark_retry(self.state.as_ref(), true);
-            return Err(e);
-        }
-        plan.mark_retry(self.state.as_ref(), false);
-        plan.trim_persisted(self.event_log.as_ref(), &self.config);
-        Ok(())
+        // 写入失败整批已重标脏后上抛：drain 把这批移出了脏集合，吞掉会让
+        // 它们永久停在「内存最新、磁盘缺失」的状态。
+        run_flush_pass(
+            self.state.as_ref(),
+            store,
+            self.event_log.as_ref(),
+            &self.config,
+            &dirty_ids,
+        )
+        .await
     }
 
     pub async fn delete_workflow(&self, workflow_id: &WorkflowId) {
@@ -1325,30 +1599,42 @@ impl Orchestrator {
 
         if let Some(ref store) = self.store {
             let dag_key = dag_key(workflow_id);
-            if let Ok(Some(data)) = store.get(&dag_key).await {
+            // 存储读失败不得等同“本地没有”：Err 被静默吞掉会让本节点因存储
+            // 抖动假称缺失该工作流并落入 gossip 恢复分支。warn 后仍按缺失
+            // 处理（gossip 恢复是正确性兜底），但失败原因可见。
+            let dag_data = match store.get(&dag_key).await {
+                Ok(Some(data)) => Some(data),
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(
+                        workflow_id = %workflow_id.as_str(),
+                        error = %e,
+                        "failed to read local dag entry for adoption; treating as absent"
+                    );
+                    None
+                }
+            };
+            if let Some(data) = dag_data {
                 if let Ok(dag) = rkyv::from_bytes::<Dag, rkyv::rancor::Error>(&data) {
                     let task_ids: Vec<TaskId> = dag.nodes().map(|n| n.task_id.clone()).collect();
 
                     let exec_key = exec_key(workflow_id);
-                    let execution = if let Ok(Some(exec_data)) = store.get(&exec_key).await {
+                    let exec_data = match store.get(&exec_key).await {
+                        Ok(Some(bytes)) => Some(bytes),
+                        Ok(None) => None,
+                        Err(e) => {
+                            tracing::warn!(
+                                workflow_id = %workflow_id.as_str(),
+                                error = %e,
+                                "failed to read local exec entry for adoption; treating as absent"
+                            );
+                            None
+                        }
+                    };
+                    let mut execution = if let Some(exec_data) = exec_data {
                         match rkyv::from_bytes::<WorkflowExecution, rkyv::rancor::Error>(&exec_data)
                         {
-                            Ok(mut execution) => {
-                                let task_ids: Vec<TaskId> =
-                                    execution.tasks.keys().cloned().collect();
-                                for tid in &task_ids {
-                                    // 只重置崩溃时仍在 Running 的任务；Failed 是已裁决
-                                    // 终态（Continue 策略下工作流可能仍未终态），不能复活。
-                                    if execution
-                                        .tasks
-                                        .get(tid)
-                                        .is_some_and(|task| task.state == Phase::Running)
-                                    {
-                                        execution.reset_task(tid, false, true);
-                                    }
-                                }
-                                execution
-                            }
+                            Ok(execution) => execution,
                             Err(e) => {
                                 tracing::warn!(
                                     "corrupt exec entry for adopted workflow {}: {:?}",
@@ -1361,6 +1647,16 @@ impl Orchestrator {
                     } else {
                         WorkflowExecution::new(workflow_id.clone(), task_ids)
                     };
+                    // 执行快照不含结果：本地快照接管时同样从分槽/打包结果补回。
+                    let missing = restore_task_results(store, workflow_id, &mut execution).await;
+                    if !missing.is_empty() {
+                        tracing::warn!(
+                            workflow = %workflow_id.as_str(),
+                            missing = missing.len(),
+                            "adopted workflow has completed tasks without result payload"
+                        );
+                    }
+                    reset_running_tasks(&mut execution);
 
                     // 优先使用持久化的 pending 计数；缺失时按“未完成前驱数”
                     // 重建，避免用总前驱数把已完成前驱仍然算作阻塞。
@@ -1371,27 +1667,12 @@ impl Orchestrator {
                         .ok(),
                         _ => None,
                     }
-                    .unwrap_or_else(|| {
-                        let mut p = HashMap::new();
-                        for node in dag.nodes() {
-                            let unfinished = dag
-                                .predecessors_of(&node.task_id)
-                                .into_iter()
-                                .filter(|pred| {
-                                    execution
-                                        .tasks
-                                        .get(&pred.task_id)
-                                        .map(|task| !task.state.is_terminal())
-                                        .unwrap_or(true)
-                                })
-                                .count();
-                            p.insert(node.task_id.clone(), unfinished);
-                        }
-                        p
-                    });
+                    .unwrap_or_else(|| rebuild_pending(&dag, &execution));
 
                     self.state
                         .insert_workflow(workflow_id.clone(), dag, execution, pending);
+                    // 本节点成为该工作流的活跃持有者（接管路径）。
+                    crate::metrics::inc_active_workflows();
                     return Ok(());
                 }
             }
@@ -1401,16 +1682,22 @@ impl Orchestrator {
         // gossip 层会向远程节点请求完整状态，并在数据到达后
         // 调用 restore_workflow 覆盖此占位符（状态从 Loading → Ready）。
         self.state.insert_placeholder(workflow_id.clone());
+        crate::metrics::inc_active_workflows();
         Ok(())
     }
 
     /// 从远程同步得到的字节恢复工作流状态。
+    ///
+    /// `results_bytes` 是任务结果分槽的 postcard 编码
+    /// （`HashMap<TaskId, Arc<Vec<u8>>>`）：执行快照不携带结果，接管方必须
+    /// 单独收到它们。
     pub async fn restore_workflow_from_bytes(
         &self,
         workflow_id: &WorkflowId,
         dag_bytes: Option<Vec<u8>>,
         exec_bytes: Option<Vec<u8>>,
         pending_bytes: Option<Vec<u8>>,
+        results_bytes: Option<Vec<u8>>,
     ) {
         use crate::common::serialization::deserialize_rkyv_value;
 
@@ -1419,40 +1706,28 @@ impl Orchestrator {
             exec_bytes.and_then(|b| deserialize_rkyv_value(&b).ok());
         let pending: Option<HashMap<TaskId, usize>> =
             pending_bytes.and_then(|b| deserialize_rkyv_value(&b).ok());
+        // results 段损坏时静默吞错会让接管方拿到"已完成任务全部缺结果"的
+        // 快照且不可诊断——与 dag/exec/pending 的"缺段可重建"不同，结果
+        // 丢失是不可恢复的降级，必须让失败可见。
+        let results: HashMap<TaskId, Arc<Vec<u8>>> = match results_bytes {
+            Some(bytes) => postcard::from_bytes(&bytes).unwrap_or_else(|e| {
+                tracing::warn!(
+                    workflow = %workflow_id.as_str(),
+                    error = %e,
+                    "task result slots dropped: failed to decode results segment from takeover snapshot"
+                );
+                HashMap::new()
+            }),
+            None => HashMap::new(),
+        };
 
         match (dag, execution) {
             (Some(dag), Some(mut exec)) => {
-                let task_ids: Vec<TaskId> = exec.tasks.keys().cloned().collect();
-                for tid in &task_ids {
-                    // 与本地恢复同语义：只重置接管时仍在 Running 的任务，
-                    // Failed 保持终态，避免接管方复活已失败节点。
-                    if exec
-                        .tasks
-                        .get(tid)
-                        .is_some_and(|task| task.state == Phase::Running)
-                    {
-                        exec.reset_task(tid, false, true);
-                    }
-                }
-                let pending = pending.unwrap_or_else(|| {
-                    let mut p = HashMap::new();
-                    for node in dag.nodes() {
-                        // 缺失 pending 快照时，按「未完成前驱数」重建；已终态
-                        // 前驱（Completed/Failed/Cancelled）不应继续挡住后继。
-                        let unfinished = dag
-                            .predecessors_of(&node.task_id)
-                            .into_iter()
-                            .filter(|pred| {
-                                exec.tasks
-                                    .get(&pred.task_id)
-                                    .map(|task| !task.state.is_terminal())
-                                    .unwrap_or(true)
-                            })
-                            .count();
-                        p.insert(node.task_id.clone(), unfinished);
-                    }
-                    p
-                });
+                apply_task_results(&mut exec, results);
+                // 与本地恢复同语义：只重置接管时仍在 Running 的任务，
+                // Failed 保持终态，避免接管方复活已失败节点。
+                reset_running_tasks(&mut exec);
+                let pending = pending.unwrap_or_else(|| rebuild_pending(&dag, &exec));
                 self.restore_workflow(workflow_id, dag, exec, pending).await;
             }
             (Some(dag), None) => {
@@ -1461,10 +1736,7 @@ impl Orchestrator {
                     dag.nodes().map(|n| n.task_id.clone()).collect(),
                 )
                 .with_failure_strategy(dag.failure_strategy);
-                let mut pending = HashMap::new();
-                for node in dag.nodes() {
-                    pending.insert(node.task_id.clone(), dag.predecessor_count(&node.task_id));
-                }
+                let pending = rebuild_pending(&dag, &exec);
                 self.restore_workflow(workflow_id, dag, exec, pending).await;
             }
             _ => {
@@ -1530,44 +1802,53 @@ impl Orchestrator {
                         }
                     }
                 }
-                let mut merged_pending = HashMap::new();
-                for node in dag.nodes() {
-                    let unfinished = dag
-                        .predecessors_of(&node.task_id)
-                        .into_iter()
-                        .filter(|pred| {
-                            execution
-                                .tasks
-                                .get(&pred.task_id)
-                                .map(|task| !task.state.is_terminal())
-                                .unwrap_or(true)
-                        })
-                        .count();
-                    merged_pending.insert(node.task_id.clone(), unfinished);
-                }
+                // 合并后按实际任务状态重算 pending：不信任可能过期的远端
+                // pending，已完成前驱不应继续挡住后继。
+                let merged_pending = rebuild_pending(&dag, &execution);
                 (dag, execution, merged_pending)
             }
             _ => (dag, execution, pending),
         };
 
-        // 若可用，批量持久化到本地 store（单次事务，减少 fsync）
+        // 恢复写与后台 flush 互斥：本函数写入的是合并后的更新状态，若 flush
+        // 携带合并前的旧快照在本次写之后提交，会把接管结果回退。锁同时覆盖
+        // 内存插入，保证 flush 要么看到插入前的旧 slot、要么看到插入后的新
+        // slot，不会出现「读到旧的、写在新的之后」。
+        let _flush_guard = self.state.flush_lock.lock().await;
+        // 若可用，批量持久化到本地 store（单次事务，减少 fsync）。
+        // 三类快照是同一 workflow 的绑定数据：任一序列化失败都放弃整批，
+        // 绝不写入「exec 有、dag 无」的半快照——恢复期会把它判为损坏并清空。
+        // 结果分槽与快照同批：执行快照不含结果，分槽必须随它一起落地。
         if let Some(ref store) = self.store {
-            let mut batch = Vec::new();
-            if let Ok(dag_bytes) = serialize_rkyv(&dag) {
-                batch.push((dag_key(workflow_id), dag_bytes));
-            }
-            if let Ok(exec_bytes) = serialize_rkyv(&execution) {
-                batch.push((exec_key(workflow_id), exec_bytes));
-            }
-            if let Ok(pending_bytes) = serialize_rkyv(&pending) {
-                batch.push((pending_key(workflow_id), pending_bytes));
-            }
-            if !batch.is_empty() {
-                if let Err(e) = store.put_batch(&batch).await {
+            match (
+                serialize_rkyv(&dag),
+                serialize_rkyv(&execution),
+                serialize_rkyv(&pending),
+            ) {
+                (Ok(dag_bytes), Ok(exec_bytes), Ok(pending_bytes)) => {
+                    let mut batch = vec![
+                        (dag_key(workflow_id), Arc::new(dag_bytes)),
+                        (exec_key(workflow_id), Arc::new(exec_bytes)),
+                        (pending_key(workflow_id), Arc::new(pending_bytes)),
+                    ];
+                    for (task_id, task) in &execution.tasks {
+                        if let Some(result) = task.result.as_ref() {
+                            batch.push((task_result_key(workflow_id, task_id), Arc::clone(result)));
+                        }
+                    }
+                    if let Err(e) = store.put_batch_shared(&batch).await {
+                        tracing::error!(
+                            "failed to persist workflow {} state: {}",
+                            workflow_id.as_str(),
+                            e
+                        );
+                    }
+                }
+                _ => {
                     tracing::error!(
-                        "failed to persist workflow {} state: {}",
-                        workflow_id.as_str(),
-                        e
+                        workflow = %workflow_id.as_str(),
+                        "failed to serialize workflow snapshot; skipping snapshot write \
+                         to avoid a partial (corrupt) snapshot"
                     );
                 }
             }
@@ -1600,29 +1881,25 @@ impl Orchestrator {
         // 淘汰前留存终态摘要：轮询方在 slot 消失后仍需判定终态与错误。
         if let Some(slot) = self.state.slots.get(old_id) {
             let summary = WorkflowStateSummary::from_execution(old_id, &slot.execution);
+            // 非终态淘汰（运维删除运行中工作流 / 占位符清理）必须 dec：
+            // complete_terminal 只 dec 自己结算的路径，此处漏 dec 会让
+            // active gauge 单调泄漏。
+            if !slot.execution.is_terminal() {
+                crate::metrics::dec_active_workflows();
+            }
             drop(slot);
             self.state.record_evicted_summary(old_id.clone(), summary);
         }
 
-        self.state.remove_workflow(old_id);
-        if let Some(ref s) = self.store {
-            for key in [
-                dag_key(old_id),
-                exec_key(old_id),
-                pending_key(old_id),
-                result_key(old_id),
-                wait_key(old_id),
-                signal_buf_key(old_id),
-                context_key(old_id),
-                event_seq_key(old_id),
-            ] {
-                if let Err(e) = s.delete(&key).await {
-                    tracing::warn!(
-                        "failed to delete key during eviction of workflow {}: {}",
-                        old_id.as_str(),
-                        e
-                    );
-                }
+        // 「移出内存 → 删除存储键」必须在 flush 互斥内完成：后台 flush 可能
+        // 在删除前已捕获该工作流的快照，若其写事务在删除之后提交，会把刚删掉
+        // 的 dag/exec/pending/分槽整批复活——墓碑挡住了恢复期补建，但挡不住
+        // 这种「快照已复活的已淘汰工作流」（它会被当作正常快照加载）。
+        {
+            let _flush_guard = self.state.flush_lock.lock().await;
+            self.state.remove_workflow(old_id);
+            if let Some(ref s) = self.store {
+                delete_all_workflow_keys(s, old_id).await;
             }
         }
         // 墓碑在函数开头已先行写入（成功才会走到这里）。此处不复用

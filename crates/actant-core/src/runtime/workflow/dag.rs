@@ -17,6 +17,7 @@
 //! `Orchestrator` 和 Worker 层处理。
 //!
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use rkyv::Archive;
 use serde::{Deserialize, Serialize};
@@ -158,31 +159,15 @@ impl FailureStrategy {
 
     /// 从其稳定字符串表示解析 [`FailureStrategy`] 变体。
     ///
-    /// 返回未知字符串的 `None` 。
+    /// 只接受两个文档承诺值（Python 侧 `_VALID_FAILURE_STRATEGIES` 同源），
+    /// 其余返回 `None` 由调用方以配置错误拒绝。
     pub fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "fail_fast" | "failfast" => Some(FailureStrategy::FailFast),
-            "continue" | "continue_on_failure" | "best_effort" => Some(FailureStrategy::Continue),
+        match s {
+            "fail_fast" => Some(FailureStrategy::FailFast),
+            "continue" => Some(FailureStrategy::Continue),
             _ => None,
         }
     }
-}
-
-/// 任务失败的范围 —— 决定是仅标记任务失败，还是同时标记工作流失败。
-///
-/// - [`FailureScope::TaskOnly`]: 仅将任务标记为 Failed。工作流保持非终态，
-///   允许 `prepare_retry` 重置该任务以进行重试。
-/// - [`FailureScope::WorkflowLevel`]: 将任务标记为 Failed 并应用工作流级别的
-///   失败语义（FailFast → 立即将工作流标记为失败；否则 → 检查所有任务是否
-///   都已到达终态）。如果工作流变为终态，调用方应通知下游系统。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum FailureScope {
-    TaskOnly,
-    /// 应用工作流级别的失败语义。
-    /// 从 `Terminal` 重命名，以避免与 `Phase::is_terminal` 概念混淆 ——
-    /// 此变体表示"将失败传播到工作流级别"。
-    WorkflowLevel,
 }
 
 #[derive(
@@ -192,7 +177,15 @@ pub enum FailureScope {
 pub struct TaskState {
     pub task_id: TaskId,
     pub state: Phase,
-    pub result: Option<Vec<u8>>,
+    /// 任务结果。`Arc` 让状态与 journal 事件共享同一份字节，避免大结果
+    /// 在完成路径上被复制多次。
+    ///
+    /// rkyv 快照**不包含**结果（`Skip`）：结果随处理分槽落盘到
+    /// `task_result:` 键，执行快照的体积与结果大小无关，dirty flush 不会
+    /// 因已完成结果反复重编码。serde 路径（完整状态查询 `GET_STATE`）
+    /// 仍携带结果。
+    #[rkyv(with = rkyv::with::Skip)]
+    pub result: Option<Arc<Vec<u8>>>,
     /// 任务进入 `Failed` 状态时捕获的错误消息。
     pub error: Option<String>,
     retry_count: u32,
@@ -218,6 +211,17 @@ impl TaskState {
     pub(crate) fn increment_attempt(&mut self) {
         self.attempt += 1;
     }
+}
+
+/// 任务重置的公共字段收口：`reset_task` 与 `begin_orchestrated_retry` 共用。
+///
+/// 重置即新代开始：上次失败的 error 不得跨代残留——重试成功后任务状态为
+/// Completed，error 与 Completed 并存会污染查询视图（`Existing { error }`
+/// 回传依赖「终态与 error 一致」）。
+fn reset_task_fields(task: &mut TaskState) {
+    task.state = Phase::Pending;
+    task.result = None;
+    task.error = None;
 }
 
 impl Terminal for TaskState {
@@ -261,7 +265,7 @@ impl WorkflowExecution {
         let mut entries: Vec<(&str, &Vec<u8>)> = self
             .tasks
             .iter()
-            .filter_map(|(id, ts)| ts.result.as_ref().map(|r| (id.0.as_str(), r)))
+            .filter_map(|(id, ts)| ts.result.as_deref().map(|r| (id.0.as_str(), r)))
             .collect();
         entries.sort_by_key(|(id, _)| *id);
         entries.into_iter().map(|(_, r)| r.clone()).collect()
@@ -269,10 +273,6 @@ impl WorkflowExecution {
 
     pub fn total_count(&self) -> usize {
         self.total_count
-    }
-
-    pub fn deadline_ms(&self) -> Option<u64> {
-        self.deadline_ms
     }
 
     pub fn started_at_ms(&self) -> Option<u64> {
@@ -380,7 +380,7 @@ impl WorkflowExecution {
             // 边界归属：恰等于 deadline 的时刻不判超时（严格大于）。到期靠
             // timeout watcher 轮询发现，粒度为 `state_poll_interval_ms`（默认
             // 500ms），边界差异至多一个周期内收敛；重放经同一函数，口径一致。
-            // 用饱和减法避免 `started + deadline` 溢出：超大 timeout_ms 下原先会
+            // 用饱和减法避免 `started + deadline` 溢出：超大 timeout_ms 下
             // 在 debug 构建里 panic、release 构建里回绕成「立即过期」。
             now_ms.saturating_sub(started) > deadline
         } else {
@@ -409,7 +409,7 @@ impl WorkflowExecution {
     pub fn mark_task_completed(
         &mut self,
         task_id: &TaskId,
-        result: Vec<u8>,
+        result: impl Into<Arc<Vec<u8>>>,
         result_attempt: Option<u32>,
     ) -> bool {
         if !self.can_transition_task(task_id)
@@ -419,7 +419,7 @@ impl WorkflowExecution {
         }
         if let Some(task) = self.tasks.get_mut(task_id) {
             task.state = Phase::Completed;
-            task.result = Some(result);
+            task.result = Some(result.into());
             self.succeeded_count += 1;
         }
         self.check_workflow_completion();
@@ -487,7 +487,7 @@ impl WorkflowExecution {
     /// `Failed` > `Cancelled` > `Completed` 选取。
     ///
     /// - `Failed`：存在失败节点。fail-fast 的即时置败在 `fail_task` 内完成，
-    ///   此分支覆盖 continue 策略与 `TaskOnly` 重试耗尽后的收尾。
+    ///   此分支覆盖 continue 策略与重试耗尽后的收尾。
     /// - `Cancelled`：无失败但存在被取消节点——工作流被取消，结果不全不得当
     ///   作成功。
     /// - `Completed`：全部节点为 Completed。
@@ -536,14 +536,10 @@ impl WorkflowExecution {
 
     /// Mark a task as failed.
     ///
-    /// The `mode` parameter controls the scope:
-    /// - `FailureScope::TaskOnly`: Only mark the task as Failed. The workflow
-    ///   remains non-terminal, allowing `prepare_retry` to reset the task.
-    /// - `FailureScope::WorkflowLevel`: Mark the task as Failed AND apply workflow-level
-    ///   failure semantics based on `failure_strategy`:
-    ///   - `FailFast`: the entire workflow is marked as failed immediately.
-    ///   - `Continue`: the workflow is marked failed only when all
-    ///     tasks have reached a terminal state and at least one has failed.
+    /// Applies workflow-level failure semantics based on `failure_strategy`:
+    /// - `FailFast`: the entire workflow is marked as failed immediately.
+    /// - `Continue`: the workflow is marked failed only when all
+    ///   tasks have reached a terminal state and at least one has failed.
     ///
     /// Idempotency: skips if the task is already Completed or Failed, or if
     /// the workflow is already in a terminal state.
@@ -558,7 +554,6 @@ impl WorkflowExecution {
         dag: &Dag,
         task_id: &TaskId,
         error: String,
-        mode: FailureScope,
         result_attempt: Option<u32>,
     ) {
         // 幂等性：workflow 已处于终态、任务已处任意终态（含 Cancelled——迟到的失败
@@ -573,38 +568,35 @@ impl WorkflowExecution {
             task.error = Some(error.clone());
         }
 
-        match mode {
-            FailureScope::TaskOnly => {}
-            FailureScope::WorkflowLevel => {
-                if self.failure_strategy == FailureStrategy::FailFast {
-                    self.set_failed(error);
-                } else {
-                    // Continue：失败任务的下游不可达（前驱计数门控保证其必为
-                    // Pending、永不派发）——按「下游不可达 = 取消」级联处置，
-                    // 否则其 pending 计数永不递减，工作流停在 Running 永不
-                    // 终态（无任何定时器/推进者可推动它）。级联是 DAG 结构 +
-                    // 失败位置的纯函数，journal 重放经同一 fail_task 路径
-                    // 确定性重建，无需单独事件。随后终态判定按
-                    // Failed > Cancelled 收敛（任一失败即工作流 Failed）。
-                    self.cancel_unreachable_descendants(dag, task_id);
-                    // 终态判定与完成路径同一封口约束（增量提交
-                    // 进行中不得因已知节点终态而提前终态化）。
-                    self.check_workflow_completion();
-                }
-            }
+        if self.failure_strategy == FailureStrategy::FailFast {
+            self.set_failed(error);
+        } else {
+            // Continue：失败任务的下游不可达（前驱计数门控保证其必为
+            // Pending、永不派发）——按「下游不可达 = 取消」级联处置，
+            // 否则其 pending 计数永不递减，工作流停在 Running 永不
+            // 终态（无任何定时器/推进者可推动它）。级联是 DAG 结构 +
+            // 失败位置的纯函数，journal 重放经同一 fail_task 路径
+            // 确定性重建，无需单独事件。随后终态判定按
+            // Failed > Cancelled 收敛（任一失败即工作流 Failed）。
+            self.cancel_pending_descendants(dag, task_id);
+            // 终态判定与完成路径同一封口约束（增量提交
+            // 进行中不得因已知节点终态而提前终态化）。
+            self.check_workflow_completion();
         }
     }
 
-    /// 把 `failed_id` 的全部传递后继中仍处 `Pending` 的节点置为 `Cancelled`。
+    /// 把 `root` 的全部传递后继中仍处 `Pending` 的节点置为 `Cancelled`，
+    /// 返回被取消的任务 id。
     ///
-    /// 仅取消 Pending：前驱门控下失败任务的下游不可能已在执行；若防御性
+    /// 仅取消 Pending：前驱门控下不可达的后继不可能已在执行；若防御性
     /// 场景中出现 Running 后继，让它自然终态、其下游已被取消，工作流仍可
     /// 收敛。BFS 走 `dag` 的邻接表，visited 集合防环（DAG 无环，此为对重复
     /// 边/数据损坏的防御）。
-    fn cancel_unreachable_descendants(&mut self, dag: &Dag, failed_id: &TaskId) {
-        let mut stack = vec![failed_id.clone()];
+    fn cancel_pending_descendants(&mut self, dag: &Dag, root: &TaskId) -> Vec<TaskId> {
+        let mut cancelled = Vec::new();
+        let mut stack = vec![root.clone()];
         let mut visited = std::collections::HashSet::new();
-        visited.insert(failed_id.clone());
+        visited.insert(root.clone());
         while let Some(id) = stack.pop() {
             for succ in dag.successor_ids(&id) {
                 if !visited.insert(succ.clone()) {
@@ -613,11 +605,13 @@ impl WorkflowExecution {
                 if let Some(task) = self.tasks.get_mut(&succ) {
                     if task.state == Phase::Pending {
                         task.state = Phase::Cancelled;
+                        cancelled.push(succ.clone());
                     }
                 }
                 stack.push(succ);
             }
         }
+        cancelled
     }
 
     /// 为工作流错误消息构建失败任务摘要。
@@ -694,12 +688,7 @@ impl WorkflowExecution {
             if increment_attempt {
                 task.increment_attempt();
             }
-            task.state = Phase::Pending;
-            task.result = None;
-            // 重置即新代开始：上次失败的 error 不得跨代残留——重试成功后
-            // 任务状态为 Completed，error 与 Completed 并存会污染查询视图
-            // （`Existing { error }` 回传依赖「终态与 error 一致」）。
-            task.error = None;
+            reset_task_fields(task);
         }
     }
 
@@ -707,7 +696,7 @@ impl WorkflowExecution {
     ///
     /// 与 `reset_task(increment_retry=true)` 的差异：不要求任务先经过 Failed
     /// 状态——重试裁决在失败结果到达入口时同步完成，直接从 Running 转回
-    /// Pending（attempt 同步递增，fencing 前提），避免 TaskOnly 失败与重置
+    /// Pending（attempt 同步递增，fencing 前提），避免失败与重置
     /// 之间的状态往返。返回 `false` 表示任务不可重置（已终态或不存在）。
     pub(crate) fn begin_orchestrated_retry(&mut self, task_id: &TaskId) -> bool {
         if !self.can_transition_task(task_id) {
@@ -721,11 +710,7 @@ impl WorkflowExecution {
         }
         task.increment_retry_count();
         task.increment_attempt();
-        task.state = Phase::Pending;
-        task.result = None;
-        // 与 `reset_task` 同口径：重试重置清 result 也清 error，不允许
-        // 上次失败的错误串跨代残留到重试成功后的 Completed 状态。
-        task.error = None;
+        reset_task_fields(task);
         true
     }
 
@@ -776,17 +761,50 @@ impl WorkflowExecution {
     /// 仍有在途任务被取消），那时再无别的判定时机。未封口时
     /// `check_workflow_completion` 自行早退，语义不变。
     pub fn cancel_task(&mut self, task_id: &TaskId) -> bool {
-        let cancelled = match self.tasks.get_mut(task_id) {
+        // 终态守卫（与 `mark_cancelled` / `mark_workflow_failed` 对称）：
+        // 已终态工作流上的迟到取消不得改写任务状态。fail-fast 的 Failed
+        // 工作流仍含 Pending 兄弟，若不拦截，迟到的 Cancelled 结果会把它们
+        // 翻成 Cancelled 并写入 `TaskCancelled` 事件——终态快照里出现
+        // 「Failed 工作流 + Cancelled 任务」，与「失败是更准确的事实源」相悖。
+        //
+        // 不复用 `can_transition_task`：该守卫放行 Failed 任务，而 Failed 是
+        // 必须保留的终态事实（`fail_task` 同样拒绝把 Cancelled 改写为 Failed）。
+        if self.state.is_terminal() {
+            return false;
+        }
+        let cancelled = self.flip_task_cancelled(task_id);
+        if cancelled {
+            self.check_workflow_completion();
+        }
+        cancelled
+    }
+
+    /// 取消任务及其全部传递后继中仍为 `Pending` 的节点。
+    ///
+    /// 单任务取消必须级联：后继的前驱门控永远等不到目标完成，不级联时它们
+    /// 永久停在 Pending，工作流永远无法收敛到终态。返回实际取消的任务 id
+    /// （含目标本身），调用方据此逐条记录 `TaskCancelled` 事件——重放按事件
+    /// 逐条回放，与在线路径保持同一事实源。
+    ///
+    /// 目标已终态时返回空集合（幂等，不产生重复事件）。
+    pub fn cancel_task_cascade(&mut self, dag: &Dag, task_id: &TaskId) -> Vec<TaskId> {
+        if self.state.is_terminal() || !self.flip_task_cancelled(task_id) {
+            return Vec::new();
+        }
+        let mut cancelled = vec![task_id.clone()];
+        cancelled.extend(self.cancel_pending_descendants(dag, task_id));
+        self.check_workflow_completion();
+        cancelled
+    }
+
+    fn flip_task_cancelled(&mut self, task_id: &TaskId) -> bool {
+        match self.tasks.get_mut(task_id) {
             Some(task) if matches!(task.state, Phase::Running | Phase::Pending) => {
                 task.state = Phase::Cancelled;
                 true
             }
             _ => false,
-        };
-        if cancelled {
-            self.check_workflow_completion();
         }
-        cancelled
     }
 }
 
@@ -829,7 +847,6 @@ pub struct DagEdge {
 #[rkyv(bytecheck())]
 pub struct Dag {
     nodes: HashMap<TaskId, DagNode>,
-    edges: Vec<DagEdge>,
     predecessors: HashMap<TaskId, Vec<TaskId>>,
     successors: HashMap<TaskId, Vec<TaskId>>,
     /// 默认重试策略，应用于未指定自己重试策略的任务。
@@ -842,7 +859,6 @@ impl Dag {
     pub fn new() -> Self {
         Self {
             nodes: HashMap::new(),
-            edges: Vec::new(),
             predecessors: HashMap::new(),
             successors: HashMap::new(),
             default_retry_policy: None,
@@ -878,21 +894,27 @@ impl Dag {
             )));
         }
 
+        // 重复边拒绝：邻接表是边的唯一事实源，重复条目会让 predecessor 计数
+        // 与快照 deps 膨胀。按出邻接表判定为 O(out-degree)，避免全边表扫描。
+        // 放在环检测之前：已存在的边不可能构成新环，无需为其跑一次 BFS。
+        if self
+            .successors
+            .get(&from)
+            .is_some_and(|to_ids| to_ids.contains(&to))
+        {
+            return Ok(());
+        }
+
+        // 环检测：`add_node` 为每个节点预置了（可能为空的）出邻接表，因此
+        // 「有无出边」不能用 `contains_key` 判断（恒为真）。真正让此处在生产
+        // 路径上退化为 O(1) 的是空出邻接表——`path_exists` 首轮弹出 `to` 后
+        // 无可遍历邻居，立即返回 false；外部手工建图仍走完整 BFS。
         if from == to || self.path_exists(&to, &from) {
             return Err(crate::common::ActantError::Workflow(
                 "adding edge would create a cycle".into(),
             ));
         }
-        // 重复边拒绝：邻接表重复条目会让 predecessor 计数与快照 deps 膨胀
-        // （add_node 已有重名拒绝，此处对齐同样的防御）。
-        if self.edges.iter().any(|e| e.from == from && e.to == to) {
-            return Ok(());
-        }
 
-        self.edges.push(DagEdge {
-            from: from.clone(),
-            to: to.clone(),
-        });
         self.successors
             .entry(from.clone())
             .or_default()
@@ -928,10 +950,6 @@ impl Dag {
         self.nodes.len()
     }
 
-    pub fn edge_count(&self) -> usize {
-        self.edges.len()
-    }
-
     pub fn get_node(&self, id: &TaskId) -> Option<&DagNode> {
         self.nodes.get(id)
     }
@@ -951,13 +969,6 @@ impl Dag {
         self.successors.get(id).cloned().unwrap_or_default()
     }
 
-    pub fn successors_of(&self, id: &TaskId) -> Vec<&DagNode> {
-        self.successors
-            .get(id)
-            .map(|ids| ids.iter().filter_map(|i| self.nodes.get(i)).collect())
-            .unwrap_or_default()
-    }
-
     /// 根节点（无前驱）。按 `task_id` 排序返回：`HashMap` 迭代序不稳定，
     /// 排序使同一 DAG 的根任务派发顺序与 journal 内节点记录顺序可复现。
     pub fn roots(&self) -> Vec<&DagNode> {
@@ -974,19 +985,6 @@ impl Dag {
             .collect();
         roots.sort_by(|a, b| a.task_id.as_str().cmp(b.task_id.as_str()));
         roots
-    }
-
-    pub fn sinks(&self) -> Vec<&DagNode> {
-        self.nodes
-            .keys()
-            .filter(|id| {
-                self.successors
-                    .get(id)
-                    .map(|s| s.is_empty())
-                    .unwrap_or(true)
-            })
-            .filter_map(|id| self.nodes.get(id))
-            .collect()
     }
 
     pub fn topological_sort(&self) -> Result<Vec<&DagNode>> {
@@ -1038,10 +1036,28 @@ impl Dag {
         self.nodes.values()
     }
 
-    /// 全部有向边。与 [`Self::nodes`] 对称，供结构暴露面使用——
-    /// `successor_ids` 只能给出邻接关系，拿不到结构体的完整字段。
-    pub fn edges(&self) -> impl Iterator<Item = &DagEdge> {
-        self.edges.iter()
+    /// 全部有向边（由邻接表派生的只读视图）。
+    ///
+    /// 按 `(from, to)` 排序，保证同一 DAG 的结构快照顺序可复现；调用点只在
+    /// 观测面（`get_dag` / 快照），不在每任务热路径。
+    pub fn edges(&self) -> Vec<DagEdge> {
+        let mut edges: Vec<DagEdge> = self
+            .successors
+            .iter()
+            .flat_map(|(from, to_ids)| {
+                to_ids.iter().map(move |to| DagEdge {
+                    from: from.clone(),
+                    to: to.clone(),
+                })
+            })
+            .collect();
+        edges.sort_by(|a, b| {
+            a.from
+                .as_str()
+                .cmp(b.from.as_str())
+                .then_with(|| a.to.as_str().cmp(b.to.as_str()))
+        });
+        edges
     }
 
     /// 返回节点的有效重试策略：

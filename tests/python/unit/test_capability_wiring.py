@@ -63,6 +63,10 @@ _EFFECT_VERBS = frozenset(
         "_dispatch_perform_async",
         "_dispatch_perform_batch_async",
         "_emit",
+        # Task/Workflow lifecycle 事件广播的统一缝（错误策略 log/raise/collect
+        # 唯一实现）：`_emit_task_event` 与 flow `_safe_emit` 经它发射，第一个
+        # 实参是 capability 常量，扫描器据此确认接线。
+        "_emit_capability_event",
     }
 )
 

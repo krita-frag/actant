@@ -11,7 +11,7 @@ from actant.tasks import AsyncResult
 def test_serve_before_start_raises() -> None:
     rt = Runtime()
     with pytest.raises(InvalidStateError):
-        rt.serve()
+        rt._serve()
 
 
 def test_network_methods_before_start_raise() -> None:
@@ -59,10 +59,13 @@ def test_cancel_task_already_cancelled() -> None:
         assert rt.cancel_task("t1") is True
 
 
-def test_max_concurrent_tasks_adjustment() -> None:
+def test_max_concurrent_tasks_reports_whether_applied() -> None:
     with Runtime() as rt:
         current = rt.max_concurrent_tasks
-        rt.set_max_concurrent_tasks(current + 1)
+        assert rt.set_max_concurrent_tasks(current + 1) is True
+        assert rt.max_concurrent_tasks == current + 1
+        # 缩容不支持：返回 False 而不是静默 no-op。
+        assert rt.set_max_concurrent_tasks(current) is False
         assert rt.max_concurrent_tasks == current + 1
 
 

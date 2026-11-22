@@ -149,12 +149,6 @@ class Topology:
         """``node`` 单向可见的目标节点集合。"""
         return {target for source, target in self.edges if source == node}
 
-    def out_edges(self, node: str) -> set[tuple[str, str]]:
-        return {(source, target) for source, target in self.edges if source == node}
-
-    def in_edges(self, node: str) -> set[tuple[str, str]]:
-        return {(source, target) for source, target in self.edges if target == node}
-
     def undirected_edges(self) -> frozenset[tuple[str, str]]:
         """规范化无向边（端点按字典序排序）。"""
         return frozenset(
@@ -212,13 +206,6 @@ class Topology:
             "connected": self.is_connected(),
             "components": [list(c) for c in self.components()],
         }
-
-    def with_nodes(self, nodes: Iterable[str]) -> Topology:
-        """替换节点集合并丢弃指向未知节点的边。"""
-        ordered = tuple(nodes)
-        allowed = set(ordered)
-        edges = {e for e in self.edges if e[0] in allowed and e[1] in allowed}
-        return Topology(ordered, frozenset(edges), name=self.name)
 
 
 @dataclass

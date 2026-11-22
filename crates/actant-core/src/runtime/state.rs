@@ -14,13 +14,10 @@ pub use crate::common::{HlcTimestamp, HybridLogicalClock};
 use std::fs;
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use heed::types::{Bytes, Str};
 use heed::{Database, Env, EnvOpenOptions};
-use parking_lot::{Condvar, Mutex};
 
 use crate::common::{ActantError, Result, StoreConfig};
 
@@ -190,6 +187,8 @@ fn ensure_fmt_version(db: &Database<Str, Bytes>, env: &Env) -> Result<()> {
 }
 
 impl LmdbStore {
+    /// 默认配置打开（测试便捷入口；生产路径一律经 [`Self::open_with_config`]）。
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_config(path, &StoreConfig::default())
     }
@@ -217,7 +216,7 @@ impl LmdbStore {
         // `SyncMode::NoSync` 设置 `MDB_NOSYNC`：写事务 commit 时跳过 fsync,
         // 由 OS page cache 异步刷盘。这是 LMDB 官方支持的运行时配置,
         // 不影响 mmap 内存布局或多线程安全性，仅改变持久性语义
-        // （调用方需周期调用 `Store::sync` 显式刷盘）。
+        // （丢失窗口为 OS 崩溃/断电级别，进程崩溃不丢）。
         let env = unsafe {
             let mut opts = EnvOpenOptions::new();
             opts.max_dbs(config.max_dbs)
@@ -340,6 +339,48 @@ impl LmdbStore {
 
     #[tracing::instrument(level = "trace", skip(self, entries), fields(count = entries.len()))]
     pub fn put_batch(&self, entries: &[(String, Vec<u8>)]) -> Result<()> {
+        for (key, _) in entries {
+            validate_key(key)?;
+        }
+        let mut wtxn = self.env.write_txn().map_err(|e| self.storage_error(e))?;
+        for (key, value) in entries {
+            self.default_db
+                .put(&mut wtxn, key.as_str(), value.as_slice())
+                .map_err(|e| self.storage_error(e))?;
+        }
+        wtxn.commit().map_err(|e| self.storage_error(e))?;
+        Ok(())
+    }
+
+    /// 批量删除：所有键在同一写事务提交。
+    ///
+    /// 终态清理与淘汰会一次删除数十个键（结果分槽随完成任务数增长），逐 key
+    /// 提交在 `SyncMode::Sync` 下等价于同等数量的 fsync。清理路径不依赖单键
+    /// 是否存在，故不返回删除结果。
+    #[tracing::instrument(level = "trace", skip(self, keys), fields(count = keys.len()))]
+    pub fn delete_batch(&self, keys: &[String]) -> Result<()> {
+        for key in keys {
+            validate_key(key)?;
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut wtxn = self.env.write_txn().map_err(|e| self.storage_error(e))?;
+        for key in keys {
+            self.default_db
+                .delete(&mut wtxn, key.as_str())
+                .map_err(|e| self.storage_error(e))?;
+        }
+        wtxn.commit().map_err(|e| self.storage_error(e))?;
+        Ok(())
+    }
+
+    /// 批量写入共享字节：值由 `Arc` 持有，写入时只借切片，不再复制一份。
+    ///
+    /// 调用方（快照 flush / 终态落盘 / 接管恢复）的结果字节本就以 `Arc`
+    /// 共享，用本方法可省掉「`Arc` → 临时 `Vec`」的一次全量拷贝。
+    #[tracing::instrument(level = "trace", skip(self, entries), fields(count = entries.len()))]
+    pub fn put_batch_shared(&self, entries: &[(String, Arc<Vec<u8>>)]) -> Result<()> {
         for (key, _) in entries {
             validate_key(key)?;
         }
@@ -489,18 +530,6 @@ impl LmdbStore {
             .len();
         Ok(size)
     }
-
-    /// 强制将 LMDB 的 mmap 脏页刷盘（`mdb_env_sync`）。
-    ///
-    /// 用于 [`SyncMode::NoSync`] 模式下的周期性显式持久化，或在关键检查点
-    /// （如 workflow 提交完成、actor 状态保存）后强制 fsync。
-    ///
-    /// 在默认 [`SyncMode::Sync`] 模式下，每次事务 commit 已自动 fsync，
-    /// 此调用是冗余的 no-op（但仍安全）。
-    pub fn sync(&self) -> Result<()> {
-        self.env.force_sync()?;
-        Ok(())
-    }
 }
 
 impl Clone for LmdbStore {
@@ -509,339 +538,6 @@ impl Clone for LmdbStore {
             env: self.env.clone(),
             default_db: self.default_db,
             map_size: self.map_size,
-        }
-    }
-}
-
-/// 单次合并提交触发阈值：缓冲达到此条数立即 flush，不等定时器。
-///
-/// 256 条是 mailbox 持久化场景的典型突发量（actor 高 QPS send 短时累积），
-/// 在 LMDB 单事务批量 put 下耗时 < 1ms，远小于 fsync 的 ~2ms。
-const BATCH_FLUSH_THRESHOLD: usize = 256;
-
-/// 待合并写入条目。
-///
-/// `WriteBatcher` 内部通道传递的单元：put 或 delete 操作。
-/// 同 key 多次操作按入队顺序在同一事务内应用，后写覆盖先写，
-/// delete 后再 put 亦按顺序生效——与逐次独立事务语义一致。
-enum BatchEntry {
-    Put { key: String, value: Vec<u8> },
-    Delete { key: String },
-}
-
-/// 单 key 写入合并提交器（group-commit）。
-///
-/// 当 [`StoreConfig::sync_mode`] 为 [`SyncMode::GroupCommit`] 时，
-/// [`Store`] 内部持有一个 `WriteBatcher`：`put` / `delete` 入队后立即返回，
-/// 后台提交线程（`spawn_blocking`）周期性（或达阈值时）将累积条目合并为
-/// 单次 LMDB 事务提交。
-///
-/// # 设计
-///
-/// - **有界通道**（`BATCH_FLUSH_THRESHOLD`）：突发流量超出容量时 `try_send`
-///   返回 `Full`，调用方退化为同步 `put`（保证不丢写入，但失去合并收益）。
-/// - **顺序保证**：同 key 写入按入队顺序在同一事务内应用，语义等价于逐次提交。
-/// - **flush 时机**：定时器到时 / 缓冲满 / 显式 [`Store::flush`]。
-/// - **错误传播**：后台 flush 失败仅记日志（无法回溯到入队方），
-///   调用方若需确保持久化应在关键点调用 [`Store::flush`] 并检查结果。
-/// - **flush 完成观测**：`enqueued`（已入队条目数）与 `committed`（已提交
-///   条目数）构成 generation 计数，[`Store::flush`] 据此等待"调用时刻前
-///   入队的条目全部提交"，而非近似 sleep。
-///
-/// # 生命周期
-///
-/// Drop 时先关闭发送端（后台线程 `recv_timeout` 返回 Disconnected），
-/// 随后在 `drain_timeout` 内轮询等待后台线程完成最终 flush；超时则解除
-/// 关联并记录告警（剩余丢失窗口见 `Drop` 实现）。
-///
-/// 后台提交线程运行在 `spawn_blocking` 上而非 `tokio::spawn` 异步任务：
-/// Drop 是同步上下文，只能以轮询方式等待后台退出——异步任务依赖
-/// runtime 轮询，在 current-thread runtime 的线程被 Drop 阻塞时将永远
-/// 得不到调度；阻塞线程独立于 runtime 推进，任何运行形态下 Drop 都能
-/// 可靠地等待最终 flush。
-pub(crate) struct WriteBatcher {
-    /// `None` 表示发送端已关闭（Drop 中显式 take）。
-    tx: Option<std::sync::mpsc::SyncSender<BatchEntry>>,
-    join: Option<tokio::task::JoinHandle<()>>,
-    /// 已成功 commit 的条目总数（后台线程每次 flush 成功后累加并通知）。
-    committed: Arc<FlushCounter>,
-    /// 已成功入队到通道的条目总数。
-    enqueued: Arc<AtomicU64>,
-    /// 定时 flush 间隔，用于推导 Drop 排空超时与 flush 等待超时。
-    flush_interval: Duration,
-}
-
-/// flush 完成计数器：提交代数 + Condvar 通知。
-struct FlushCounter {
-    count: Mutex<u64>,
-    cv: Condvar,
-}
-
-impl FlushCounter {
-    fn new() -> Self {
-        Self {
-            count: Mutex::new(0),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// 记录一次成功提交（`n` 条条目已 commit），唤醒所有等待者。
-    fn advance(&self, n: usize) {
-        let mut count = self.count.lock();
-        *count += n as u64;
-        self.cv.notify_all();
-    }
-
-    /// 阻塞直到已提交条目数达到 `target`，或超出 `timeout` 返回错误。
-    ///
-    /// `target` 为调用方调用 [`Store::flush`] 时刻已入队的条目总数；
-    /// 返回 `Ok` 保证这些条目（以及更早的条目）均已 commit。
-    fn wait_for(&self, target: u64, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        let mut count = self.count.lock();
-        loop {
-            if *count >= target {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(ActantError::Storage(format!(
-                    "GroupCommit flush did not reach {target} committed entries within \
-                     {timeout:?} (committed: {}, background flush may be failing)",
-                    *count
-                )));
-            }
-            // parking_lot::Condvar 带绝对截止时间的等待；虚假唤醒由
-            // 循环顶部的条件复查处理。
-            self.cv.wait_until(&mut count, deadline);
-        }
-    }
-}
-
-impl WriteBatcher {
-    /// 启动后台合并提交线程。
-    ///
-    /// `flush_interval` 为定时 flush 间隔；缓冲达 `BATCH_FLUSH_THRESHOLD`
-    /// 时立即触发。`store` 为底层 LMDB 句柄（克隆成本低，仅 Arc 引用计数）。
-    pub(crate) fn start(store: LmdbStore, flush_interval: Duration) -> Self {
-        // 有界通道保留原 tokio mpsc 的背压语义：积压达容量时 try_send
-        // 返回 Full，调用方退化为同步 put。
-        let (tx, rx) = std::sync::mpsc::sync_channel::<BatchEntry>(BATCH_FLUSH_THRESHOLD);
-        let committed = Arc::new(FlushCounter::new());
-        let enqueued = Arc::new(AtomicU64::new(0));
-        let task_committed = Arc::clone(&committed);
-        let join = tokio::task::spawn_blocking(move || {
-            Self::run_flusher(store, rx, flush_interval, task_committed);
-        });
-
-        Self {
-            tx: Some(tx),
-            join: Some(join),
-            committed,
-            enqueued,
-            flush_interval,
-        }
-    }
-
-    /// 后台合并提交主循环：通道收满阈值立即 flush，超时间隔定时 flush，
-    /// 发送端关闭后完成最终 flush 并退出。
-    ///
-    /// # 失败背压
-    ///
-    /// flush 失败后进入 degraded 状态：不再从通道取新条目，只周期性重试
-    /// 当前缓冲。通道是有界的，填满后 `try_send` 返回 `Full`，写入方退化
-    /// 为同步 `put` 并看到真实存储错误；缓冲最多为「阈值 + 通道容量」，
-    /// 不会随持续失败无限增长。
-    fn run_flusher(
-        store: LmdbStore,
-        rx: std::sync::mpsc::Receiver<BatchEntry>,
-        flush_interval: Duration,
-        committed: Arc<FlushCounter>,
-    ) {
-        let mut buf: Vec<BatchEntry> = Vec::with_capacity(BATCH_FLUSH_THRESHOLD);
-        let mut degraded = false;
-        loop {
-            if degraded {
-                match Self::flush_batch(&store, &mut buf, &committed) {
-                    Ok(()) => {
-                        degraded = false;
-                        tracing::info!("WriteBatcher recovered from a failed flush");
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            count = buf.len(),
-                            "WriteBatcher flush still failing; pausing ingestion until it succeeds"
-                        );
-                        std::thread::sleep(flush_interval);
-                        continue;
-                    }
-                }
-            }
-            match rx.recv_timeout(flush_interval) {
-                Ok(entry) => {
-                    buf.push(entry);
-                    if buf.len() >= BATCH_FLUSH_THRESHOLD {
-                        // 一次性 drain 通道内剩余就绪条目，最大化合并收益。
-                        while let Ok(extra) = rx.try_recv() {
-                            buf.push(extra);
-                        }
-                        if let Err(e) = Self::flush_batch(&store, &mut buf, &committed) {
-                            tracing::error!(
-                                error = %e,
-                                count = buf.len(),
-                                "WriteBatcher threshold flush failed"
-                            );
-                            degraded = true;
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if let Err(e) = Self::flush_batch(&store, &mut buf, &committed) {
-                        tracing::error!(
-                            error = %e,
-                            count = buf.len(),
-                            "WriteBatcher periodic flush failed"
-                        );
-                        degraded = true;
-                    }
-                }
-                // 发送端已关闭：缓冲中不会有新条目（Disconnected 仅在
-                // 通道排空后返回），执行最终 flush 后退出。
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    while let Ok(entry) = rx.try_recv() {
-                        buf.push(entry);
-                    }
-                    if let Err(e) = Self::flush_batch(&store, &mut buf, &committed) {
-                        tracing::error!(
-                            error = %e,
-                            count = buf.len(),
-                            "WriteBatcher final flush failed on shutdown"
-                        );
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    /// 单次事务应用一批条目，应用后清空缓冲并推进提交计数。
-    ///
-    /// `delete` 的 `bool` 返回值（key 是否存在）在合并提交模式下无回传
-    /// 通道、对调用方不可见，故忽略；`heed::Error` 必须传播——否则批量中
-    /// 单条失败会被静默跳过而其余条目照常 commit，造成如 mailbox
-    /// "已投递"标记残留、重启后重复投递的数据一致性问题。
-    fn flush_batch(
-        store: &LmdbStore,
-        buf: &mut Vec<BatchEntry>,
-        committed: &FlushCounter,
-    ) -> Result<()> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        let mut wtxn = store.env.write_txn().map_err(|e| store.storage_error(e))?;
-        for entry in buf.iter() {
-            match entry {
-                BatchEntry::Put { key, value } => {
-                    store
-                        .default_db
-                        .put(&mut wtxn, key.as_str(), value.as_slice())
-                        .map_err(|e| store.storage_error(e))?;
-                }
-                BatchEntry::Delete { key } => {
-                    // 仅忽略 bool（存在性结果），传播 heed::Error。
-                    let _existed = store
-                        .default_db
-                        .delete(&mut wtxn, key.as_str())
-                        .map_err(|e| store.storage_error(e))?;
-                }
-            }
-        }
-        wtxn.commit().map_err(|e| store.storage_error(e))?;
-        committed.advance(buf.len());
-        buf.clear();
-        Ok(())
-    }
-
-    /// Drop 时等待后台线程最终 flush 的超时上限。
-    ///
-    /// 取两倍 flush 间隔加 1s：覆盖定时器到点 + 一次 LMDB 事务提交的
-    /// 正常耗时；LMDB 写事务通常远快于此，超时即视为异常路径。
-    fn drain_timeout(&self) -> Duration {
-        self.flush_interval * 2 + Duration::from_secs(1)
-    }
-
-    /// 入队一条 put。通道满时返回 `Err`，调用方应退化为同步 `put`。
-    pub(crate) fn try_enqueue_put(
-        &self,
-        key: String,
-        value: Vec<u8>,
-    ) -> std::result::Result<(), ()> {
-        let Some(tx) = self.tx.as_ref() else {
-            // 发送端已关闭（Drop 之后）：调用方退化为同步路径。
-            return Err(());
-        };
-        match tx.try_send(BatchEntry::Put { key, value }) {
-            Ok(()) => {
-                self.enqueued.fetch_add(1, AtomicOrdering::Release);
-                Ok(())
-            }
-            Err(std::sync::mpsc::TrySendError::Full(_)) => Err(()),
-            // Disconnected：后台线程已退出，调用方应退化为同步路径。
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(()),
-        }
-    }
-
-    /// 入队一条 delete。语义同 [`Self::try_enqueue_put`]。
-    pub(crate) fn try_enqueue_delete(&self, key: String) -> std::result::Result<(), ()> {
-        let Some(tx) = self.tx.as_ref() else {
-            // 发送端已关闭（Drop 之后）：调用方退化为同步路径。
-            return Err(());
-        };
-        match tx.try_send(BatchEntry::Delete { key }) {
-            Ok(()) => {
-                self.enqueued.fetch_add(1, AtomicOrdering::Release);
-                Ok(())
-            }
-            Err(std::sync::mpsc::TrySendError::Full(_)) => Err(()),
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(()),
-        }
-    }
-}
-
-impl Drop for WriteBatcher {
-    fn drop(&mut self) {
-        // 先显式关闭发送端：后台线程的 recv_timeout 将返回 Disconnected，
-        // 触发最终 flush（flush_batch → commit → advance 计数）后退出。
-        // take 出的 Sender 在语句结束时 drop，通道随之关闭。
-        self.tx.take();
-
-        let Some(join) = self.join.take() else {
-            return;
-        };
-
-        // Drop 是同步上下文，无法 await JoinHandle；也不宜用
-        // `Handle::block_on`（当前线程已处于 runtime 上下文时会 panic）。
-        // 这里以短间隔轮询 `is_finished()` 排空等待；后台线程运行在
-        // spawn_blocking 上、独立于 runtime 推进，轮询在任意 runtime
-        // 形态（含 current-thread）下都不会死锁。
-        let timeout = self.drain_timeout();
-        let deadline = Instant::now() + timeout;
-        while !join.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        if !join.is_finished() {
-            // 剩余丢失窗口：LMDB 写事务阻塞超过 drain 超时（磁盘慢/锁竞争）
-            // 时，Drop 不等待。此处不 abort——丢弃 JoinHandle 仅解除
-            // 关联，后台线程在通道已关闭的前提下仍会完成最终 flush；但若
-            // 进程随 Drop 立即退出，缓冲中的残留条目将丢失。依赖"已返回
-            // Ok 的写入在正常 Drop 路径不丢"的关键调用方应显式
-            // `Store::flush().await` 后再 drop。
-            tracing::warn!(
-                timeout_ms = timeout.as_millis() as u64,
-                "WriteBatcher final flush did not finish within drain timeout; \
-                 buffered entries may be lost if the process exits now"
-            );
         }
     }
 }
@@ -873,40 +569,20 @@ impl StorageStats {
 
 /// 异步 LMDB 键值存储。所有 IO 操作都委托给 `tokio::task::spawn_blocking`，
 /// 避免在 Tokio 工作线程上执行同步 mmap/磁盘 IO。
-///
-/// 当配置为 [`SyncMode::GroupCommit`] 时，`put` / `delete` 经
-/// [`WriteBatcher`] 合并提交；`put_batch` 始终直接提交（已是批量）。
 #[derive(Clone)]
 pub struct Store {
     inner: LmdbStore,
-    /// GroupCommit 模式下的合并提交器。`Sync` / `NoSync` 模式下为 `None`。
-    batcher: Option<Arc<WriteBatcher>>,
 }
 
 impl Store {
     pub(crate) fn new(inner: LmdbStore) -> Self {
-        Self {
-            inner,
-            batcher: None,
-        }
+        Self { inner }
     }
 
-    /// 使用指定同步模式构造 Store，GroupCommit 时启动后台合并提交任务。
-    pub(crate) fn with_sync_mode(inner: LmdbStore, sync_mode: crate::common::SyncMode) -> Self {
-        match sync_mode {
-            crate::common::SyncMode::GroupCommit(ms) => {
-                let interval = std::time::Duration::from_millis(ms.max(1));
-                let batcher = Arc::new(WriteBatcher::start(inner.clone(), interval));
-                Self {
-                    inner,
-                    batcher: Some(batcher),
-                }
-            }
-            _ => Self::new(inner),
-        }
-    }
-
-    /// 异步打开给定路径的 LMDB 存储。
+    /// 异步打开给定路径的 LMDB 存储（默认配置）。
+    ///
+    /// 仅测试便捷入口；生产路径一律经 [`Self::open_with_config`] 显式给配置。
+    #[cfg(test)]
     pub async fn open(path: &Path) -> Result<Self> {
         let path = path.to_path_buf();
         let store = tokio::task::spawn_blocking(move || LmdbStore::open(&path))
@@ -917,18 +593,16 @@ impl Store {
 
     /// 使用自定义配置异步打开 LMDB 存储。
     ///
-    /// 根据 `config.sync_mode` 决定单 key 写入路径：
+    /// `config.sync_mode` 由 [`LmdbStore::open_with_config`] 消费：
     /// - `Sync`：每次 `put` / `delete` 独立事务 + fsync（默认）。
-    /// - `GroupCommit(ms)`：启动后台合并提交，单 key 写入入队即返回。
     /// - `NoSync`：LMDB 以 `MDB_NOSYNC` 打开，commit 不 fsync。
     pub async fn open_with_config(path: &Path, config: StoreConfig) -> Result<Self> {
         let path = path.to_path_buf();
-        let sync_mode = config.sync_mode;
         let store =
             tokio::task::spawn_blocking(move || LmdbStore::open_with_config(&path, &config))
                 .await
                 .map_err(|e| ActantError::Storage(format!("store open task panicked: {e}")))??;
-        Ok(Self::with_sync_mode(store, sync_mode))
+        Ok(Self::new(store))
     }
 
     /// 异步写入单个 key-value。
@@ -936,28 +610,12 @@ impl Store {
     /// # 同步模式行为
     ///
     /// - [`SyncMode::Sync`]：独占写事务 + commit + fsync（~2.9ms）。
-    /// - [`SyncMode::GroupCommit`]：入队到 [`WriteBatcher`] 即返回（~1-10µs），
-    ///   后台周期性合并提交。通道满时退化为同步 `put`（保证不丢写入）。
-    ///   **put 返回不代表可见**：同模式 `get` 直接读 LMDB，读己之写需先
-    ///   `flush()`——嵌入式调用方在写入后立刻读同 key 的场景必须显式 flush。
     /// - [`SyncMode::NoSync`]：独占写事务 + commit（无 fsync，~50µs）。
     ///
     /// 批量写入场景应使用 [`Store::put_batch`]，后者始终单事务批量提交。
     pub async fn put(&self, key: &str, value: &[u8]) -> Result<()> {
-        // 与同步路径同口径：非法键在入队前拒绝，否则整批事务会因单条超长
-        // 键失败，并在 flusher 里反复重投同一批。
+        // 与同步路径同口径：非法键先拒绝，调用方无需等到事务提交才发现。
         validate_key(key)?;
-        // GroupCommit 快路径：入队成功即返回，避免 spawn_blocking 开销。
-        if let Some(ref batcher) = self.batcher {
-            if batcher
-                .try_enqueue_put(key.to_string(), value.to_vec())
-                .is_ok()
-            {
-                return Ok(());
-            }
-            // 通道满或关闭：退化为同步路径（保证不丢写入）。
-            // 此情况仅在突发 QPS > 256/flush_interval 时发生，退化为 Sync 行为。
-        }
         let store = self.inner.clone();
         let key = key.to_string();
         let value = value.to_vec();
@@ -975,32 +633,30 @@ impl Store {
     }
 
     /// 异步删除单个 key。
-    ///
-    /// 返回值表示 key 是否存在。**注意**：在 [`SyncMode::GroupCommit`] 模式下，
-    /// delete 仅入队待删并立即返回 `Ok(false)`——此处的 `false` 不代表
-    /// key 不存在，仅表示"删除请求已入队，待后台合并提交"，真实删除结果
-    /// 在后台 flush 后才确定。调用方若依赖删除结果，应在关键点调用
-    /// [`Store::flush`]（返回 `Ok` 即保证该删除已提交）后再读。
-    pub async fn delete(&self, key: &str) -> Result<bool> {
+    pub async fn delete(&self, key: &str) -> Result<()> {
         validate_key(key)?;
-        if let Some(ref batcher) = self.batcher {
-            if batcher.try_enqueue_delete(key.to_string()).is_ok() {
-                // 合并提交下无法同步返回真实 existed 值；返回 false 表示
-                // 「已入队，存在性未知」。这与文档注释一致。
-                return Ok(false);
-            }
-        }
         let store = self.inner.clone();
         let key = key.to_string();
-        tokio::task::spawn_blocking(move || store.delete(&key))
+        tokio::task::spawn_blocking(move || store.delete(&key).map(|_| ()))
             .await
             .map_err(|e| ActantError::Storage(format!("store delete task panicked: {e}")))?
     }
 
+    /// 批量删除（单事务直接提交）。
+    pub async fn delete_batch(&self, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let store = self.inner.clone();
+        let keys: Vec<String> = keys.to_vec();
+        tokio::task::spawn_blocking(move || store.delete_batch(&keys))
+            .await
+            .map_err(|e| ActantError::Storage(format!("store delete_batch task panicked: {e}")))?
+    }
+
     pub async fn put_batch(&self, entries: &[(String, Vec<u8>)]) -> Result<()> {
-        // put_batch 始终直接提交：调用方已显式批量，无需再合并。
-        // GroupCommit 模式下 put_batch 仍是单事务 + fsync（除非 NoSync），
-        // 这是正确的——批量写入通常对应关键持久化点（如 workflow submit）。
+        // 批量写入通常对应关键持久化点（如 workflow submit），
+        // 单事务 + fsync（除非 NoSync）。
         let store = self.inner.clone();
         let entries: Vec<(String, Vec<u8>)> = entries
             .iter()
@@ -1009,6 +665,23 @@ impl Store {
         tokio::task::spawn_blocking(move || store.put_batch(&entries))
             .await
             .map_err(|e| ActantError::Storage(format!("store put_batch task panicked: {e}")))?
+    }
+
+    /// 批量写入共享字节（值以 `Arc` 持有，只在写入线程内借切片）。
+    ///
+    /// 与 [`Self::put_batch`] 同为单事务直接提交；区别是不把每个值再复制成
+    /// 一个 `Vec` 搬进阻塞线程——快照里的结果字节本就是 `Arc`。
+    pub async fn put_batch_shared(&self, entries: &[(String, Arc<Vec<u8>>)]) -> Result<()> {
+        let store = self.inner.clone();
+        let entries: Vec<(String, Arc<Vec<u8>>)> = entries
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        tokio::task::spawn_blocking(move || store.put_batch_shared(&entries))
+            .await
+            .map_err(|e| {
+                ActantError::Storage(format!("store put_batch_shared task panicked: {e}"))
+            })?
     }
 
     pub async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
@@ -1047,6 +720,10 @@ impl Store {
     }
 
     /// 在单个写事务内删除闭区间 `[start, end_inclusive]` 的所有键。
+    ///
+    /// 仅测试用（生产路径的区间删除走同步 `LmdbStore::delete_range`，见
+    /// `event_log`），以 `cfg(test)` 收口避免暴露未接线的 API。
+    #[cfg(test)]
     pub async fn delete_range(&self, start: &str, end_inclusive: &str) -> Result<usize> {
         let store = self.inner.clone();
         let start = start.to_string();
@@ -1077,48 +754,6 @@ impl Store {
         tokio::task::spawn_blocking(move || store.backup_to(&path))
             .await
             .map_err(|e| ActantError::Storage(format!("store backup task panicked: {e}")))?
-    }
-
-    /// 强制持久化：在 GroupCommit 模式下等待所有已入队写入完成 flush。
-    ///
-    /// - `Sync` 模式：no-op（每次 put 已立即持久化）。
-    /// - `GroupCommit` 模式：基于 generation 计数 + Condvar 通知保证严格
-    ///   语义——返回 `Ok` 时，调用时刻前成功入队的所有条目均已 commit；
-    ///   超出等待上限（两倍 flush 间隔 + 1s）仍未达到则返回 `Err`
-    ///   （意味着后台 flush 持续失败，需调用方处理）。
-    /// - `NoSync` 模式：触发一次 `mdb_env_sync` 显式 fsync。
-    ///
-    /// 调用方在关键检查点（如 workflow 提交完成、actor 状态保存、graceful shutdown）
-    /// 应调用此方法确保持久化。
-    pub async fn flush(&self) -> Result<()> {
-        // GroupCommit：读取当前已入队条目数作为目标代数，再阻塞等待
-        // 后台提交计数追上。入队计数在 try_send 成功后递增，因此调用
-        // 时刻前已返回 Ok 的 put/delete 必然已计入目标。
-        if let Some(ref batcher) = self.batcher {
-            let target = batcher.enqueued.load(AtomicOrdering::Acquire);
-            let committed = Arc::clone(&batcher.committed);
-            let timeout = batcher.drain_timeout();
-            tokio::task::spawn_blocking(move || committed.wait_for(target, timeout))
-                .await
-                .map_err(|e| ActantError::Storage(format!("store flush task panicked: {e}")))??;
-        }
-        // Sync / NoSync / GroupCommit 均显式 sync 一次，确保 mmap 脏页落盘。
-        // Sync 模式下这是冗余的（commit 已 fsync），但开销可忽略。
-        let store = self.inner.clone();
-        tokio::task::spawn_blocking(move || store.sync())
-            .await
-            .map_err(|e| ActantError::Storage(format!("store flush task panicked: {e}")))?
-    }
-
-    /// 显式触发 LMDB env sync（fsync mmap 脏页）。
-    ///
-    /// 主要用于 [`SyncMode::NoSync`] 模式下的周期性持久化。
-    /// 其他模式下为冗余 no-op（但仍安全）。
-    pub async fn sync(&self) -> Result<()> {
-        let store = self.inner.clone();
-        tokio::task::spawn_blocking(move || store.sync())
-            .await
-            .map_err(|e| ActantError::Storage(format!("store sync task panicked: {e}")))?
     }
 }
 
@@ -1188,64 +823,3 @@ fn restrict_file_permissions(path: &Path) -> Result<()> {
 #[cfg(test)]
 #[path = "../../../../tests/rust/unit/runtime/state.rs"]
 mod tests;
-
-/// GroupCommit 合并提交路径的功能测试：flush 的严格提交保证与 Drop
-/// 最终 flush 不丢已接受写入。
-#[cfg(test)]
-mod group_commit_tests {
-    use super::{Store, StoreConfig};
-    use crate::common::SyncMode;
-    use tempfile::tempdir;
-
-    fn group_commit_config(interval_ms: u64) -> StoreConfig {
-        StoreConfig {
-            data_dir: None,
-            map_size: 64 * 1024 * 1024,
-            max_dbs: 8,
-            sync_mode: SyncMode::GroupCommit(interval_ms),
-        }
-    }
-
-    #[tokio::test]
-    async fn flush_guarantees_enqueued_writes_are_committed() {
-        let dir = tempdir().unwrap();
-        let store = Store::open_with_config(dir.path(), group_commit_config(5))
-            .await
-            .unwrap();
-        for i in 0..64u32 {
-            store.put(&format!("k{i}"), &i.to_le_bytes()).await.unwrap();
-        }
-        // flush 返回 Ok 即保证调用前入队的全部条目已 commit。
-        store.flush().await.unwrap();
-        for i in 0..64u32 {
-            assert_eq!(
-                store.get(&format!("k{i}")).await.unwrap(),
-                Some(i.to_le_bytes().to_vec())
-            );
-        }
-
-        // GroupCommit 下 delete 返回 false 仅表示已入队待删；
-        // flush 后该删除必须生效。
-        assert!(!store.delete("k0").await.unwrap());
-        store.flush().await.unwrap();
-        assert_eq!(store.get("k0").await.unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn drop_completes_final_flush_without_periodic_tick() {
-        let dir = tempdir().unwrap();
-        // 极大间隔：Drop 前定时 flush 不会触发，写入只能经 Drop 的
-        // 最终 flush 路径落盘。
-        let store = Store::open_with_config(dir.path(), group_commit_config(60_000))
-            .await
-            .unwrap();
-        store.put("survivor", b"yes").await.unwrap();
-        drop(store);
-        // Drop 返回时后台线程的最终 flush 必须已完成。
-        let reopened = Store::open(dir.path()).await.unwrap();
-        assert_eq!(
-            reopened.get("survivor").await.unwrap(),
-            Some(b"yes".to_vec())
-        );
-    }
-}

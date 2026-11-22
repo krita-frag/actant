@@ -6,7 +6,7 @@
 生产路径未接线」。
 
 同时作为 ``rt.layer("Store").chain(...)`` 这一公开扩展面的验收：Python
-handler 优先于 Rust ``StoreHandler``，且只影响 Python 侧发起的 Store 调用。
+handler 优先于 Rust 数据面，且只影响 Python 侧发起的 Store 调用。
 Rust 内部（Worker 执行 / Orchestrator 状态持久化）直接读写 LMDB，不经过
 这条 handler 链。
 """

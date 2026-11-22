@@ -41,13 +41,6 @@ fn zero_base_returns_zero() {
 }
 
 #[test]
-fn accessors_return_configured_values() {
-    let bo = ExponentialBackoff::new(Duration::from_millis(250), Duration::from_secs(45));
-    assert_eq!(bo.base(), Duration::from_millis(250));
-    assert_eq!(bo.max_delay(), Duration::from_secs(45));
-}
-
-#[test]
 fn remote_call_max_retry_delay_is_30s() {
     assert_eq!(REMOTE_CALL_MAX_RETRY_DELAY, Duration::from_secs(30));
 }

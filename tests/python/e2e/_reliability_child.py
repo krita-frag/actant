@@ -49,6 +49,9 @@ def main() -> int:
     data_dir = sys.argv[3]
     name = sys.argv[4] if len(sys.argv) > 4 else "child-node"
     flow_marker = sys.argv[5] if len(sys.argv) > 5 else None
+    # 提交前暂停对外心跳的时长（毫秒）：构造「工作流从未出现在死者的心跳清单里」
+    # 的确定性场景，见 ``_stall_heartbeat_then_submit``。
+    stall_ms = int(os.environ.get("ACTANT_CHILD_HEARTBEAT_STALL_MS", "0"))
 
     wf_ids: list[str] = []
     # 子进程日志默认静默（stderr 已被父进程重定向到 workdir/<name>.log）。
@@ -72,7 +75,10 @@ def main() -> int:
     try:
         rt.dial(parent_addr)
         if flow_marker:
-            _submit_flow(rt, flow_marker, wf_ids)
+            if stall_ms:
+                _stall_heartbeat_then_submit(rt, flow_marker, wf_ids, stall_ms)
+            else:
+                _submit_flow(rt, flow_marker, wf_ids)
         info = {
             "node_id": rt.node_id,
             "peer_id": rt.peer_id,
@@ -85,7 +91,6 @@ def main() -> int:
         with open(staging, "w", encoding="utf-8") as f:
             json.dump(info, f)
         os.replace(staging, info_path)
-        rt.serve()
         while True:
             time.sleep(1.0)
     finally:
@@ -114,6 +119,23 @@ def _submit_flow(rt: actant.Runtime, marker: str, wf_ids: list[str]) -> None:
         time.sleep(0.05)
     if not wf_ids:
         raise RuntimeError("flow did not emit a workflow id within 10s")
+
+
+def _stall_heartbeat_then_submit(
+    rt: actant.Runtime, marker: str, wf_ids: list[str], stall_ms: int
+) -> None:
+    """先让对端收到心跳，再暂停心跳并提交 flow。
+
+    必须等至少一个心跳周期（500ms）过去：对端要先建立 peer 条目与超时基线，
+    否则"失联判定"本身无从触发，测的就不是接管判据了。随后的提交发生在暂停
+    之后，因此死者的任何一次心跳都不可能声明这条工作流——幸存者只能靠副本
+    来源识别孤儿。
+    """
+    from actant import testkit
+
+    time.sleep(1.2)
+    testkit.delay_heartbeat(rt, stall_ms)
+    _submit_flow(rt, marker, wf_ids)
 
 
 if __name__ == "__main__":

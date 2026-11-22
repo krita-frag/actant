@@ -203,3 +203,30 @@ class TestRecoveryClosure:
         with pytest.raises(InvalidStateError):
             rt.host_flows(once=True)
         rt.stop()
+
+
+def test_auto_resume_uses_concurrent_driver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """auto_resume 必须使用并发驱动：单线程驱动会挡住其余工作流。"""
+    from actant.driver import EventLoopDriver
+
+    rt = Runtime(name="ar-driver-choice")
+    captured: list[object] = []
+
+    def _fake_host_flows(
+        self: Runtime,
+        *,
+        once: bool = True,
+        timeout_ms: int = 0,
+        driver: object = None,
+    ) -> list[str]:
+        captured.append(driver)
+        return []
+
+    monkeypatch.setattr(Runtime, "host_flows", _fake_host_flows)
+    rt._spawn_auto_resume()
+    assert rt._auto_resume_thread is not None
+    rt._auto_resume_thread.join(timeout=5.0)
+
+    assert captured, "auto_resume 必须调用 host_flows"
+    driver = captured[0]
+    assert isinstance(driver, EventLoopDriver)

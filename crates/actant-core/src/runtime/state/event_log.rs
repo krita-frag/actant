@@ -43,22 +43,24 @@ pub struct EventId {
     pub sequence: u64,
 }
 
-impl EventId {
-    /// 返回一个永远最小的 ID，用于 `read_after(None)` 从头读取。
-    pub fn zero() -> Self {
-        Self {
-            timestamp: crate::runtime::state::HlcTimestamp::zero(),
-            sequence: 0,
-        }
-    }
-}
-
 /// 单条日志记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     pub id: EventId,
     pub topic: String,
     pub payload: Vec<u8>,
+}
+
+/// 序列化视图：`payload` 借用调用方字节，避免为 `LogEntry` 再复制一份。
+///
+/// 字段顺序与 [`LogEntry`] 完全一致，postcard 输出与 owned 版本字节相同，
+/// 读取侧仍按 `LogEntry` 解码。大结果事件（`TaskCompleted`）因此少一次
+/// 全量拷贝。
+#[derive(Serialize)]
+struct LogEntryRef<'a> {
+    id: EventId,
+    topic: &'a str,
+    payload: &'a [u8],
 }
 
 /// EventLog 抽象。
@@ -85,12 +87,6 @@ pub trait EventLog: Send + Sync {
     ///
     /// `after = None` 表示从头读取。
     fn read_after(&self, topic: &str, after: Option<&EventId>) -> Result<Vec<LogEntry>>;
-
-    /// 读取指定 topic 的最新一条事件。
-    fn latest(&self, topic: &str) -> Result<Option<LogEntry>>;
-
-    /// 返回指定 topic 的事件总数（仅用于测试/调试）。
-    fn count(&self, topic: &str) -> Result<usize>;
 
     /// 原子追加一批事件到同一 topic。
     ///
@@ -159,6 +155,27 @@ impl LmdbEventLog {
             sequences,
             commit_locks: DashMap::new(),
         }
+    }
+
+    /// 返回指定 topic 的事件总数（仅用于测试/调试）。
+    pub fn count(&self, topic: &str) -> Result<usize> {
+        let prefix = Self::prefix(topic);
+        let mut cursor: Option<String> = None;
+        let mut count = 0usize;
+        loop {
+            let page = self
+                .store
+                .scan_prefix_page(&prefix, cursor.as_deref(), EVENT_PAGE_SIZE)?;
+            let Some((last_key, _)) = page.last() else {
+                break;
+            };
+            count += page.len();
+            cursor = Some(last_key.clone());
+            if page.len() < EVENT_PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(count)
     }
 
     /// 恢复序号元数据与已持久化的最大事件 ID。
@@ -318,14 +335,9 @@ impl EventLog for LmdbEventLog {
             timestamp,
             sequence,
         };
-        let entry = LogEntry {
-            id,
-            topic: topic.to_string(),
-            payload: payload.to_vec(),
-        };
         let key = Self::key(topic, &id);
-        let value =
-            postcard::to_allocvec(&entry).map_err(|e| ActantError::Serialization(e.to_string()))?;
+        let value = postcard::to_allocvec(&LogEntryRef { id, topic, payload })
+            .map_err(|e| ActantError::Serialization(e.to_string()))?;
         // meta 写「当前已分配的最大序号」而非本次序号：并发下较小的序号可能后
         // 提交，若写自己的序号会让 meta 回退，重启后重复分配。写入已分配上界后
         // meta 单调不减；崩溃时最多留下序号空洞（不冲突，读取按 key 前缀扫描）。
@@ -372,10 +384,10 @@ impl EventLog for LmdbEventLog {
                 timestamp,
                 sequence,
             };
-            let entry = LogEntry {
+            let entry = LogEntryRef {
                 id,
-                topic: topic.to_string(),
-                payload: payload.clone(),
+                topic,
+                payload: payload.as_slice(),
             };
             let value = postcard::to_allocvec(&entry)
                 .map_err(|e| ActantError::Serialization(e.to_string()))?;
@@ -421,38 +433,6 @@ impl EventLog for LmdbEventLog {
             }
         }
         Ok(result)
-    }
-
-    fn latest(&self, topic: &str) -> Result<Option<LogEntry>> {
-        let prefix = Self::prefix(topic);
-        match self.store.scan_prefix_last(&prefix)? {
-            Some((_, value)) => {
-                let entry: LogEntry = postcard::from_bytes(&value)
-                    .map_err(|e| ActantError::Serialization(e.to_string()))?;
-                Ok(Some(entry))
-            }
-            None => Ok(None),
-        }
-    }
-
-    fn count(&self, topic: &str) -> Result<usize> {
-        let prefix = Self::prefix(topic);
-        let mut cursor: Option<String> = None;
-        let mut count = 0usize;
-        loop {
-            let page = self
-                .store
-                .scan_prefix_page(&prefix, cursor.as_deref(), EVENT_PAGE_SIZE)?;
-            let Some((last_key, _)) = page.last() else {
-                break;
-            };
-            cursor = Some(last_key.clone());
-            count += page.len();
-            if page.len() < EVENT_PAGE_SIZE {
-                break;
-            }
-        }
-        Ok(count)
     }
 
     fn list_topics(&self) -> Result<Vec<String>> {
@@ -540,6 +520,15 @@ pub struct MemoryEventLog {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+impl MemoryEventLog {
+    /// 返回指定 topic 的事件总数（仅用于测试/调试）。
+    pub fn count(&self, topic: &str) -> Result<usize> {
+        let inner = self.inner.lock();
+        Ok(inner.get(topic).map(|v| v.len()).unwrap_or(0))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 impl EventLog for MemoryEventLog {
     fn append(&self, topic: &str, payload: &[u8]) -> Result<EventId> {
         if topic.is_empty() {
@@ -606,16 +595,6 @@ impl EventLog for MemoryEventLog {
         }
         seqs.insert(topic.to_string(), next);
         Ok(ids)
-    }
-
-    fn latest(&self, topic: &str) -> Result<Option<LogEntry>> {
-        let inner = self.inner.lock();
-        Ok(inner.get(topic).and_then(|v| v.last().cloned()))
-    }
-
-    fn count(&self, topic: &str) -> Result<usize> {
-        let inner = self.inner.lock();
-        Ok(inner.get(topic).map(|v| v.len()).unwrap_or(0))
     }
 
     fn list_topics(&self) -> Result<Vec<String>> {

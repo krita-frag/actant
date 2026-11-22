@@ -52,23 +52,26 @@ PYTHON_ALL_BUDGET = 20
 NAMESPACE_MODULES: dict[str, Path] = {
     "actant.tasks": ROOT / "actant" / "tasks.py",
     "actant.workflow": ROOT / "actant" / "workflow.py",
-    "actant.aio": ROOT / "actant" / "aio.py",
     "actant.effects": ROOT / "actant" / "effects.py",
     "actant.capabilities": ROOT / "actant" / "capabilities.py",
     "actant.exceptions": ROOT / "actant" / "exceptions.py",
     "actant.testkit": ROOT / "actant" / "testkit.py",
+    "actant.ext": ROOT / "actant" / "ext" / "__init__.py",
+    "actant.driver": ROOT / "actant" / "driver.py",
 }
 
-#: 命名空间规模预算。**已冻结，不再上调**：新增公开名必须先在同类接口中合并
-#: 或删除同等数量（净零规则），否则 ``--check`` 失败。预算只降不升。
+#: 命名空间规模预算。**已冻结**：新增公开名必须先在同类接口中合并或删除同等
+#: 数量（净零规则），否则 ``--check`` 失败；删除整个命名空间后，其名额可在同
+#: 一变更内转移到职责相邻的命名空间。
 NAMESPACE_BUDGETS: dict[str, int] = {
     "actant.tasks": 11,
     "actant.workflow": 15,
-    "actant.aio": 7,
-    "actant.effects": 4,
+    "actant.effects": 5,
     "actant.capabilities": 19,
     "actant.exceptions": 23,
     "actant.testkit": 5,
+    "actant.ext": 9,
+    "actant.driver": 3,
 }
 
 #: 稳定性分级。公开面新增时必须落入其中一级；分级决定文档生成与兼容承诺。

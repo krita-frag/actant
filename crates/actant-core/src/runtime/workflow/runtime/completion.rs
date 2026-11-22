@@ -10,23 +10,72 @@
 //!
 //! 全部为模块级自由函数/类型；Worker 主循环（`runtime.rs`）按名调用。
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::result_delivery::{enqueue_pending_result, PendingResult};
 use crate::common::{
-    format_error_kind, ActantError, NodeId, TaskCompletion, TaskDefinition, WorkflowId,
+    format_error_kind, ActantError, BlobRef, NodeId, TaskCompletion, TaskDefinition, TaskId,
+    WorkflowId,
 };
 
 /// 派发结果三态：Ok(Ok(bytes)) 成功 / Ok(Err(e)) 业务失败或超时 / Err(panic)。
-/// 与 `runtime.rs` 主循环的同名别名同一定义（同步维护）。
 pub(crate) type DispatchResult =
     std::result::Result<std::result::Result<Vec<u8>, ActantError>, PanicPayload>;
 type PanicPayload = Box<dyn std::any::Any + Send>;
+use crate::common::backoff::{ExponentialBackoff, REMOTE_CALL_MAX_RETRY_DELAY};
 use crate::runtime::events::{TaskLifecycleEvent, TaskResultFeed};
 use crate::runtime::network::Transport;
 use crate::runtime::workflow::actor::{ResultSource, TaskCompletionResponse, TaskResultOutcome};
 use crate::runtime::workflow::messaging::{decode, encode};
+use crate::runtime::workflow::FailureOutcome;
+
+/// 结果引用帧标志位：`[1B 引用标志][BlobRef wire bytes]`。
+///
+/// 与 Python `helpers.RESULT_FLAG_REF` 同字节。控制面（wire / actor 消息 /
+/// journal）只承载引用，大结果正文留在执行节点 blob store；origin 消费侧按
+/// 引用拉取后还原为 `[1B 成功标志][payload]`。
+const RESULT_REF_FLAG: u8 = 0x02;
+
+/// 结果落 blob 的阈值。与 Python `REF_INLINE_THRESHOLD` 一致：超过即只传引用，
+/// 使默认 16 MiB 的 wire 帧上限与 4 MiB 的 actor 解码上限都不会被结果正文触发。
+const RESULT_REF_THRESHOLD: usize = 1024 * 1024;
+
+/// 把超过阈值的结果帧落本节点 blob store，返回引用帧。
+///
+/// 未超阈值原样返回。blob 原语未启用或写入失败时降级为原样帧（保持既有小
+/// 结果行为，并让故障可见）——此时超大结果仍会受到传输/解码上限约束，属
+/// 基础设施缺失而非语义变化。
+async fn tokenize_large_result(network: &dyn Transport, result: Vec<u8>) -> Vec<u8> {
+    if result.len() <= RESULT_REF_THRESHOLD || network.blobs().is_none() {
+        return result;
+    }
+    let stored = async {
+        let address = network.listen_addresses()?.endpoint_addr;
+        let hash = network.blob_store(result.clone()).await?;
+        let ref_bytes = crate::common::encode_blob_ref(&BlobRef {
+            hash,
+            node: NodeId::new(address),
+        })?;
+        let mut frame = Vec::with_capacity(1 + ref_bytes.len());
+        frame.push(RESULT_REF_FLAG);
+        frame.extend_from_slice(&ref_bytes);
+        Ok::<Vec<u8>, ActantError>(frame)
+    }
+    .await;
+    match stored {
+        Ok(frame) => frame,
+        Err(e) => {
+            tracing::warn!(
+                result_bytes = result.len(),
+                error = %e,
+                "failed to store large remote result as blob ref; sending inline frame"
+            );
+            result
+        }
+    }
+}
 
 /// 判定一次派发是否为**进程崩溃**（worker 子进程异常退出），而非业务失败或硬超时。
 ///
@@ -39,6 +88,139 @@ pub(super) fn is_worker_crash(result: &DispatchResult) -> bool {
     matches!(result, Ok(Err(ActantError::Worker(_))))
 }
 
+/// 工作流 ID 空缺省：无 `workflow_id` 的独立 `@task` 直调在事件里携带
+/// 空 workflow_id（事件消费方据此区分编排任务与直调任务）。
+pub(super) fn workflow_id_or_empty(task: &TaskDefinition) -> WorkflowId {
+    task.workflow_id
+        .clone()
+        .unwrap_or_else(|| WorkflowId::from(String::new()))
+}
+
+/// 终态 Failed 完成事件构造：主循环各失败出口共用（含 workflow_id 空缺省）。
+pub(super) fn terminal_failed(task: &TaskDefinition, error: String) -> TaskCompletion {
+    TaskCompletion::Failed {
+        workflow_id: workflow_id_or_empty(task),
+        task_id: task.id.clone(),
+        task_name: task.name.clone(),
+        error,
+        target_node: task.target_node.clone(),
+        attempt: task.attempt,
+    }
+}
+
+/// 终态 Cancelled 完成事件构造：主循环与 drain / 重入队各取消出口共用。
+pub(super) fn terminal_cancelled(task: &TaskDefinition) -> TaskCompletion {
+    TaskCompletion::Cancelled {
+        workflow_id: workflow_id_or_empty(task),
+        task_id: task.id.clone(),
+        task_name: task.name.clone(),
+        target_node: task.target_node.clone(),
+        attempt: task.attempt,
+    }
+}
+
+/// 结果回灌的传输级重试次数与退避基数。
+///
+/// 只覆盖传输级失败（actor 不可达）：结果回灌的上游（Python 结果泵 / 本地
+/// 编排回灌重试 / 执行节点重投）都已把该事件出队，失败没有第二条路径再送
+/// 一次，工作流节点会永久停在 Running。
+/// 本文件四处重试共用的退避上限：与 `REMOTE_CALL_MAX_RETRY_DELAY` 同值，
+/// 语义是"对端/编排器临时不可达"场景的重试上限。
+const RETRY_MAX_DELAY: Duration = REMOTE_CALL_MAX_RETRY_DELAY;
+const RESULT_INGEST_MAX_ATTEMPTS: usize = 3;
+const RESULT_INGEST_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
+
+/// 结果回灌共享核心：三处结果回灌路径（`Worker::report_task_result` /
+/// `OrchestratorBridge::ingest_for_retry` / `NetworkEventRouter::handle_task_result`）
+/// 共用的「encode ON_TASK_RESULT 载荷 → actor call（含传输级重试）→ 空载荷 /
+/// 解码失败降级 → decode 裁决」段。
+///
+/// 返回 `Ok(None)` 表示**编排入口未给出裁决且不会再有裁决帧**，两类：
+/// 裁决丢失（响应载荷为空或解码失败——协议被破坏，生产 handler 总是 encode）
+/// 与 actor 确定性拒绝（业务 error envelope，如工作流已终态 / 已淘汰 /
+/// NotFound）。调用方按各自语义降级，不得把 `None` 当终局裁决。
+/// `Err` 仅表示传输级失败（actor 不可达，内部重试耗尽）——暂时性失败，
+/// 调用方可重试 / 重投。
+///
+/// 只重试「actor 不可达」（`Err`）：actor 明确拒绝是确定性答复，重试只会
+/// 放大负载。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn ingest_task_result_verdict(
+    actor_system: &Arc<crate::runtime::actor::ActorSystem>,
+    workflow_actor_id: &crate::common::ActorId,
+    workflow_id: &WorkflowId,
+    task_id: &TaskId,
+    outcome: &TaskResultOutcome,
+    attempt: u32,
+    source: ResultSource,
+) -> crate::common::Result<Option<FailureOutcome>> {
+    // 以引用编码：结果载荷可能很大，调用方在回灌后还要用它发布本地事件，
+    // 不应为了消息序列化复制整块结果。
+    let payload = encode(&(workflow_id, task_id, outcome, Some(attempt), source))?;
+    let mut failures = 1usize;
+    let result = loop {
+        match actor_system
+            .call(
+                workflow_actor_id,
+                crate::runtime::workflow::actor::workflow_methods::ON_TASK_RESULT,
+                payload.clone(),
+            )
+            .await
+        {
+            Ok(result) => break result,
+            Err(e) if failures < RESULT_INGEST_MAX_ATTEMPTS => {
+                tracing::warn!(
+                    task_id = %task_id.as_str(),
+                    attempt = failures,
+                    error = %e,
+                    "task result ingest: workflow actor call failed; retrying"
+                );
+                tokio::time::sleep(
+                    ExponentialBackoff::new(RESULT_INGEST_RETRY_BASE_DELAY, RETRY_MAX_DELAY)
+                        .delay_for((failures - 1) as u32),
+                )
+                .await;
+                failures += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if let Some(error) = result.error {
+        // actor 明确拒绝（业务 error envelope）是确定性答复：记 error 日志后
+        // 按「不会再有裁决帧」返回 `None`。重试或重投只会原样再被拒——
+        // 调用方（远端结果路径）据此终止执行节点重投，本地句柄路径据此结算。
+        tracing::error!(
+            workflow_id = %workflow_id.as_str(),
+            task_id = %task_id.as_str(),
+            error = %ActantError::from(error.clone()),
+            "workflow actor rejected task result; no verdict will follow"
+        );
+        return Ok(None);
+    }
+    // 响应载荷是编码后的 `FailureOutcome`。空载荷意味着协议被破坏
+    // （生产 handler 总是 encode），显性化「裁决丢失」而不是静默当终局。
+    if result.payload.is_empty() {
+        tracing::warn!(
+            workflow_id = %workflow_id.as_str(),
+            task_id = %task_id.as_str(),
+            "empty ON_TASK_RESULT response payload; treating verdict as lost"
+        );
+        return Ok(None);
+    }
+    match decode(&result.payload) {
+        Ok(verdict) => Ok(Some(verdict)),
+        Err(e) => {
+            tracing::warn!(
+                workflow_id = %workflow_id.as_str(),
+                task_id = %task_id.as_str(),
+                error = %e,
+                "failed to decode ON_TASK_RESULT verdict; treating verdict as lost"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// 将任务派发结果转换为 ``TaskCompletion``。
 ///
 /// 抽出为纯函数以便覆盖四种结果分支（成功、失败、panic、超时），
@@ -49,10 +231,7 @@ pub(super) fn build_completion_from_dispatch_result(
     dispatch_start_ms: u64,
     effective_timeout: Duration,
 ) -> TaskCompletion {
-    let workflow_id = task
-        .workflow_id
-        .clone()
-        .unwrap_or_else(|| WorkflowId::from("".to_string()));
+    let workflow_id = workflow_id_or_empty(task);
     match dispatch_result {
         Ok(Ok(result)) => {
             crate::metrics::inc_tasks_completed();
@@ -184,6 +363,7 @@ pub(super) struct DrainNotifyCtx<'a> {
     pub(super) network: &'a dyn crate::runtime::network::Transport,
     pub(super) result_feed: &'a TaskResultFeed,
     pub(super) pending_results: &'a tokio::sync::mpsc::Sender<PendingResult>,
+    pub(super) signing_key: &'a [u8],
 }
 
 pub(super) async fn publish_drained_task_cancellation(
@@ -194,16 +374,7 @@ pub(super) async fn publish_drained_task_cancellation(
         task_id = %task.id.as_str(),
         "dropping queued task during drain, publishing cancellation"
     );
-    let completion = TaskCompletion::Cancelled {
-        workflow_id: task
-            .workflow_id
-            .clone()
-            .unwrap_or_else(|| WorkflowId::from(String::new())),
-        task_id: task.id.clone(),
-        task_name: task.name.clone(),
-        target_node: task.target_node.clone(),
-        attempt: task.attempt,
-    };
+    let completion = terminal_cancelled(&task);
     // drain 丢弃不回灌 orchestrator：任务未执行，Cancelled 经事件路径让
     // 提交方终止（与既有语义一致）；workflow 视图由失联接管路径兜底。
     settle_local_completion(
@@ -214,6 +385,7 @@ pub(super) async fn publish_drained_task_cancellation(
         ctx.result_feed,
         ctx.pending_results,
         None,
+        ctx.signing_key,
     )
     .await;
 }
@@ -221,13 +393,45 @@ pub(super) async fn publish_drained_task_cancellation(
 /// 延迟重入队的共享依赖与终态回退上下文。
 ///
 /// detached 重入队任务不在 drain 的排队/inflight 视野内，需要自带
-/// worker 状态与结果投递依赖，才能在 drain 或重试耗尽时补发终态。
+/// worker 状态与结果投递依赖，才能在 drain 或重试耗尽时补发终态；同时
+/// 携带饥饿/弹跳跟踪表的 Arc 克隆——补发终态时清理对应 task_id，否则
+/// 条目永久泄漏，且 task_id 复用会被误判为早已 starvation。
 pub(super) struct ReenqueueCtx {
     pub(super) node_id: NodeId,
     pub(super) network: Arc<dyn crate::runtime::network::Transport>,
     pub(super) result_feed: TaskResultFeed,
     pub(super) pending_results: tokio::sync::mpsc::Sender<PendingResult>,
     pub(super) state: tokio::sync::watch::Receiver<super::WorkerState>,
+    pub(super) defer_starts: Arc<parking_lot::Mutex<HashMap<String, Instant>>>,
+    pub(super) reroute_counts: Arc<parking_lot::Mutex<HashMap<String, u32>>>,
+    /// detached 重入队路径的结果签名密钥（与 Worker 同源）。
+    pub(super) signing_key: Vec<u8>,
+}
+
+impl ReenqueueCtx {
+    /// 从 Worker 的共享句柄构造重入队上下文，避免每个调用点重复逐字段克隆。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        node_id: &NodeId,
+        network: &Arc<dyn Transport>,
+        result_feed: &TaskResultFeed,
+        pending_results: &tokio::sync::mpsc::Sender<PendingResult>,
+        state: tokio::sync::watch::Receiver<super::WorkerState>,
+        defer_starts: &Arc<parking_lot::Mutex<HashMap<String, Instant>>>,
+        reroute_counts: &Arc<parking_lot::Mutex<HashMap<String, u32>>>,
+        signing_key: Vec<u8>,
+    ) -> Self {
+        Self {
+            node_id: node_id.clone(),
+            network: network.clone(),
+            result_feed: result_feed.clone(),
+            pending_results: pending_results.clone(),
+            state,
+            defer_starts: defer_starts.clone(),
+            reroute_counts: reroute_counts.clone(),
+            signing_key,
+        }
+    }
 }
 
 /// 重入队尝试次数与退避基数。
@@ -257,7 +461,7 @@ pub(super) async fn reenqueue_with_retry(
     ctx: &ReenqueueCtx,
     reason: &'static str,
 ) {
-    let mut backoff = REENQUEUE_RETRY_BASE_DELAY;
+    let backoff = ExponentialBackoff::new(REENQUEUE_RETRY_BASE_DELAY, RETRY_MAX_DELAY);
     for attempt in 1..=REENQUEUE_MAX_ATTEMPTS {
         let draining = *ctx.state.borrow() == super::WorkerState::Draining;
         if draining {
@@ -266,16 +470,7 @@ pub(super) async fn reenqueue_with_retry(
                 reason,
                 "worker draining; cancelling pending re-enqueue"
             );
-            let completion = TaskCompletion::Cancelled {
-                workflow_id: task
-                    .workflow_id
-                    .clone()
-                    .unwrap_or_else(|| WorkflowId::from(String::new())),
-                task_id: task.id.clone(),
-                task_name: task.name.clone(),
-                target_node: task.target_node.clone(),
-                attempt: task.attempt,
-            };
+            let completion = terminal_cancelled(&task);
             publish_reenqueue_terminal(&task, ctx, completion).await;
             return;
         }
@@ -289,8 +484,7 @@ pub(super) async fn reenqueue_with_retry(
                     reason,
                     "re-enqueue failed; retrying"
                 );
-                tokio::time::sleep(backoff).await;
-                backoff = backoff.saturating_mul(2);
+                tokio::time::sleep(backoff.delay_for((attempt - 1) as u32)).await;
             }
             Err(e) => {
                 tracing::error!(
@@ -300,22 +494,15 @@ pub(super) async fn reenqueue_with_retry(
                     reason,
                     "re-enqueue failed after retries; publishing failure"
                 );
-                let completion = TaskCompletion::Failed {
-                    workflow_id: task
-                        .workflow_id
-                        .clone()
-                        .unwrap_or_else(|| WorkflowId::from(String::new())),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    error: format_error_kind(
+                let completion = terminal_failed(
+                    &task,
+                    format_error_kind(
                         "scheduler",
                         &format!(
                             "{reason} re-enqueue failed after {REENQUEUE_MAX_ATTEMPTS} attempts: {e}"
                         ),
                     ),
-                    target_node: task.target_node.clone(),
-                    attempt: task.attempt,
-                };
+                );
                 publish_reenqueue_terminal(&task, ctx, completion).await;
                 return;
             }
@@ -328,6 +515,11 @@ async fn publish_reenqueue_terminal(
     ctx: &ReenqueueCtx,
     completion: TaskCompletion,
 ) {
+    // 终态发布前清理跟踪表（与 `Worker::clear_task_tracking` 同一语义）：
+    // detached 重入队路径经此补发终态时任务已离开调度循环，遗留条目既泄漏
+    // 内存，也会在 task_id 复用时把新任务误判为早已 starvation。
+    ctx.defer_starts.lock().remove(task.id.as_str());
+    ctx.reroute_counts.lock().remove(task.id.as_str());
     settle_local_completion(
         completion,
         task,
@@ -336,27 +528,15 @@ async fn publish_reenqueue_terminal(
         &ctx.result_feed,
         &ctx.pending_results,
         None,
+        &ctx.signing_key,
     )
     .await;
 }
 
-/// 本地任务终态结算。
-///
-/// 本地任务的结算**只做事件发布**：[`publish_task_completion`] 把终态投递给
-/// 事件总线（无 `workflow_id` 的独立 `@task` 直调由此解析提交方句柄）；
-/// 携带 `workflow_id` 的 flow 编排节点，事件同时由 Python 事件泵
-/// （`Runtime._on_task_result`）消费。
-///
-/// ## 编排状态推进不在本函数内
-///
-/// worker 结果帧正文是 `dumps((success, payload))`——**payload 对 Rust 不透明**，
-/// 且 `ProcessTaskDispatcher` 对「任务成功」与「任务业务失败」都返回
-/// `Ok(Ok(body))`（失败被 worker 编码进 body 而非协议层）。因此 Rust 无法区分
-/// 二者：若在此按 `Completed` 回灌 orchestrator，业务失败会被记成成功。
-///
-/// 故编排推进与重试裁决由**唯一能解析 payload 的一方**发起：Python 事件泵
-/// 解析结果后经 [`Worker::report_task_result`] 桥上报，再由
-/// `WorkflowActor::on_task_result` 统一裁决。
+/// 本地任务终态结算：**只做事件发布**（[`publish_task_completion`]），不推进
+/// 编排状态——编排推进必须由能解析 payload 的 Python 事件泵经
+/// [`Worker::report_task_result`] 发起（原因见
+/// `docs/architecture/execution-model.md`「结果回灌与裁决」）。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn settle_local_completion(
     completion: TaskCompletion,
@@ -366,6 +546,7 @@ pub(super) async fn settle_local_completion(
     result_feed: &TaskResultFeed,
     pending_results: &tokio::sync::mpsc::Sender<PendingResult>,
     orchestrator_bridge: Option<&OrchestratorBridge>,
+    signing_key: &[u8],
 ) {
     // 本地编排回灌：workflow 任务的完成事件除发布到 correctness 通道外，还回灌
     // orchestrator——Python 路径的后继派发由「提交方阻塞解析依赖 + 事件泵
@@ -397,6 +578,7 @@ pub(super) async fn settle_local_completion(
         network,
         result_feed,
         pending_results,
+        signing_key,
     )
     .await;
 }
@@ -417,9 +599,9 @@ async fn retry_local_orchestration_ingest(
     completion: TaskCompletion,
     task: TaskDefinition,
 ) {
-    let mut backoff = ORCHESTRATION_RETRY_BASE_DELAY;
+    let backoff = ExponentialBackoff::new(ORCHESTRATION_RETRY_BASE_DELAY, RETRY_MAX_DELAY);
     for attempt in 1..=ORCHESTRATION_INGEST_MAX_ATTEMPTS {
-        tokio::time::sleep(backoff).await;
+        tokio::time::sleep(backoff.delay_for((attempt - 1) as u32)).await;
         match bridge.apply(&completion, &task).await {
             Ok(()) => {
                 tracing::info!(
@@ -436,7 +618,6 @@ async fn retry_local_orchestration_ingest(
                     error = %e,
                     "local orchestration ingest retry failed"
                 );
-                backoff = backoff.saturating_mul(2);
             }
             Err(e) => {
                 tracing::error!(
@@ -453,18 +634,20 @@ async fn retry_local_orchestration_ingest(
 
 /// 入队就绪后继或编排重试任务；失败按指数退避重试。
 ///
-/// `initial_delay` 用于尊重编排器给出的重试延迟。重试耗尽后记录 error：
-/// 任务保持未入队状态，由工作流恢复/失联接管重新评估。
+/// `initial_delay` 用于尊重编排器给出的重试延迟。重试耗尽后按 Failed
+/// 结算全部任务（发布终态事件使提交方句柄可结算）——此前只记 error，
+/// 重试裁决凭空消失会让编排任务停在中间态（静默停摆）。
 pub(super) async fn enqueue_with_retry(
     scheduler: Arc<dyn crate::runtime::workflow::Scheduler>,
     tasks: Vec<TaskDefinition>,
     initial_delay: Duration,
     description: &'static str,
+    result_feed: &TaskResultFeed,
 ) {
     if !initial_delay.is_zero() {
         tokio::time::sleep(initial_delay).await;
     }
-    let mut backoff = LOCAL_ENQUEUE_RETRY_BASE_DELAY;
+    let backoff = ExponentialBackoff::new(LOCAL_ENQUEUE_RETRY_BASE_DELAY, RETRY_MAX_DELAY);
     for attempt in 1..=LOCAL_ENQUEUE_MAX_ATTEMPTS {
         let result = match tasks.as_slice() {
             [single] => scheduler.enqueue(single.clone()).await,
@@ -479,16 +662,26 @@ pub(super) async fn enqueue_with_retry(
                     description,
                     "failed to enqueue tasks; retrying"
                 );
-                tokio::time::sleep(backoff).await;
-                backoff = backoff.saturating_mul(2);
+                tokio::time::sleep(backoff.delay_for((attempt - 1) as u32)).await;
             }
             Err(e) => {
                 tracing::error!(
                     attempt,
                     error = %e,
                     description,
-                    "failed to enqueue tasks after retries; workflow may stall"
+                    "failed to enqueue tasks after retries; settling as failed"
                 );
+                // 终态兜底：未入队任务没有其他推进路径（无在途登记可触发
+                // 租约重投），句柄否则永久等待。Failed 走提交方重试裁决，
+                // 与执行失败的结算语义一致。
+                for task in &tasks {
+                    let completion = terminal_failed(
+                        task,
+                        format!("scheduler enqueue failed after {attempt} attempts: {e}"),
+                    );
+                    result_feed.send(TaskLifecycleEvent::terminal_from_completion(completion));
+                    crate::metrics::inc_tasks_failed();
+                }
                 return;
             }
         }
@@ -506,6 +699,12 @@ pub(super) struct OrchestratorBridge {
     pub(super) actor_system: Arc<crate::runtime::actor::ActorSystem>,
     pub(super) workflow_actor_id: crate::common::ActorId,
     pub(super) scheduler: Arc<dyn crate::runtime::workflow::Scheduler>,
+    /// 大结果引用化：与 Python 结果泵同口径，超过阈值的 result 先落 blob 再以
+    /// Ref 编码，避免 COMPLETE_TASK 消息撞 actor 通道 4MiB 解码上限而静默挂起。
+    pub(super) network: Arc<dyn crate::runtime::network::Transport>,
+    /// 入队耗尽兜底结算的事件出口（Successors/Retry 无句柄，Failed 事件
+    /// 供编排器/诊断观测）。
+    pub(super) result_feed: TaskResultFeed,
 }
 
 /// 编排回灌的结果：需要由调用方入队的任务。
@@ -537,6 +736,7 @@ impl OrchestratorBridge {
                     tasks,
                     Duration::ZERO,
                     "ready successor tasks",
+                    &self.result_feed,
                 )
                 .await;
             }
@@ -549,6 +749,7 @@ impl OrchestratorBridge {
                     vec![*retry_task],
                     Duration::from_millis(delay_ms),
                     "orchestrator-driven retry task",
+                    &self.result_feed,
                 )
                 .await;
             }
@@ -574,10 +775,14 @@ impl OrchestratorBridge {
                 // Completed 走 COMPLETE_TASK 通道：响应是 TaskCompletionResponse
                 //（含 ready_successors——Rust 原生 DAG 提交路径的后继派发腿，
                 // Python 路径由提交方阻塞解析依赖而无需此腿）。
+                // 先按 Python 结果泵同口径引用化大结果：否则 result >4MiB 时
+                // COMPLETE_TASK 消息会撞 actor 通道解码上限，回灌重试耗尽后
+                // workflow 永久停在 Running。
+                let result = tokenize_large_result(self.network.as_ref(), result.clone()).await;
                 let payload = encode(&(
                     workflow_id.clone(),
                     task.id.clone(),
-                    result.clone(),
+                    result,
                     Some(task.attempt),
                 ))?;
                 let response = self
@@ -611,9 +816,12 @@ impl OrchestratorBridge {
                         IngestAction::Retry { task, delay_ms }
                     }
                     // 终局失败：失败终态已由 orchestrator 落定并经本地事件路径
-                    // 发布；迟到重复失败（Ignored）不得再次触发终局动作。
+                    // 发布；迟到重复失败（Ignored / Settled）不得再次触发
+                    // 终局动作；Superseded（本代被放弃）由新代结果接续。
                     crate::runtime::workflow::FailureOutcome::Final
-                    | crate::runtime::workflow::FailureOutcome::Ignored => IngestAction::None,
+                    | crate::runtime::workflow::FailureOutcome::Ignored
+                    | crate::runtime::workflow::FailureOutcome::Settled
+                    | crate::runtime::workflow::FailureOutcome::Superseded => IngestAction::None,
                 })
             }
             // Cancelled：编排侧由 cancel 路径收敛，事件结算即可。
@@ -623,7 +831,7 @@ impl OrchestratorBridge {
 
     /// Failed 结果的重试裁决通道（ON_TASK_RESULT 单入口）。
     ///
-    /// 返回三态裁决：`Retry` → 入队重派发；`FinalFailure` → 无入队动作
+    /// 返回裁决：`Retry` → 入队重派发；`Final` → 无入队动作
     /// （失败终态发布由本地事件路径承担）；`Ignored` → 迟到重复失败，
     /// 不得触发任何终局动作；`Settled` → 完成/取消入账或 fencing/淘汰
     /// 守卫丢弃，同样无入队动作。
@@ -634,44 +842,18 @@ impl OrchestratorBridge {
         outcome: TaskResultOutcome,
         attempt: u32,
     ) -> crate::common::Result<crate::runtime::workflow::FailureOutcome> {
-        let payload = encode(&(
-            workflow_id.clone(),
-            task_id.clone(),
-            outcome,
-            Some(attempt),
+        let verdict = ingest_task_result_verdict(
+            &self.actor_system,
+            &self.workflow_actor_id,
+            workflow_id,
+            task_id,
+            &outcome,
+            attempt,
             ResultSource::Local,
-        ))?;
-        let result = self
-            .actor_system
-            .call(
-                &self.workflow_actor_id,
-                crate::runtime::workflow::actor::workflow_methods::ON_TASK_RESULT,
-                payload,
-            )
-            .await?;
-        if let Some(error) = result.error {
-            return Err(ActantError::from(error));
-        }
-        // 响应载荷是编码后的 `TaskResultVerdict`。空载荷意味着协议被破坏
-        // （生产 handler 总是 encode），显性化「裁决丢失」——按忽略处理，
-        // 不把未知裁决当终局。
-        if result.payload.is_empty() {
-            tracing::warn!("empty ON_TASK_RESULT response payload; treating verdict as ignored");
-            return Ok(crate::runtime::workflow::FailureOutcome::Ignored);
-        }
-        let verdict: crate::runtime::workflow::actor::TaskResultVerdict = decode(&result.payload)?;
-        Ok(match verdict {
-            crate::runtime::workflow::actor::TaskResultVerdict::Retry(task, delay_ms) => {
-                crate::runtime::workflow::FailureOutcome::Retry(task, delay_ms)
-            }
-            crate::runtime::workflow::actor::TaskResultVerdict::FinalFailure => {
-                crate::runtime::workflow::FailureOutcome::Final
-            }
-            crate::runtime::workflow::actor::TaskResultVerdict::Settled
-            | crate::runtime::workflow::actor::TaskResultVerdict::Ignored => {
-                crate::runtime::workflow::FailureOutcome::Ignored
-            }
-        })
+        )
+        .await?;
+        // 裁决丢失（空载荷 / 解码失败）：按忽略处理，不把未知裁决当终局。
+        Ok(verdict.unwrap_or(FailureOutcome::Ignored))
     }
 }
 
@@ -686,15 +868,56 @@ pub(super) async fn publish_task_completion(
     network: &dyn crate::runtime::network::Transport,
     result_feed: &TaskResultFeed,
     pending_results: &tokio::sync::mpsc::Sender<PendingResult>,
+    signing_key: &[u8],
 ) {
     let is_remote_task = task.origin_node.as_ref().is_some_and(|o| o != node_id);
 
     if is_remote_task {
-        let workflow_id = task
-            .workflow_id
-            .clone()
-            .unwrap_or_else(|| WorkflowId::from(String::new()));
-        let wire_result = completion.to_wire_result(workflow_id.clone());
+        let workflow_id = workflow_id_or_empty(task);
+        // 字段逐个 move：outcome 可能携带完整结果帧，避免再次复制。
+        let (task_id, task_name, outcome) = match completion {
+            TaskCompletion::Completed {
+                task_id,
+                task_name,
+                result,
+                ..
+            } => {
+                // 结果方向完整性：Completed 载荷经网络回传时是 origin 侧
+                // 将要 cloudpickle.loads 的字节——签名只发生在**远端交付
+                // 分支**（is_remote_task 之下已保证），origin 验签剥 MAC
+                // 后才反序列化（与派发方向的 sign→verify 对称）。本地任务
+                // 的载荷不出节点、直接进 result_feed，不签名。
+                //
+                // 控制面只承载引用：大结果先落本节点 blob store，wire 只传
+                // 引用帧，origin 侧按引用跨节点拉取。避免结果正文撞上 wire
+                // 帧上限或 origin actor 的解码上限（后者曾让 >4 MiB 结果
+                // 被拒绝、工作流永久停留在 Running）。
+                let result = tokenize_large_result(network, result).await;
+                let result = crate::common::payload::sign(signing_key, result);
+                (
+                    task_id,
+                    task_name,
+                    crate::common::WireTaskOutcome::Completed(result),
+                )
+            }
+            TaskCompletion::Failed {
+                task_id,
+                task_name,
+                error,
+                ..
+            } => (
+                task_id,
+                task_name,
+                crate::common::WireTaskOutcome::Failed(error),
+            ),
+            TaskCompletion::Cancelled {
+                task_id, task_name, ..
+            } => (
+                task_id,
+                task_name,
+                crate::common::WireTaskOutcome::Cancelled,
+            ),
+        };
 
         if let Some(ref origin) = task.origin_node {
             // 优先使用 origin_endpoint_addr（iroh 公钥），否则回退到 node_id
@@ -703,10 +926,10 @@ pub(super) async fn publish_task_completion(
                 .as_deref()
                 .unwrap_or(origin.as_str());
             let request = crate::runtime::network::DirectRequest::TaskResult {
-                workflow_id: workflow_id.clone(),
-                task_id: wire_result.task_id.clone(),
-                task_name: wire_result.task_name.clone(),
-                outcome: wire_result.outcome.clone(),
+                workflow_id,
+                task_id,
+                task_name,
+                outcome,
                 worker_node: node_id.clone(),
                 attempt: task.attempt,
             };
@@ -771,11 +994,6 @@ pub(super) async fn publish_task_completion(
     } else {
         // 本地 task 完成：始终发布到 correctness 通道（即使无 workflow_id），
         // 使 Python @task 等非工作流任务也能经结果泵获取结果。
-        let lifecycle_event = match completion {
-            TaskCompletion::Failed { .. } => TaskLifecycleEvent::TaskFailed(completion),
-            TaskCompletion::Cancelled { .. } => TaskLifecycleEvent::TaskCancelled(completion),
-            TaskCompletion::Completed { .. } => TaskLifecycleEvent::TaskCompleted(completion),
-        };
-        result_feed.send(lifecycle_event);
+        result_feed.send(TaskLifecycleEvent::terminal_from_completion(completion));
     }
 }

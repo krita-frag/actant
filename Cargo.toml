@@ -3,7 +3,7 @@ members = ["crates/actant-common", "crates/actant-core"]
 
 [package]
 name = "actant"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.91"
 description = "基于 Actor 模型的跨平台通用分布式任务编排引擎"
@@ -15,17 +15,15 @@ crossbeam-channel = "0.5"
 num_cpus = "1.17"
 log = "0.4"
 async-trait = "0.1"
-futures = "0.3"
-thiserror = "2.0.18"
+# 只用 futures::future（join_all / FutureExt），不需要内置 executor。
+futures = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1.12.0"
-uuid = { version = "1.0", features = ["v4", "serde"] }
-serde_json = "1.0"
-data-encoding = "2.11.0"
+uuid = { version = "1.0", features = ["v4"] }
 parking_lot = "0.12"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
-rkyv = { version = "0.8", features = ["std", "uuid-1"] }
-tokio = { version = "1", features = ["full", "rt-multi-thread", "macros", "time", "fs", "io-util"] }
+# 精确列举 PyO3 层实际用到的能力，不启用 fs / io-util / process / net / signal。
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 tracing = { version = "0.1", features = ["log"] }
 pyo3 = { version = "0.29", optional = true, features = ["abi3-py310"] }
 pyo3-log = { version = "0.13", optional = true }
@@ -38,6 +36,10 @@ pyo3 = { version = "0.29", features = ["auto-initialize"] }
 
 [features]
 python = ["dep:pyo3", "dep:pyo3-log"]
+# 故障注入钩子（`_test_*`）与 `actant.testkit` 只在测试构建中可用：
+# 发布 wheel 不带这些改写 live peer 视图的入口。测试/CI 用
+# `maturin develop --features test-support`。
+test-support = ["actant-core/test-support"]
 default = ["python"]
 
 [lib]

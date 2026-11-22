@@ -7,7 +7,7 @@
 - :class:`EventCodec`：把后端事件转换为统一的 trace 字典；
 - :class:`Backend`：节点拉起 + 事件解码 + 能力声明；
 - :class:`BackendCapabilities` / :class:`ScenarioRequirements`：隔离与故障能力协商；
-- :class:`Profile`：``dev`` / ``ci`` / ``staging`` / ``prod_like`` 保真预设。
+- :class:`Profile`：``dev`` / ``ci`` 保真预设。
 
 设计原则：**能力不足必须显式失败，而不是静默降级**。测试声明自己需要的
 隔离等级、网络保真度、时钟模式与故障类型，后端在用例开始时协商；无法满足
@@ -77,7 +77,6 @@ class FaultKind(str, enum.Enum):
     ISOLATE = "isolate"
     SPLIT = "split"
     PAUSE_HEARTBEAT = "pause_heartbeat"
-    CLOCK_DRIFT = "clock_drift"
     PACKET_LOSS = "packet_loss"
     PACKET_DELAY = "packet_delay"
     BANDWIDTH = "bandwidth"
@@ -185,8 +184,12 @@ class NodeSpec:
 class NodeHandle(Protocol):
     """编排器所需的最小节点控制面。
 
-    句柄可以额外实现 :class:`Observation` 等能力；编排器只依赖这里声明的
-    方法，因此其他后端无需实现 Actant 专有的 gossip/HLC 操作。
+    句柄可以额外实现 :class:`Observation` 等能力。其中 gossip/心跳类
+    方法（``add_gossip_peer`` / ``close_peer`` / ``reopen_peer`` /
+    ``delay_heartbeat``）是 Actant 专有的故障注入面，
+    ``TestCluster`` 的分区/时钟操作直接依赖它们；面向其他引擎的后端须提供
+    等价控制面或抛 ``BackendUnavailable``—— Protocol 不为它们设可选分支
+    （仓库内单后端现实下，可选分支是无法被验证的死代码）。
     """
 
     name: str
@@ -217,8 +220,6 @@ class NodeHandle(Protocol):
     def reopen_peer(self, node_id: str) -> None: ...
 
     def delay_heartbeat(self, ms: int) -> None: ...
-
-    def inject_hlc_drift(self, ms: int) -> None: ...
 
     def set_max_concurrent_tasks(self, new_max: int) -> None: ...
 
@@ -352,7 +353,7 @@ class Profile:
         }
 
 
-_SEMANTIC_FAULTS = frozenset(
+SEMANTIC_FAULTS = frozenset(
     {
         FaultKind.KILL,
         FaultKind.PARTITION,
@@ -360,55 +361,27 @@ _SEMANTIC_FAULTS = frozenset(
         FaultKind.ISOLATE,
         FaultKind.SPLIT,
         FaultKind.PAUSE_HEARTBEAT,
-        FaultKind.CLOCK_DRIFT,
     }
 )
-_PROCESS_FAULTS = _SEMANTIC_FAULTS | {
+PROCESS_FAULTS = SEMANTIC_FAULTS | {
     FaultKind.CRASH,
     FaultKind.FREEZE,
     FaultKind.THAW,
 }
-_KERNEL_FAULTS = _PROCESS_FAULTS | {
-    FaultKind.PACKET_LOSS,
-    FaultKind.PACKET_DELAY,
-    FaultKind.BANDWIDTH,
-    FaultKind.DUPLICATE,
-    FaultKind.REORDER,
-    FaultKind.OOM,
-    FaultKind.DISK_FULL,
-    FaultKind.CPU_THROTTLE,
-}
-
 PROFILES: dict[str, Profile] = {
     "dev": Profile(
         name="dev",
         isolation=IsolationLevel.NONE,
         network=NetworkFidelity.SEMANTIC,
         clock=ClockMode.HLC,
-        faults=_SEMANTIC_FAULTS,
+        faults=SEMANTIC_FAULTS,
     ),
     "ci": Profile(
         name="ci",
         isolation=IsolationLevel.PROCESS,
         network=NetworkFidelity.SEMANTIC,
         clock=ClockMode.HLC,
-        faults=_PROCESS_FAULTS,
-    ),
-    "staging": Profile(
-        name="staging",
-        isolation=IsolationLevel.CONTAINER,
-        network=NetworkFidelity.PROXY,
-        clock=ClockMode.REAL,
-        resources=True,
-        faults=_KERNEL_FAULTS - {FaultKind.OOM, FaultKind.DISK_FULL},
-    ),
-    "prod_like": Profile(
-        name="prod_like",
-        isolation=IsolationLevel.NETNS,
-        network=NetworkFidelity.KERNEL,
-        clock=ClockMode.REAL,
-        resources=True,
-        faults=_KERNEL_FAULTS,
+        faults=PROCESS_FAULTS,
     ),
 }
 
@@ -458,7 +431,7 @@ class NetworkFabric(Protocol):
     """链路级网络控制面。
 
     ``SemanticNetem`` 是 ``fidelity='semantic'`` 的实现；``CommandFabric`` /
-    ``TcNetemFabric`` 提供内核/代理级实现。``apply`` 的 profile 由
+    ``DnctlFabric`` 提供内核/代理级实现。``apply`` 的 profile 由
     ``act_ext_testkit.netem.NetworkProfile`` 提供，这里用 ``Any`` 避免
     契约层反向依赖。
     """
@@ -476,3 +449,36 @@ class NetworkFabric(Protocol):
     def partition(self, source: str, target: str) -> None: ...
 
     def heal(self, source: str, target: str) -> None: ...
+
+def task_event_fields(event: Any, *, drop_payload: bool = False) -> dict[str, Any]:
+    """把 TaskEvent（数据类或 dict）归一为普通字段字典（单源实现）。
+
+    ``kind / task_id / workflow_id / attempt / next_attempt / error /
+    payload_size`` 是三处消费方（``ActantEventCodec`` / ``trace`` /
+    ``_node_runner``）共同的字段契约；各自实现会在字段集合上漂移。
+
+    ``drop_payload=True`` 时从 dict 弹出 ``result_payload``（缺失时回退
+    ``result``），避免大结果字节进入下游 trace 记录；对象路径的 payload
+    仅用于计长，不写入字典。对象路径的值做 str/int 定型（子进程 JSON
+    协议要求）；dict 路径保留原始值。
+    """
+    if isinstance(event, dict):
+        data = dict(event)
+        if drop_payload:
+            payload = data.pop("result_payload", None)
+            if payload is None:
+                payload = data.pop("result", None)
+        else:
+            payload = data.get("result_payload", b"")
+    else:
+        data = {
+            "kind": str(getattr(event, "kind", "")),
+            "task_id": str(getattr(event, "task_id", "")),
+            "workflow_id": str(getattr(event, "workflow_id", "")),
+            "attempt": int(getattr(event, "attempt", 0) or 0),
+            "next_attempt": int(getattr(event, "next_attempt", 0) or 0),
+            "error": str(getattr(event, "error", "") or ""),
+        }
+        payload = getattr(event, "result_payload", b"") or b""
+    data["payload_size"] = len(payload) if isinstance(payload, (bytes, bytearray)) else 0
+    return data

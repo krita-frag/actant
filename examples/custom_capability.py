@@ -15,21 +15,34 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 from actant import Runtime, emit, perform
-from actant.capabilities import RouteCtx, ScheduleCtx
 from actant.effects import ask
+
+
+# 自定义 capability 的 payload 属于调用方：核心不预置业务语义类型。
+@dataclass
+class RouteRequest:
+    task_name: str
+    peers: list[str] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ScheduleRequest:
+    workflow_id: str
+    pending: list[str] = field(default_factory=list)
 
 
 class TagAwareRouter:
     """按标签路由的自定义 ask handler。
 
-    实现 ``RoutingHandler`` Protocol：``__call__(ctx) -> str | None``。
-    返回 None 表示弃权，交由链中下一个 handler 决策。
+    ``__call__(ctx) -> str | None``；返回 None 表示弃权，交由下一个 handler。
     """
 
-    def __call__(self, ctx: RouteCtx) -> str | None:
+    def __call__(self, ctx: RouteRequest) -> str | None:
         if "gpu" in ctx.tags:
             return "gpu-node"
         if "io-heavy" in ctx.tags:
@@ -43,7 +56,7 @@ class PriorityScheduler:
     pending 中以 ``P0:`` 开头的任务优先；无则弃权。
     """
 
-    def __call__(self, ctx: ScheduleCtx) -> str | None:
+    def __call__(self, ctx: ScheduleRequest) -> str | None:
         for task_id in ctx.pending:
             if task_id.startswith("P0:"):
                 return task_id
@@ -79,14 +92,25 @@ def main() -> None:
 
         print("=== ask：多 handler 决策链 ===")
         # tag=gpu → TagAwareRouter 命中 "gpu-node"。
-        print(f"  gpu task    -> {ask('MyRouter', RouteCtx('train', peers=['a', 'b'], tags=['gpu']))}")
+        print(
+            "  gpu task    -> "
+            f"{ask('MyRouter', RouteRequest('train', peers=['a', 'b'], tags=['gpu']))}"
+        )
         # 无标签 → TagAwareRouter 弃权，无后续 handler 时返回 None。
-        print(f"  plain task  -> {ask('MyRouter', RouteCtx('etl', peers=['a', 'b']))}")
+        print(
+            "  plain task  -> "
+            f"{ask('MyRouter', RouteRequest('etl', peers=['a', 'b']))}"
+        )
         # P0 优先级 → PriorityScheduler 命中 "P0:urgent"。
-        sched = ask("MyScheduler", ScheduleCtx("wf", pending=["t1", "P0:urgent", "t2"]))
+        sched = ask(
+            "MyScheduler", ScheduleRequest("wf", pending=["t1", "P0:urgent", "t2"])
+        )
         print(f"  P0 priority -> {sched}")
         # 无 P0 → PriorityScheduler 弃权，返回 None。
-        print(f"  no P0       -> {ask('MyScheduler', ScheduleCtx('wf', pending=['t1', 't2']))}")
+        print(
+            "  no P0       -> "
+            f"{ask('MyScheduler', ScheduleRequest('wf', pending=['t1', 't2']))}"
+        )
 
         print("\n=== 自定义 perform capability：KVStore ===")
         store = InMemoryStore()

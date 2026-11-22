@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use actant::common::{sign, verify, ActantConfig, TaskId, WorkflowId};
+use actant::common::{verify, ActantConfig, TaskId, WorkflowId};
 use actant::runtime::builder::RuntimeBuilder;
 use actant::runtime::dispatcher::TaskDispatcher;
 use actant::runtime::workflow::{Dag, DagNode};
@@ -40,8 +40,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 1. 自定义任务分发器：进程内 Rust 闭包执行 ─────────────────────
     //
-    // 这是「换执行语言」扩展缝的 Rust 侧形态：dispatch(name, payload, ...)
-    // 的 name 是任务名，payload 是不透明字节。这里按任务名执行编译期逻辑；
+    // 这是「换执行语言」扩展缝的 Rust 侧形态：dispatch(payload, ...) 只接收
+    // 不透明字节；任务名由宿主语言自行编码进 payload（本示例直接放名字）。
     // 生产中同样的缝可以接 shell / Lua / 任何语言的 worker（实现同一
     // stdio 帧协议）。
     #[derive(Clone)]
@@ -55,17 +55,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     impl TaskDispatcher for ClosureDispatcher {
         async fn dispatch(
             &self,
-            name: &str,
+            _task_id: &str,
             payload_bytes: Vec<u8>,
             _cancel_flag: actant::runtime::dispatcher::CancelFlag,
             _timeout: Duration,
         ) -> actant::common::Result<Vec<u8>> {
             // 核心提交路径对 payload 签名；进程内执行同样先验签——
             // 完整走一遍「不透明字节」契约。
-            let body = verify(&self.signing_key, &payload_bytes)
-                .map_err(actant::common::ActantError::Internal)?;
+            let body = verify(&self.signing_key, payload_bytes)?;
+            // 载荷语义由宿主定义：本示例直接把任务名放进正文。
+            let name = String::from_utf8(body.clone())
+                .map_err(|e| actant::common::ActantError::Serialization(e.to_string()))?;
 
-            self.executed.lock().unwrap().push(name.to_string());
+            self.executed.lock().unwrap().push(name.clone());
 
             // 任务体：把输入字节翻转为「<name>:<len>」的结果帧。
             Ok(format!("{name}:ok({} bytes)", body.len()).into_bytes())
@@ -100,13 +102,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dag.add_node(DagNode {
             task_id: TaskId::from(id.to_string()),
             name: name.to_string(),
-            // 节点载荷同样要按提交契约签名（orchestrator 派发前不再签节点载荷，
-            // 签名发生在任务定义构造处——与 Python 层提交路径一致）。
-            payload: sign(&signing_key, format!("payload-{id}").as_bytes())?,
+            // 载荷是「不透明字节」契约的原始形态：提交方不签名，核心在
+            // TaskDefinition 构造处统一签一次（与 Python 层提交路径一致），
+            // dispatcher 侧 `verify` 是同一签名的消费端。
+            payload: name.as_bytes().to_vec(),
             retry_policy: None,
             timeout_ms: None,
             priority: 0,
-            metadata: Default::default(),
+
             tags: Vec::new(),
             quota: None,
         })?;

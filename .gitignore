@@ -44,6 +44,9 @@ benches/python/results/
 .pytest_cache/
 **/__pycache__/
 
+# testkit 进程崩溃注入留下的节点工作目录（扩展测试产物）
+testkit-artifacts/
+
 # Agent skills (embedded git repos)
 .agents/skills/
 

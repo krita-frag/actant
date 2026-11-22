@@ -1,7 +1,7 @@
 //! 进程内事件的两个专用原语。
 //!
-//! 旧统一 EventBus 把四种互斥语义叠在同一张 DashMap 上（tap 满即丢 / 无损
-//! 结果 / 逐任务日志桶 / 入队唤醒信号），本模块按语义拆回标准原语：
+//! 四种互斥语义（tap 满即丢 / 无损结果 / 逐任务日志桶 / 入队唤醒信号）
+//! 各自使用独立的专用原语，不共享容器：
 //!
 //! - [`TaskResultFeed`]：任务生命周期事件的 **correctness 通道**——mpsc 无界
 //!   队列、单接收端（绑定层结果泵）、FIFO 保序（Started 与终态同通道，天然
@@ -10,7 +10,7 @@
 //!   事件数受任务并发上界约束；若绑定层泵所在进程停摆（如 GIL 被长期
 //!   占用），那是进程级故障，通道丢弃只会静默吞掉终态。
 //! - [`EventTap`]：观测事件的**可丢通道**——tokio broadcast，慢消费者经
-//!   `Lagged` 自动跳过最旧事件（计数到 `actant.tap.lagged_total`），绝不
+//!   `Lagged` 自动跳过最旧事件（计数到 `actant.tap.lagged`），绝不
 //!   反压生产者热路径。`publish` 一次 send、无逐订阅者深拷贝；无订阅者时
 //!   零开销。
 //!
@@ -42,6 +42,18 @@ pub enum TaskLifecycleEvent {
 }
 
 impl TaskLifecycleEvent {
+    /// 从终态 [`TaskCompletion`] 构造对应的生命周期事件。
+    ///
+    /// 本地结算（`completion.rs`）与远端结算（`network_router.rs`）共用：
+    /// match 与变体一一对应，两处各写一份会在新增终态变体时漂移。
+    pub fn terminal_from_completion(completion: TaskCompletion) -> Self {
+        match completion {
+            TaskCompletion::Failed { .. } => Self::TaskFailed(completion),
+            TaskCompletion::Cancelled { .. } => Self::TaskCancelled(completion),
+            TaskCompletion::Completed { .. } => Self::TaskCompleted(completion),
+        }
+    }
+
     /// 事件所属任务。
     pub fn task_id(&self) -> &TaskId {
         match self {
@@ -167,7 +179,7 @@ impl EventTap {
     }
 
     /// 订阅通用观测流。每个订阅者独立消费；落后超过容量的订阅者收到
-    /// `RecvError::Lagged(n)`（应计数 `actant.tap.lagged_total` 并继续，
+    /// `RecvError::Lagged(n)`（应计数 `actant.tap.lagged` 并继续，
     /// 而不是退出）。
     pub fn subscribe(&self) -> broadcast::Receiver<TapEvent> {
         self.tx.subscribe()

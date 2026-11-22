@@ -19,7 +19,16 @@ import time
 from collections.abc import Callable
 from typing import Any, Generic, Protocol, TypeVar
 
-from actant.exceptions import NotFoundError, TaskCancelledError, reconstruct_error
+import cloudpickle
+
+from actant._internal.runtime_base import REF_INLINE_THRESHOLD
+from actant._internal.tasks.helpers import _decode_result_value
+from actant.exceptions import (
+    AlreadyExistsError,
+    NotFoundError,
+    TaskCancelledError,
+    reconstruct_error,
+)
 
 _logger = logging.getLogger("actant.runtime")
 
@@ -162,7 +171,24 @@ class TerminalRecordStore:
 
     def __init__(self, backend: _RecordBackend) -> None:
         self._backend = backend
-        self._writer = _RecordWriter(backend)
+        # 合并写线程按需创建：没有任务终态/工作流返回值时不为每个 Runtime
+        # 常驻一个 20ms 唤醒的线程。
+        self._writer: _RecordWriter | None = None
+        self._writer_lock = threading.Lock()
+        self._closed = False
+
+    def _writer_or_create(self) -> _RecordWriter | None:
+        """返回合并写线程；已关闭时返回 ``None``（调用方改走同步写）。
+
+        关闭标记与线程创建必须同锁判定：否则 ``close()`` 与新记录并发时可能
+        在关闭之后创建一个无人 join/flush 的写线程，导致该记录静默丢失。
+        """
+        with self._writer_lock:
+            if self._closed:
+                return None
+            if self._writer is None:
+                self._writer = _RecordWriter(self._backend)
+            return self._writer
 
     # -- 写入 ---------------------------------------------------------------
 
@@ -171,8 +197,9 @@ class TerminalRecordStore:
     ) -> None:
         """持久化成功任务的结果帧：大结果存 Ref，小结果内联帧字节。
 
-        两态与 ``AsyncResult`` 一致：帧是 ``cloudpickle((success, payload))``，
-        大帧已在 blob store 中，记录只保存 ``Ref`` 编码，避免 LMDB 里复制一份。
+        两态与 ``AsyncResult`` 一致：帧是
+        ``[1B 成功标志][cloudpickle(payload)]``，大帧已在 blob store 中，
+        记录只保存 ``Ref`` 编码，避免 LMDB 里复制一份。
         """
         if ref_bytes is not None:
             self.put_task_record(task_id, {"state": "Completed", "ref": ref_bytes})
@@ -194,8 +221,6 @@ class TerminalRecordStore:
         """
         record: dict[str, Any] = {"state": state, "error": error_text}
         if exc is not None:
-            import cloudpickle
-
             try:
                 record["exc"] = cloudpickle.dumps(exc)
             except Exception:
@@ -213,8 +238,6 @@ class TerminalRecordStore:
         结果持久化是**查询能力**，不是任务语义的一部分：编码或写入失败不得
         翻转任务终态，故只记录 warning。
         """
-        import cloudpickle
-
         try:
             payload = cloudpickle.dumps(record)
         except Exception:
@@ -224,7 +247,18 @@ class TerminalRecordStore:
                 exc_info=True,
             )
             return
-        self._writer.enqueue(f"{TASK_RESULT_KEY_PREFIX}{task_id}", payload)
+        key = f"{TASK_RESULT_KEY_PREFIX}{task_id}"
+        writer = self._writer_or_create()
+        if writer is None:
+            # close() 之后到达的终态：同步写一次，不再拉起新的后台线程。
+            try:
+                self._backend._store_put(key, payload)
+            except Exception:
+                _logger.warning(
+                    "failed to persist terminal record %r after close", key, exc_info=True
+                )
+            return
+        writer.enqueue(key, payload)
 
     def put_flow_result(self, workflow_id: str, result: Any) -> None:
         """把 workflow 函数体的返回值写入持久化 Store。
@@ -232,10 +266,6 @@ class TerminalRecordStore:
         大结果先经 ``ValueStore`` 落 blob，记录只保存 Ref；写失败只记 warning——
         返回值查询不得反向影响已经成功的编排。
         """
-        import cloudpickle
-
-        from actant._internal.tasks.ref import REF_INLINE_THRESHOLD
-
         record: dict[str, Any] = {}
         try:
             payload = cloudpickle.dumps(result)
@@ -299,8 +329,6 @@ class TerminalRecordStore:
         ``successor`` 返回该代的后继 id（无后继返回 ``None``）；链上任意一代
         都能查到最终代的返回值。
         """
-        import cloudpickle
-
         current = workflow_id
         visited: set[str] = set()
         while True:
@@ -323,8 +351,6 @@ class TerminalRecordStore:
             current = bytes(nxt).decode()
 
     def _decode_task_record(self, task_id: str, raw: bytes) -> Any:
-        import cloudpickle
-
         record = cloudpickle.loads(raw)
         state = record.get("state")
         if state == "Completed":
@@ -333,8 +359,8 @@ class TerminalRecordStore:
                 if "ref" in record
                 else record["frame"]
             )
-            # 帧约定与结果路径一致：cloudpickle((success, payload))。
-            return cloudpickle.loads(frame)[1]
+            # 帧约定与结果路径一致：``[1B 成功标志][cloudpickle(payload)]``。
+            return _decode_result_value(frame)
         if state == "Cancelled":
             raise TaskCancelledError(f"task {task_id!r} was cancelled")
         if "exc" in record:
@@ -350,7 +376,11 @@ class TerminalRecordStore:
                 exc = None
             if isinstance(exc, BaseException):
                 raise exc
-        raise reconstruct_error(record.get("error") or f"task {task_id!r} failed")
+        # 兜底消息带上实际 state：旧版本/未知 state 且无 error 文本时，
+        # "task ... failed" 的空壳消息没有任何诊断线索。
+        raise reconstruct_error(
+            record.get("error") or f"task {task_id!r} failed (state={state!r})"
+        )
 
     # -- 清理 ---------------------------------------------------------------
 
@@ -368,7 +398,10 @@ class TerminalRecordStore:
 
     def flush(self) -> None:
         """等待合并提交器写完全部待写记录。"""
-        if not self._writer.flush():
+        writer = self._writer
+        if writer is None:
+            return
+        if not writer.flush():
             _logger.warning(
                 "terminal records not flushed within timeout; a subsequent read "
                 "may miss the most recent record"
@@ -376,7 +409,11 @@ class TerminalRecordStore:
 
     def close(self, timeout: float = 5.0) -> None:
         """刷出剩余记录并停止后台线程。"""
-        self._writer.close(timeout)
+        with self._writer_lock:
+            self._closed = True
+            writer = self._writer
+        if writer is not None:
+            writer.close(timeout)
 
 
 class IdempotencyLedger(Generic[_T]):
@@ -419,19 +456,22 @@ class IdempotencyLedger(Generic[_T]):
         - 不比对参数：复用一个 ``key`` 表示调用方声明"这是同一次提交"，
           首次提交的参数即事实。
         """
-        from actant.exceptions import AlreadyExistsError
-
         while True:
             owner = False
+            # 双检之一：持久化查找在**锁外**进行（LMDB 读不进临界区，与类
+            # docstring 的"短临界区"承诺一致）。查询结果进锁后复核。
+            existing_task_id = self.lookup(key)
             with self._lock:
                 handle = self._handles.get(key)
                 if handle is not None:
                     return handle
-                # inflight 检查必须早于持久化查找：owner 在发布句柄前已写入
-                # 幂等映射，此时并发的同键提交应等待而非误判为"重启后重复"。
+                # inflight 检查必须早于持久化查找的裁决：owner 在发布句柄前已
+                # 写入幂等映射，此时并发的同键提交应等待而非误判为"重启后重复"。
                 inflight = self._inflight.get(key)
                 if inflight is None:
-                    existing_task_id = self.lookup(key)
+                    # 双检之二：锁内复核锁外查询结果——预查与进锁之间不会有
+                    # 新登记（登记发生在 owner 的 submit 完成之后，而 owner 必
+                    # 先占用 inflight 占位，故 inflight is None 时预查结果仍有效）。
                     if existing_task_id is not None:
                         raise AlreadyExistsError(
                             f"idempotency_key {key!r} was already submitted on this "
@@ -454,11 +494,23 @@ class IdempotencyLedger(Generic[_T]):
                 inflight.set()
                 raise
             # 先落幂等映射再发布句柄：崩溃窗口内不会出现"句柄可见但键未登记"。
-            self._record(key, handle.task_id)
-            with self._lock:
-                self._handles[key] = handle
-                self._inflight.pop(key, None)
-            inflight.set()
+            # 发布全程受 finally 保护：owner 线程在 submit() 成功后、
+            # inflight.set() 前被 KeyboardInterrupt/SystemExit 打断时，占位
+            # 事件必须置位——否则并发同键提交在无超时的 inflight.wait() 上
+            # 永久挂起。
+            try:
+                self._record(key, handle.task_id)
+                with self._lock:
+                    self._handles[key] = handle
+                    self._inflight.pop(key, None)
+            finally:
+                # 持久化映射已写入但发布句柄前被中断（KeyboardInterrupt 等）
+                # 时，必须清掉占位：否则后续同键提交看到"永远已完成的 inflight"
+                # 会空转重试（lookup 命中持久层、inflight 又已 set）。
+                with self._lock:
+                    if self._inflight.get(key) is inflight:
+                        self._inflight.pop(key, None)
+                inflight.set()
             return handle
 
     def forget(self, key: str) -> None:

@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import threading
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -65,13 +66,18 @@ class NetworkProfile:
         if self.bandwidth_kbps < 0:
             raise ValueError("bandwidth_kbps must be non-negative")
 
-    def ensure_semantic(self) -> None:
-        """校验是否可由控制面语义近似表达。"""
+    def semantic_unsupported(self) -> list[str]:
+        """控制面语义层无法表达的参数名（与 ``SemanticNetem.supports`` 同源）。"""
         unsupported: list[str] = []
         if self.duplicate > 0:
             unsupported.append("duplicate")
         if self.bandwidth_kbps > 0:
             unsupported.append("bandwidth_kbps")
+        return unsupported
+
+    def ensure_semantic(self) -> None:
+        """校验是否可由控制面语义近似表达。"""
+        unsupported = self.semantic_unsupported()
         if unsupported:
             raise NetemUnsupported(
                 "cannot emulate "
@@ -203,13 +209,8 @@ class SemanticNetem:
         return list(self._nodes)
 
     def supports(self, profile: NetworkProfile) -> set[str]:
-        """返回控制面语义层无法表达的参数名。"""
-        missing: set[str] = set()
-        if profile.duplicate > 0:
-            missing.add("duplicate")
-        if profile.bandwidth_kbps > 0:
-            missing.add("bandwidth_kbps")
-        return missing
+        """返回控制面语义层无法表达的参数名（判据单源 ``NetworkProfile``）。"""
+        return set(profile.semantic_unsupported())
 
     def apply(self, profile: NetworkProfile, *, duration_s: float | None = None) -> None:
         if duration_s is None:
@@ -259,11 +260,24 @@ class SemanticNetem:
         return script
 
     def start(self, *, duration_s: float, background: bool = True) -> NetemRun:
-        """开始弱网模拟；结束后自动恢复所有节点心跳。"""
+        """开始弱网模拟。
+
+        返回的 :class:`NetemRun` 负责收尾：恢复心跳并 heal 本次 schedule 中的
+        全部分区对。``background=True`` 时启动守护线程在 FaultRun 自然结束后
+        自动 ``restore``——调用方丢弃句柄也不会留下停摆的心跳或残留分区；
+        调用方自行 ``wait``/``stop`` 时 restore 幂等兜底。
+        """
         script = self.to_script(duration_s)
         run = script.run(self._cluster, background=True)
         handle = NetemRun(run, self._cluster, list(self._nodes))
-        if not background:
+        if background:
+            watchdog = threading.Thread(
+                target=handle.restore_when_finished,
+                name="testkit-netem-restore",
+                daemon=True,
+            )
+            watchdog.start()
+        else:
             handle.wait(timeout_s=duration_s + 10.0)
         return handle
 
@@ -308,7 +322,12 @@ class NetemRun:
         self.restore()
 
     def restore(self) -> None:
-        """恢复所有节点的正常心跳（幂等）。"""
+        """恢复所有节点的正常心跳与分区（幂等）。
+
+        提前 ``stop()`` 会中止 FaultRun，计划中未执行的 ``Heal`` 动作永不发生
+        ——只恢复心跳会留下单向分区残留。因此对本次 schedule 中实际注入过的
+        全部分区对做反向 heal（heal 幂等，已恢复的对重复调用无副作用）。
+        """
         if self._restored:
             return
         self._restored = True
@@ -318,8 +337,25 @@ class NetemRun:
                 self._cluster.pause_heartbeat(node, 0)
             except Exception as exc:  # 节点可能已被 kill；记录后继续恢复其余节点
                 errors.append(exc)
+        partitions: set[tuple[str, str]] = set()
+        for fault in self._run.applied:
+            d = fault.to_dict()
+            if d.get("kind") == "partition":
+                partitions.add((str(d["source"]), str(d["target"])))
+        for source, target in partitions:
+            try:
+                self._cluster.heal(source, target)
+            except Exception as exc:  # 已 kill 的节点对可能无法 heal；记录后继续
+                errors.append(exc)
         if errors:
-            raise NetemError(f"failed to restore heartbeat on {len(errors)} node(s): {errors[0]}")
+            raise NetemError(f"failed to restore netem on {len(errors)} target(s): {errors[0]}")
+
+    def restore_when_finished(self) -> None:
+        """阻塞等待 FaultRun 自然结束后自动恢复（供后台守护线程调用）。"""
+        try:
+            self._run.wait()
+        finally:
+            self.restore()
 
 
 def shaping_supported() -> tuple[bool, str]:
@@ -346,7 +382,7 @@ def shaping_supported() -> tuple[bool, str]:
             False,
             "the 'tc' binary is not on PATH; install iproute2 or use SemanticNetem",
         )
-    return (True, "tc netem available; see TcNetemFabric for interface wiring")
+    return (True, "tc netem available")
 
 
 def _cluster_node_names(cluster: TestCluster) -> list[str]:

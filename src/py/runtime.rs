@@ -5,7 +5,7 @@
 //! - `_RuntimeCore`：对 `runtime::Runtime` 的薄 PyO3 包装，供 Python 层持有
 
 use super::error::actant_error_to_pyerr;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -43,6 +43,18 @@ use super::capability::PyCapabilityRuntime;
 /// submit 通道容量（单条与批量共用）：满载即对提交方显式背压报错，
 /// 而不是把突发提交无界堆积在内存里（OOM 放大器）。
 const SUBMIT_CHANNEL_CAPACITY: usize = 4096;
+
+/// submit 通道满载时的统一背压错误（单条与批量共用一份文案）。
+fn submit_backpressure_err(batch: bool) -> PyErr {
+    let path = if batch {
+        "submit batch queue"
+    } else {
+        "submit queue"
+    };
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "{path} full (capacity {SUBMIT_CHANNEL_CAPACITY}); worker is backpressured — retry or raise concurrency"
+    ))
+}
 use super::config::PyRetryPolicy;
 use super::route_policy::PyRoutePolicy;
 use super::types::{future_into_py_iter, FutureResultToPy, PyStoreStats, PyTaskCompletion};
@@ -74,6 +86,7 @@ fn shared_tokio_runtime() -> PyResult<Arc<tokio::runtime::Runtime>> {
 ///
 /// 返回 `Result` 的 PyO3 方法不能直接返回 `Arc<FailoverManager>`（非 Python 对象），
 /// 故以自由函数形式在内部使用。
+#[cfg(feature = "test-support")]
 fn fault_injection_target(
     runtime: Option<&Arc<actant_core::runtime::Runtime>>,
 ) -> PyResult<Arc<actant_core::runtime::workflow::failover::FailoverManager>> {
@@ -140,10 +153,7 @@ fn resolve_route_policy(
 // 跨 PyO3 边界的 typed struct
 // ---------------------------------------------------------------------------
 
-/// DAG 节点定义，由 Python 层构造后通过 `add_workflow_node` 提交。
-///
-/// `task_id` 是节点在 DAG 中的唯一标识（对应 Orchestrator 侧 `TaskId`）；
-/// `name` 为人类可读名称。
+/// DAG 节点定义（`_DagNode`）。字段语义见 `actant/actant.pyi` 的同名类。
 #[pyclass(name = "_DagNode", from_py_object)]
 #[derive(Clone)]
 pub struct PyNode {
@@ -159,8 +169,6 @@ pub struct PyNode {
     pub timeout_ms: Option<u64>,
     #[pyo3(get, set)]
     pub priority: Option<i32>,
-    #[pyo3(get, set)]
-    pub metadata: Option<HashMap<String, String>>,
     /// 任务放置诉求（标签选择器），映射到 `DagNode::tags`。
     #[pyo3(get, set)]
     pub tags: Vec<String>,
@@ -189,7 +197,6 @@ impl PyNode {
             retry: None,
             timeout_ms,
             priority,
-            metadata: None,
             tags: tags.unwrap_or_default(),
             quota,
         }
@@ -233,13 +240,12 @@ pub struct PyTask {
     /// （如路由器选择）不应改变调用方的放置语义。
     #[pyo3(get)]
     pub pinned_target: bool,
-    pub retry_policy: Option<RetryPolicy>,
 }
 
 #[pymethods]
 impl PyTask {
     #[new]
-    #[pyo3(signature = (task_id, name, payload, workflow_id=None, target_node=None, target_endpoint_addr=None, timeout_ms=None, tags=None, quota=None, priority=None, retry_policy=None))]
+    #[pyo3(signature = (task_id, name, payload, workflow_id=None, target_node=None, target_endpoint_addr=None, timeout_ms=None, tags=None, quota=None, priority=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         task_id: String,
@@ -252,7 +258,6 @@ impl PyTask {
         tags: Option<Vec<String>>,
         quota: Option<String>,
         priority: Option<i32>,
-        retry_policy: Option<PyRetryPolicy>,
     ) -> Self {
         // Python 层传入的 `target_node` 只来自 `Task.submit_to` / 显式
         // `target_node` 参数，语义是调用方持久指定；路由器选择的目标不经过
@@ -270,7 +275,6 @@ impl PyTask {
             quota,
             priority: priority.unwrap_or(0),
             pinned_target,
-            retry_policy: retry_policy.map(RetryPolicy::from),
         }
     }
 
@@ -371,9 +375,41 @@ pub struct PyRuntimeCore {
 /// 按配置的共享密钥签名任务 payload。
 ///
 /// 空密钥时 `sign` 原样返回（禁用签名，开发/测试场景）。
-fn sign_payload(key: &[u8], payload: Vec<u8>) -> PyResult<Vec<u8>> {
-    actant_core::common::payload::sign(key, &payload)
-        .map_err(|e| actant_error_to_pyerr(ActantError::Internal(format!("payload sign: {e}"))))
+fn sign_payload(key: &[u8], payload: Vec<u8>) -> Vec<u8> {
+    // 按值传入：空密钥（禁用签名）时零拷贝返回，不再多一次全量复制。
+    actant_core::common::payload::sign(key, payload)
+}
+
+/// `PyTask` → `TaskDefinition` 的单点转换。
+///
+/// 独立任务的重试由 payload 头部 retries 驱动，`TaskDefinition.retry_policy`
+/// 只属于编排节点；这里固定 `None`。签名在 PyO3 边界完成（直接提交不经过
+/// orchestrator，启用 payload 签名的 Worker 会拒绝未签名载荷）。
+fn task_def_from_py(
+    task: PyTask,
+    node_id: &NodeId,
+    endpoint_addr: String,
+    signing_key: &[u8],
+) -> TaskDefinition {
+    TaskDefinition {
+        id: TaskId::new(task.task_id),
+        name: task.name,
+        payload: sign_payload(signing_key, task.payload),
+        workflow_id: task.workflow_id.map(WorkflowId::from),
+        target_node: task.target_node.map(NodeId::new),
+        origin_node: Some(node_id.clone()),
+        retry_policy: None,
+        priority: task.priority,
+        timeout_ms: task.timeout_ms,
+        attempt: 0,
+        lease_deadline_ms: 0,
+        enqueued_at_ms: 0,
+        target_endpoint_addr: task.target_endpoint_addr,
+        origin_endpoint_addr: Some(endpoint_addr),
+        tags: task.tags,
+        quota: task.quota,
+        pinned_target: task.pinned_target,
+    }
 }
 
 impl PyRuntimeCore {
@@ -398,8 +434,10 @@ impl PyRuntimeCore {
     /// 启动统一运行时。
     ///
     /// 参数：
-    /// - `name`: 节点 ID 字符串，省略时使用临时名称。
-    /// - `data_dir`: 持久化目录，省略时使用系统临时目录下的随机子目录。
+    /// - `name`: 节点 ID 字符串，省略时解析/创建 `data_dir` 下的持久
+    ///   endpoint 身份（`resolve_node_id`）。
+    /// - `data_dir`: 持久化目录；`None` 时回退到 `config.store.data_dir`，
+    ///   二者都为空则报错（Python `Runtime` 总会传入已解析的目录）。
     /// - `config`: 配置对象（`PyActantConfig`），省略时使用默认配置。
     #[new]
     #[pyo3(signature = (name=None, data_dir=None, config=None, route_policy=None))]
@@ -443,15 +481,11 @@ impl PyRuntimeCore {
         );
         let route_policy = resolve_route_policy(py, route_policy)?;
         let payload_signing_key = rust_config.payload_signing_key.clone();
-        // 解析优先级：显式 `data_dir` 参数 > `config.store.data_dir` > 临时目录。
-        // 前者是 Runtime 级覆盖，后者让 `_StoreConfig` 可独立承载持久化目录。
-        let config_data_dir = rust_config.store.data_dir.clone();
-        let data_dir = data_dir.or(config_data_dir).unwrap_or_else(|| {
-            std::env::temp_dir()
-                .join(format!("actant-{}-runtime", uuid::Uuid::new_v4()))
-                .to_string_lossy()
-                .to_string()
-        });
+        // 优先级由 core 的 `resolve_data_dir` 单点维护：显式 `data_dir` >
+        // `config.store.data_dir`。此处提前解析是因为 `node_id` 默认值取自
+        // data_dir 中的持久身份。
+        let data_dir = actant_core::runtime::builder::resolve_data_dir(data_dir, &rust_config)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         // 未显式命名时用持久身份的 endpoint id：固定默认名会让集群内所有
         // 未命名节点共享同一 node_id，互相覆盖 peer 视图并串号任务。
         let node_id = match name {
@@ -523,6 +557,17 @@ impl PyRuntimeCore {
         Ok(runtime.node_id().to_string())
     }
 
+    /// 返回 Worker 状态：``healthy`` / ``draining`` / ``stopped``。
+    fn worker_state(&self) -> PyResult<String> {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("runtime already shut down")
+        })?;
+        Ok(runtime
+            .worker()
+            .map(|w| w.state().as_str().to_string())
+            .unwrap_or_else(|| "stopped".to_string()))
+    }
+
     /// 返回 iroh P2P peer ID（公钥 hex），用于 `add_gossip_peer` 与跨节点通信。
     ///
     /// 与 ``node_id`` 的区别：``node_id`` 是 Actant 内部标识，
@@ -586,6 +631,45 @@ impl PyRuntimeCore {
             .map_err(actant_error_to_pyerr)
     }
 
+    /// 在线备份主 Store 与 orchestrator Store 到目录，返回总字节数。
+    ///
+    /// 两个 LMDB 都通过各自的 backup API 复制（带 compaction），可在运行中
+    /// 调用。``data_dir/blobs`` 不在本方法范围内：内容寻址目录必须停机后做
+    /// 文件系统快照，在线逐文件复制可能得到半写 blob。
+    #[pyo3(signature = (dest_dir))]
+    fn backup_data_dir(&self, py: Python<'_>, dest_dir: String) -> PyResult<u64> {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("runtime already shut down")
+        })?;
+        let tokio = self
+            .tokio
+            .lock()
+            .clone()
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("runtime shut down"))?;
+        let store = runtime.store().clone();
+        let orchestrator_store = runtime
+            .orchestrator_handle()
+            .and_then(|orchestrator| orchestrator.store().clone());
+        let dest = std::path::PathBuf::from(dest_dir);
+        py.detach(move || {
+            std::fs::create_dir_all(&dest).map_err(|e| {
+                actant_core::common::ActantError::Storage(format!(
+                    "failed to create backup directory: {e}"
+                ))
+            })?;
+            tokio.block_on(async move {
+                let mut total = store.backup_to(dest.join("store.mdb")).await?;
+                if let Some(orchestrator_store) = orchestrator_store {
+                    total += orchestrator_store
+                        .backup_to(dest.join("orchestrator.mdb"))
+                        .await?;
+                }
+                Ok::<u64, actant_core::common::ActantError>(total)
+            })
+        })
+        .map_err(actant_error_to_pyerr)
+    }
+
     /// 拨号远端节点建立直连，并自动将其加入 gossip 网络。
     ///
     /// ``addr`` 为对端 ``listen_addresses()["endpoint_addr"]`` 返回的 hex 字符串。
@@ -637,9 +721,9 @@ impl PyRuntimeCore {
 
     /// 广播跨节点任务取消消息（P2P 取消广播发送端）。
     ///
-    /// 通过 Iroh Gossip topic ``actant:cancel`` 广播，接收方 Worker 将事件发布到
-    /// 事件通道。Python 层目前通过监听 ``TaskLifecycle`` capability 的本地事件响应
-    /// 取消；远端取消消息的完整回调链将在任务接入 Rust Worker 调度后自然贯通。
+    /// 通过 Iroh Gossip topic ``actant:cancel`` 广播；远端 Worker 收到后把
+    /// 对应任务的 cancel_flag 置位，运行中的任务在下一个协作检查点退出。
+    /// 本地取消的协作检查路径见 ``cancel_task``。
     #[tracing::instrument(name = "py.broadcast_cancel", level = "info", skip(self, py))]
     fn broadcast_cancel(
         &self,
@@ -685,13 +769,16 @@ impl PyRuntimeCore {
     ///
     /// 若任务正在运行，dispatch handler 会在下次协作检查点检测到取消并退出；
     /// 若任务尚未入队或已完成，返回 ``false``。
+    /// `force_after_ms` 随 Cancel 帧下发到执行进程，由子进程的
+    /// `TaskContext` 在宽限到期后调用清理钩子；父进程无法代劳。
+    #[pyo3(signature = (task_id, force_after_ms=0))]
     #[tracing::instrument(name = "py.cancel_task", level = "info", skip(self))]
-    fn cancel_task(&self, task_id: String) -> PyResult<bool> {
+    fn cancel_task(&self, task_id: String, force_after_ms: u32) -> PyResult<bool> {
         let runtime = self.core()?;
         let worker = runtime
             .worker()
             .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("worker not initialized"))?;
-        Ok(worker.cancel_task(&task_id))
+        Ok(worker.cancel_task(&task_id, force_after_ms))
     }
 
     /// 运行时更新节点状态：标签 / 配额容量 / draining。
@@ -717,17 +804,16 @@ impl PyRuntimeCore {
             .map_err(actant_error_to_pyerr)
     }
 
-    /// 运行时调整 Worker 最大并发任务数（仅支持扩容）。
+    /// 运行时调整 Worker 最大并发任务数（仅支持扩容），返回是否生效。
     ///
-    /// Tokio Semaphore 不支持减少 permits，因此缩容请求会被忽略并记录警告日志。
-    /// 若需缩容，建议重启 Worker。
-    fn set_max_concurrent_tasks(&self, new_max: usize) -> PyResult<()> {
+    /// Tokio Semaphore 不支持减少 permits，缩容请求返回 `False` 并记录警告。
+    /// 需要缩容时重启 Worker。
+    fn set_max_concurrent_tasks(&self, new_max: usize) -> PyResult<bool> {
         let runtime = self.core()?;
         let worker = runtime
             .worker()
             .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("worker not initialized"))?;
-        worker.set_max_concurrent_tasks(new_max);
-        Ok(())
+        Ok(worker.set_max_concurrent_tasks(new_max))
     }
 
     /// 返回 Worker 当前最大并发任务数。
@@ -737,6 +823,15 @@ impl PyRuntimeCore {
             .worker()
             .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("worker not initialized"))?;
         Ok(worker.max_concurrent_tasks())
+    }
+
+    /// 本节点是否处于 soft-drain（不再接收本地路由，在途任务继续完成）。
+    fn is_draining(&self) -> PyResult<bool> {
+        let runtime = self.core()?;
+        let worker = runtime
+            .worker()
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("worker not initialized"))?;
+        Ok(worker.is_draining())
     }
 
     /// 将字节存入本节点内容寻址 blob 存储，返回 `BlobRef` wire 编码。
@@ -775,12 +870,38 @@ impl PyRuntimeCore {
         py.detach(move || {
             tokio.block_on(async move {
                 if let Some(store) = network.blobs() {
-                    if let Ok(data) = store.get_bytes(&r.hash).await {
-                        return Ok(data);
+                    // 本地缺失属正常（blob 可能由远端写入），降级远端拉取；
+                    // 查询/读取失败 warn 后仍降级——取值优先，但故障可见，
+                    // 不静默吞掉。
+                    match store.has(&r.hash).await {
+                        Ok(true) => match store.get_bytes(&r.hash).await {
+                            Ok(data) => return Ok(data),
+                            Err(e) => {
+                                tracing::warn!(
+                                    hash = %r.hash,
+                                    error = %e,
+                                    "local blob read failed; falling back to remote fetch"
+                                );
+                            }
+                        },
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                hash = %r.hash,
+                                error = %e,
+                                "local blob presence query failed; falling back to remote fetch"
+                            );
+                        }
                     }
                 }
                 let mut fetch = network.blob_fetch(&r.node, r.hash).await?;
-                let mut data = Vec::new();
+                // size 头已随握手返回：预分配避免逐块 extend 的峰值 2× 分配。
+                // 宣告值来自远端（开放模式下可伪造），按上限钳制——超大宣告
+                // 不再触发 capacity overflow / 巨量预分配 abort 进程；真实
+                // 超限数据仍可经 extend 增长，内容校验在流式侧逐 leaf 进行。
+                const BLOB_PREALLOC_CAP: usize = 64 * 1024 * 1024;
+                let declared = usize::try_from(fetch.total_size()).unwrap_or(0);
+                let mut data = Vec::with_capacity(declared.min(BLOB_PREALLOC_CAP));
                 while let Some(chunk) = fetch.next_chunk().await {
                     match chunk {
                         Ok(bytes) => data.extend_from_slice(&bytes),
@@ -826,29 +947,7 @@ impl PyRuntimeCore {
 
         // endpoint_addr lazy 缓存：节点启动后 iroh endpoint 不会变。
         let endpoint_addr = self.local_endpoint_addr(py)?;
-        // 直接任务提交不经过 orchestrator，签名必须在此完成，
-        // 否则启用 payload 签名的 Worker 会拒绝未签名载荷。
-        let payload = sign_payload(&self.payload_signing_key, task.payload)?;
-
-        let task_def = TaskDefinition {
-            id: TaskId::new(task.task_id),
-            name: task.name,
-            payload,
-            workflow_id: task.workflow_id.map(WorkflowId::from),
-            target_node: task.target_node.map(NodeId::new),
-            origin_node: Some(node_id),
-            retry_policy: task.retry_policy,
-            priority: task.priority,
-            timeout_ms: task.timeout_ms,
-            attempt: 0,
-            lease_deadline_ms: 0,
-            enqueued_at_ms: 0,
-            target_endpoint_addr: task.target_endpoint_addr,
-            origin_endpoint_addr: Some(endpoint_addr),
-            tags: task.tags,
-            quota: task.quota,
-            pinned_target: task.pinned_target,
-        };
+        let task_def = task_def_from_py(task, &node_id, endpoint_addr, &self.payload_signing_key);
 
         // 通过 unbounded channel 投递给后台 task，避免 block_on 跨 GIL 同步阻塞。
         // 后台 task 在 serve() 中 spawn，调用 `scheduler.enqueue().await` 完成 actor 往返。
@@ -864,16 +963,10 @@ impl PyRuntimeCore {
         // clone sender 后立即释放 lock。
         drop(tx_guard);
         tx.try_send(task_def).map_err(|e| match e {
-            tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "submit queue full (capacity {SUBMIT_CHANNEL_CAPACITY});                      worker is backpressured — retry or raise concurrency"
-                ))
-            }
-            _ => {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "submit channel closed; runtime may have shut down",
-                )
-            }
+            tokio::sync::mpsc::error::TrySendError::Full(_) => submit_backpressure_err(false),
+            _ => pyo3::exceptions::PyRuntimeError::new_err(
+                "submit channel closed; runtime may have shut down",
+            ),
         })?;
         Ok(())
     }
@@ -894,26 +987,12 @@ impl PyRuntimeCore {
         let task_defs: Vec<TaskDefinition> = tasks
             .into_iter()
             .map(|t| {
-                Ok(TaskDefinition {
-                    id: TaskId::new(t.task_id),
-                    name: t.name,
-                    // 与单条提交一致：直接任务载荷在 PyO3 边界签名。
-                    payload: sign_payload(&self.payload_signing_key, t.payload)?,
-                    workflow_id: t.workflow_id.map(WorkflowId::from),
-                    target_node: t.target_node.map(NodeId::new),
-                    origin_node: Some(node_id.clone()),
-                    retry_policy: t.retry_policy,
-                    priority: t.priority,
-                    timeout_ms: t.timeout_ms,
-                    attempt: 0,
-                    lease_deadline_ms: 0,
-                    enqueued_at_ms: 0,
-                    target_endpoint_addr: t.target_endpoint_addr,
-                    origin_endpoint_addr: Some(endpoint_addr.clone()),
-                    tags: t.tags,
-                    quota: t.quota,
-                    pinned_target: t.pinned_target,
-                })
+                Ok(task_def_from_py(
+                    t,
+                    &node_id,
+                    endpoint_addr.clone(),
+                    &self.payload_signing_key,
+                ))
             })
             .collect::<PyResult<Vec<TaskDefinition>>>()?;
         // 通过 channel 投递给后台 task，避免 block_on 跨 GIL 同步阻塞。
@@ -929,16 +1008,10 @@ impl PyRuntimeCore {
             .clone();
         drop(tx_guard);
         tx.try_send(task_defs).map_err(|e| match e {
-            tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "submit batch queue full (capacity {SUBMIT_CHANNEL_CAPACITY});                      worker is backpressured — retry or raise concurrency"
-                ))
-            }
-            _ => {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "submit batch channel closed; runtime may have shut down",
-                )
-            }
+            tokio::sync::mpsc::error::TrySendError::Full(_) => submit_backpressure_err(true),
+            _ => pyo3::exceptions::PyRuntimeError::new_err(
+                "submit batch channel closed; runtime may have shut down",
+            ),
         })?;
         Ok(())
     }
@@ -977,7 +1050,8 @@ impl PyRuntimeCore {
             })?,
         };
         let wf = WorkflowId::from(workflow_id);
-        actant_core::metrics::inc_workflows_submitted();
+        // 提交计数由 core 的 `Orchestrator::submit` 单点递增；这里重复自增
+        // 会让 Python 提交的每个工作流计两次。
         // 只有 flow 提交路径会给出 name；其余路径留空，journal 仍记录
         // “没有调用描述”，而不是伪造一个。
         let invocation = name.map(|name| WorkflowInvocation {
@@ -997,20 +1071,12 @@ impl PyRuntimeCore {
         Ok(())
     }
 
-    /// 增量加入单个 DAG 节点（flow 提交路径核心）。
+    /// 增量加入单个 DAG 节点（flow 提交路径核心）：登记、建边、先持久化再派发，
+    /// 并对重放命中返回历史状态。
     ///
-    /// 每次函数体内 `task.submit()` 调用一次：节点在 orchestrator 内登记、
-    /// 建边、同步落盘（先持久化再派发），随后做重放裁决与派发裁决：
-    /// - 新节点且依赖已满足 → 返回的 `TaskDefinition` 已直接推入本节点的
-    ///   后台调度通道（与 `submit_task` 同路，经路由能力决定本地/远端执行）；
-    /// - 节点已存在（flow 重放命中历史）→ 返回其当前状态与已完成结果字节，
-    ///   Python 层据此重建句柄，不重新提交、不重跑；
-    /// - 节点已存在但定义不一致 → 抛 ``FlowReplayError``（提交序列指纹
-    ///   fail-fast）。
-    ///
-    /// 返回 dict：``{"created": bool, "state": str | None, "result": bytes | None,
-    /// "error": str | None}``（``created=False`` 时后三项为历史中的任务状态、
-    /// 结果与失败信息）。
+    /// 三种结局（新节点 / 重放命中 / 指纹不一致抛 `FlowReplayError`）与返回
+    /// dict 的字段含义见 `actant/actant.pyi` 的同名声明（生成的 API 参考页即
+    /// 以此为源）。
     #[pyo3(signature = (workflow_id, node, deps))]
     #[tracing::instrument(
         name = "py.add_workflow_node",
@@ -1032,7 +1098,6 @@ impl PyRuntimeCore {
             retry_policy: node.retry.map(RetryPolicy::from),
             timeout_ms: node.timeout_ms,
             priority: node.priority.unwrap_or(0),
-            metadata: node.metadata.unwrap_or_default(),
             tags: node.tags,
             quota: node.quota,
         };
@@ -1045,33 +1110,45 @@ impl PyRuntimeCore {
         match outcome {
             AddNodeOutcome::Created { ready } => {
                 // 依赖已满足的新节点：推入与 submit_task 相同的后台调度通道，
-                // 复用路由 / 派发 / 结果回灌全链路。调度通道未启动（未 serve）
-                // 时显式失败——节点已持久化但无法派发，静默吞掉会造成 flow
-                // 永久悬挂。
+                // 复用路由 / 派发 / 结果回灌全链路。节点在 actor 内已先持久化，
+                // 因此这里绝不能让派发失败把调用方挡回去：调用方重试只会拿到
+                // `Existing`，节点将永远停在 Pending。
                 if let Some(task_def) = ready.map(|b| *b) {
-                    let tx_guard = self.submit_tx.lock();
-                    let tx = tx_guard.as_ref().ok_or_else(|| {
-                        pyo3::exceptions::PyRuntimeError::new_err(
-                            "submit channel not started; call serve() first",
-                        )
-                    })?;
-                    tx.try_send(task_def).map_err(|e| match e {
-                        tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "submit queue full (capacity {SUBMIT_CHANNEL_CAPACITY});                                  worker is backpressured — retry or raise concurrency"
-                            ))
-                        }
-                        _ => {
+                    let tx = {
+                        let guard = self.submit_tx.lock();
+                        guard.as_ref().cloned().ok_or_else(|| {
                             pyo3::exceptions::PyRuntimeError::new_err(
-                                "submit channel closed; runtime may have shut down",
+                                "submit channel not started; call serve() first",
                             )
+                        })?
+                    };
+                    match tx.try_send(task_def) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(task_def)) => {
+                            // 背压：异步入队等待容量，不阻塞持 GIL 的调用方。
+                            // send 失败只可能是运行期关闭；届时节点已落盘，
+                            // 下次启动由 journal 重放 + auto_resume 重新派发。
+                            let tokio = self.tokio_handle()?;
+                            tokio.spawn(async move {
+                                if let Err(e) = tx.send(task_def).await {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "failed to enqueue persisted workflow node after backpressure"
+                                    );
+                                }
+                            });
                         }
-                    })?;
-                    drop(tx_guard);
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                                "submit channel closed; runtime may have shut down",
+                            ));
+                        }
+                    }
                 }
                 dict.set_item("created", true)?;
                 dict.set_item("state", Option::<String>::None)?;
                 dict.set_item("result", Option::<Vec<u8>>::None)?;
+                dict.set_item("error", Option::<String>::None)?;
             }
             AddNodeOutcome::Existing {
                 state,
@@ -1122,27 +1199,10 @@ impl PyRuntimeCore {
         Ok(())
     }
 
-    /// 注册持久化等待点。
+    /// 注册持久化等待点：把 `(workflow_id, wait_key, 条件)` 写入历史/快照，
+    /// 条件满足时追加唤醒事件。幂等：同 `wait_key` 重复注册为 no-op。
     ///
-    /// 等待点是 orchestrator 状态机的挂起原语：持久化
-    /// ``(workflow_id, wait_key, 条件)``，条件满足（信号递交 / 定时到期）时追加
-    /// 唤醒事件进入同一工作流历史。
-    ///
-    /// Args:
-    ///     workflow_id: 工作流标识。
-    ///     wait_key: 等待点注册表键（同一工作流内唯一）。
-    ///     kind: ``"signal"``（外部信号触发）、``"timer"``（定时到期）或
-    ///         ``"suspend"``（等待 ``resume_suspended``）。
-    ///     name: ``kind="signal"`` 时的信号语义名；``None`` 时退化为 ``wait_key``。
-    ///     deadline_ms: ``kind="timer"`` 时的**绝对** epoch 毫秒到期时刻，必须 > 0。
-    ///
-    /// Raises:
-    ///     ValueError: ``kind`` 非法，或 ``kind="timer"`` 时 ``deadline_ms == 0``。
-    ///     KeyError/NotFound: 工作流不存在。
-    ///
-    /// Note:
-    ///     幂等：同 ``wait_key`` 重复注册为 no-op（不改写条件、不重复追加事件），
-    ///     这是重放体天然幂等的前提。
+    /// 各 `kind` 的参数要求与异常见 `actant/actant.pyi` 的同名声明。
     #[pyo3(signature = (workflow_id, wait_key, kind, name=None, deadline_ms=0))]
     #[tracing::instrument(
         name = "py.register_wait_point",
@@ -1188,32 +1248,10 @@ impl PyRuntimeCore {
         Ok(())
     }
 
-    /// 递交信号，唤醒 ``wait_key`` 对应的等待点（Signals 出口）。
+    /// 递交信号唤醒 `wait_key` 对应的等待点（Signals 出口）。
     ///
-    /// **返回值**
-    ///
-    /// - ``bytes``：本次递交**唤醒了一个等待点**（或该等待点此前已唤醒）。
-    ///   返回的是该等待点记录的 payload（首次递交胜出）；重放体"已收到 →
-    ///   直接返回"由此路径实现，重复 signal 幂等。
-    /// - ``None``：此刻**没有等待点可被唤醒**，信号已入缓冲——将来注册同一
-    ///   ``wait_key`` 的等待点会**立即生成为已唤醒态**，无需递交方重试。
-    ///
-    /// ``payload`` 是可选字节串（默认空），原样随 ``SignalReceived`` 进入工作流
-    /// 历史：重放、跨重启恢复与等待点缓冲命中都返回同一份字节。业务语义
-    /// （JSON / pickle）由第 2 层解释，核心不解析。
-    ///
-    /// **抛出**
-    ///
-    /// - ``NotFoundError``：工作流不存在（递交方 id 写错）。
-    /// - ``ValueError``：``wait_key`` 为空。
-    /// - 工作流**已终态不报错**：递交方重试时，前一次递交可能已被缓冲命中、
-    ///   flow 已跑完并让工作流进入终态，此时拒绝会让"明明送到了"变成报错。
-    ///
-    /// **注意**
-    ///
-    /// 缓冲是**闩锁**：同一 ``wait_key`` 已有缓冲时重复递交不再追加历史、
-    /// 不覆盖，直接返回 ``None``——这让"按返回值重试"变安全（重试是 no-op）。
-    /// 缓冲与等待点快照同批落盘，故跨重启存活；事件重放已在恢复路径落地（recover = 快照 + 其后事件重放），信号缓冲亦随重放重建。
+    /// 返回值语义（`bytes` / `None`）、缓冲的闩锁行为与终态不报错的理由见
+    /// `actant/actant.pyi` 的同名声明。
     #[tracing::instrument(
         name = "py.signal_wait_point",
         level = "debug",
@@ -1237,17 +1275,12 @@ impl PyRuntimeCore {
         self.call_workflow_actor(py, workflow_methods::SIGNAL_WAIT_POINT, frame)
     }
 
-    /// 恢复挂起：唤醒该工作流所有 `kind="suspend"` 且仍在等待的等待点。
+    /// 恢复挂起：唤醒该工作流所有 `kind="suspend"` 且仍在等待的等待点，返回
+    /// 唤醒数量（重复调用返回 0）。
     ///
-    /// Returns:
-    ///     ``int``：本次唤醒的挂起点数量；``0`` 表示该工作流当前没有处于挂起中的
-    ///     挂起点（幂等——重复调用第二次返回 0）。
-    ///
-    /// Note:
-    ///     **只唤醒 `Suspend` 条件**，不触碰 `signal` / `timer` 等待点：
-    ///     `resume` 是操作员的恢复指令，不得冒名顶替一个业务信号
-    ///     按 ``workflow_id`` 而非按键
-    ///     唤醒，调用方无需知道 flow 内部给挂起点分配了什么键。
+    /// 只唤醒 `Suspend` 条件，不触碰 `signal` / `timer`——恢复指令不得冒名顶替
+    /// 业务信号；按 `workflow_id` 而非按键唤醒，调用方无需知道挂起点的内部键。
+    /// 语义见 `actant/actant.pyi` 的同名声明。
     #[tracing::instrument(
         name = "py.resume_suspended",
         level = "info",
@@ -1259,20 +1292,10 @@ impl PyRuntimeCore {
         self.call_workflow_actor(py, workflow_methods::RESUME_SUSPENDED, payload)
     }
 
-    /// 解析（首次记录 / 重放命中）确定性上下文值。
+    /// 解析（首次记录 / 重放命中）确定性上下文值：首次返回 `candidate` 并写历史，
+    /// 重放返回历史值；同 `key` 的历史记录是另一种 `kind` 时抛 `FlowReplayError`。
     ///
-    /// Args:
-    ///     workflow_id: 工作流标识。
-    ///     key: 上下文值键（由 flow 体的调用序号决定，如 ``ctx-1``）。
-    ///     kind: 值种类（``"now_ms"`` / ``"uuid"`` / ``"random"``）。
-    ///     candidate: 首次执行时生成的候选值（重放时被忽略）。
-    ///
-    /// Returns:
-    ///     记录值：首次执行等于 ``candidate``，重放时等于历史值。
-    ///
-    /// Raises:
-    ///     FlowReplayError: 同 ``key`` 的历史记录是另一种 ``kind``——flow 体的
-    ///         调用序列已漂移。
+    /// 参数与返回见 `actant/actant.pyi` 的同名声明。
     #[pyo3(signature = (workflow_id, key, kind, candidate))]
     #[tracing::instrument(
         name = "py.resolve_context_value",
@@ -1293,17 +1316,8 @@ impl PyRuntimeCore {
         self.call_workflow_actor(py, workflow_methods::RESOLVE_CONTEXT_VALUE, payload)
     }
 
-    /// 只读查询工作流已记录的确定性上下文值。
-    ///
-    /// 与 ``resolve_context_value`` 的区别：未记录时返回 ``None`` 且**不写
-    /// 历史**。用于探测"续跑携带参数"等可能不存在的记录。
-    ///
-    /// Args:
-    ///     workflow_id: 工作流标识。
-    ///     key: 上下文值键。
-    ///
-    /// Returns:
-    ///     记录值字节串；未记录返回 ``None``。
+    /// 只读查询已记录的上下文值：未记录返回 `None` 且**不写历史**（用于探测
+    /// 可能不存在的记录，对比 `resolve_context_value`）。
     #[pyo3(signature = (workflow_id, key))]
     #[tracing::instrument(
         name = "py.get_context_value",
@@ -1324,25 +1338,12 @@ impl PyRuntimeCore {
 
     /// 阻塞等待等待点条件满足（flow 体 park 原语）。
     ///
-    /// 与其它工作流方法不同，本方法**不经 actor 消息循环**：actor 消息处理是
-    /// 单线程顺序执行的，在 `handle_message` 内阻塞会让整个 WorkflowActor
-    /// （全部工作流）停摆。因此本方法持有编排器只读句柄
-    /// （[`actant_core::runtime::context::Runtime::orchestrator_handle`]，与 actor 共享
-    /// 同一个 `Arc<OrchestratorState>`）在 actor 之外阻塞。
+    /// 本方法**不经 actor 消息循环**：actor 单线程顺序处理消息，在
+    /// `handle_message` 内阻塞会让整个 WorkflowActor 停摆；这里改持编排器只读
+    /// 句柄（与 actor 共享同一份状态）在 actor 之外 park。
     ///
-    /// **调用方必须先 `register_wait_point`**：注册是将等待点写入历史/快照的
-    /// 动作，本方法只负责 park。顺序为"先注册、后 park"，且
-    /// `register_wait_point_waiter` 内部"先注册句柄、再检查是否已 Signaled"
-    /// 关闭竞态窗口——信号在两步之间到达不会丢失。
-    ///
-    /// Args:
-    ///     workflow_id: 工作流标识。
-    ///     wait_key: 等待点注册表键。
-    ///     timeout_ms: 等待上界；``0`` 表示无限等待（直到被唤醒或工作流被移除）。
-    ///
-    /// Returns:
-    ///     ``bytes``：条件满足（signal 递交或 timer 到期）时的 payload。
-    ///     ``None``：等待超时，或等待期间工作流被移除/编排器未注入。
+    /// 调用方必须先 `register_wait_point`（本方法只负责 park）。语义与返回值见
+    /// `actant/actant.pyi` 的同名声明。
     #[pyo3(signature = (workflow_id, wait_key, timeout_ms=0))]
     #[tracing::instrument(
         name = "py.wait_wait_point",
@@ -1384,20 +1385,9 @@ impl PyRuntimeCore {
         Ok(outcome)
     }
 
-    /// 非阻塞等待等待点条件满足（asyncio 版本）。
-    ///
-    /// 语义与 :meth:`wait_wait_point` 一致，但返回 ``asyncio.Future``（无 running
-    /// loop 时回退为自定义 awaitable），等待期间不占用调用线程、不阻塞 event
-    /// loop。等待者仍在 actor 之外注册，故不会拖停其他工作流。
-    ///
-    /// Args:
-    ///     workflow_id: 工作流标识。
-    ///     wait_key: 等待点注册表键。
-    ///     timeout_ms: 等待上界；``0`` 表示无限等待。
-    ///
-    /// Returns:
-    ///     解析为 ``bytes``（条件满足）或 ``None``（超时 / 等待者被释放 /
-    ///     编排器未注入）的 awaitable。
+    /// 非阻塞等待等待点条件满足（asyncio 版本）：返回解析为 `bytes` 或 `None`
+    /// 的 awaitable，等待期间不占线程、不阻塞 event loop，等待者仍在 actor 之外
+    /// 注册。语义与 `wait_wait_point` 一致。
     #[pyo3(signature = (workflow_id, wait_key, timeout_ms=0))]
     #[tracing::instrument(
         name = "py.wait_wait_point_async",
@@ -1457,30 +1447,15 @@ impl PyRuntimeCore {
         Ok(())
     }
 
-    /// 上报本地 flow 任务的终态结果（由 Python 事件泵调用）。
+    /// 上报本地 flow 任务的终态结果（由 Python 事件泵调用）：经 `ON_TASK_RESULT`
+    /// 单入口回灌 orchestrator，并落实重试裁决。
     ///
-    /// worker 结果帧正文对 Rust 不透明（成功与业务失败都表现为 `Ok(Ok(body))`），
-    /// 故由 Python 侧解析 `dumps((success, payload))` 后经此上报；Rust 据此经
-    /// `ON_TASK_RESULT` 单入口回灌 orchestrator，并落实重试裁决
-    /// （裁决为重试时按延迟重新入队本节点调度器）。
-    ///
-    /// Args:
-    ///     workflow_id: 工作流标识。空串表示非编排任务（独立 ``@task``），直接
-    ///         返回无裁决。
-    ///     task_id: 节点标识。
-    ///     state: ``"Completed"`` / ``"Failed"`` / ``"Cancelled"``。
-    ///     result: Completed 时的结果字节。
-    ///     error: Failed 时的错误信息。
-    ///
-    /// Returns:
-    ///     ``{"verdict": str, "delay_ms": int}``：``verdict`` 为
-    ///     ``"retry"``（orchestrator 已按 ``delay_ms`` 延迟重新入队，提交方
-    ///     句柄应保持等待）、``"final"``（终局失败，句柄按实际终态结算）
-    ///     或 ``"none"``（完成/取消入账、迟到重复失败被忽略或编排未绑定，
-    ///     无裁决动作）。
+    /// 参数与返回 `{"verdict", "delay_ms"}` 的含义见 `actant/actant.pyi` 的同名
+    /// 声明；各裁决对提交方句柄的影响见 `docs/architecture/execution-model.md`
+    /// 「结果回灌与裁决」。
     ///
     /// Raises:
-    ///     ValueError: ``state`` 不是已知终态（fail-fast，避免静默错分）。
+    ///     ValueError: `state` 不是已知终态（fail-fast，避免静默错分）。
     ///     RuntimeError: Runtime 未启动或 Worker 未初始化。
     #[pyo3(signature = (workflow_id, task_id, state, attempt, result=None, error=None))]
     #[allow(clippy::too_many_arguments)]
@@ -1530,6 +1505,11 @@ impl PyRuntimeCore {
         let (verdict_str, delay_ms) = match verdict {
             TaskReportVerdict::Retry { delay_ms } => ("retry", delay_ms),
             TaskReportVerdict::FinalFailure => ("final", 0),
+            // 迟到重复失败被忽略：重试在途，句柄保持等待等真实终态。
+            TaskReportVerdict::Ignored => ("ignored", 0),
+            // 本代结果被 fencing 拒绝：新代结果仍在途，句柄保持等待。
+            TaskReportVerdict::Superseded => ("superseded", 0),
+            // 淘汰守卫 / 入账类：不会再有结果帧，句柄须结算。
             TaskReportVerdict::NoAction => ("none", 0),
         };
         dict.set_item("verdict", verdict_str)?;
@@ -1539,8 +1519,8 @@ impl PyRuntimeCore {
 
     /// 查询指定工作流的持久化执行状态。
     ///
-    /// 返回 dict（``state``/``tasks``/``succeeded_count``/``total_count``/
-    /// ``failure_strategy``/``error``）或 ``None``（工作流不存在）。
+    /// 返回 dict（``workflow_id``/``state``/``tasks``/``succeeded_count``/
+    /// ``total_count``/``failure_strategy``/``error``）或 ``None``（工作流不存在）。
     /// ``tasks`` 为 ``{task_id: {state, result, error, retry_count, attempt}}``。
     #[tracing::instrument(name = "py.get_workflow_state", level = "debug", skip(self, py), fields(workflow_id = %workflow_id))]
     fn get_workflow_state(&self, py: Python<'_>, workflow_id: String) -> PyResult<Py<PyAny>> {
@@ -1558,7 +1538,7 @@ impl PyRuntimeCore {
         for (tid, ts) in &exec.tasks {
             let task = pyo3::types::PyDict::new(py);
             task.set_item("state", ts.state.as_str())?;
-            task.set_item("result", ts.result.clone())?;
+            task.set_item("result", ts.result.as_deref().cloned())?;
             task.set_item("error", ts.error.clone())?;
             task.set_item("retry_count", ts.retry_count())?;
             task.set_item("attempt", ts.attempt())?;
@@ -1572,14 +1552,10 @@ impl PyRuntimeCore {
         Ok(dict.into_any().unbind())
     }
 
-    /// 查询工作流状态**摘要**（不含任务结果）。
+    /// 查询工作流状态**摘要**（不含任务结果），供轮询终态使用。
     ///
-    /// 返回 dict（``workflow_id``/``state``/``failure_strategy``/``error``/
-    /// ``succeeded_count``/``total_count``）或 ``None``（工作流不存在）。
-    ///
-    /// 与 :func:`get_workflow_state` 的分工：本方法供**轮询终态**使用，不构造
-    /// ``tasks`` 子字典、不克隆任何结果字节；终态确认后需要结果时再取完整快照。
-    /// 一个 M 任务的 flow 在 50ms 轮询下，完整快照意味着 20·M 次结果拷贝/秒。
+    /// 两个查询面的分工与轮询成本见 `docs/architecture/execution-model.md`
+    /// 「状态查询的两个面」；返回字段见 `actant/actant.pyi` 的同名声明。
     #[tracing::instrument(name = "py.get_workflow_state_summary", level = "debug", skip(self, py), fields(workflow_id = %workflow_id))]
     fn get_workflow_state_summary(
         &self,
@@ -1603,19 +1579,10 @@ impl PyRuntimeCore {
         Ok(dict.into_any().unbind())
     }
 
-    /// 查询指定工作流的 DAG **结构**（暴露面）。
+    /// 查询指定工作流的 DAG **结构**（节点 / 边 / 重试策略，不含 payload）。
     ///
-    /// 返回 ``None``（工作流不存在）或 dict：
-    /// ``workflow_id`` / ``failure_strategy`` / ``default_retry_policy`` /
-    /// ``nodes`` / ``edges``。``nodes`` 每项为
-    /// ``{task_id, name, deps, timeout_ms, priority, metadata, retry_policy}``；
-    /// ``edges`` 每项为 ``{from, to}``。
-    ///
-    /// **不含 payload**：任务载荷是签名的 cloudpickle 字节，对 Rust 不透明且可能
-    /// 很大。需要任务**结果**用 :func:`get_workflow_state` 的 ``tasks[*].result``。
-    ///
-    /// ``default_retry_policy`` 一并暴露，否则节点 ``retry_policy`` 为 ``None``
-    /// 时无法在 Python 侧还原生效策略（``Dag::effective_retry_policy`` 的输入）。
+    /// 字段与「为何一并暴露 `default_retry_policy`」见 `actant/actant.pyi` 的同名
+    /// 声明；需要任务结果用 `get_workflow_state`。
     #[tracing::instrument(name = "py.get_dag", level = "debug", skip(self, py), fields(workflow_id = %workflow_id))]
     fn get_dag(&self, py: Python<'_>, workflow_id: String) -> PyResult<Py<PyAny>> {
         let payload = encode(&WorkflowId::from(workflow_id)).map_err(actant_error_to_pyerr)?;
@@ -1639,11 +1606,6 @@ impl PyRuntimeCore {
             node.set_item("deps", &n.deps)?;
             node.set_item("timeout_ms", n.timeout_ms)?;
             node.set_item("priority", n.priority)?;
-            let meta = pyo3::types::PyDict::new(py);
-            for (k, v) in &n.metadata {
-                meta.set_item(k, v)?;
-            }
-            node.set_item("metadata", meta)?;
             node.set_item(
                 "retry_policy",
                 retry_policy_to_py(py, n.retry_policy.as_ref())?,
@@ -1662,20 +1624,11 @@ impl PyRuntimeCore {
         Ok(dict.into_any().unbind())
     }
 
-    /// 读取工作流的事件历史（审计出口）。
+    /// 读取工作流的事件历史（审计出口）：`kind` / `task_id` / `error` 由 Rust
+    /// 解出供筛选，`payload` 保持不透明原始字节。
     ///
-    /// 返回 list，每项为
-    /// ``{sequence, timestamp_ns, kind, task_id, error, payload}``：
-    ///
-    /// - ``kind`` / ``task_id`` / ``error`` 由 Rust 侧解出，供调用方**筛选**
-    ///   （``kind`` 取值如 ``"TaskCompleted"`` / ``"WaitPointRegistered"``…）；
-    /// - ``payload`` 是原始 postcard 字节，**不透明**——Python 不解释其布局，
-    ///   故 Rust 枚举的字段增减不会变成跨语言契约。
-    ///
-    /// ``after`` 为 ``(sequence, timestamp_ns)`` 形式的游标（来自上一项的
-    /// ``sequence``/``timestamp_ns``）或 ``None``（从头读取）。事件 ID 按
-    /// ``(timestamp, sequence)`` 全序比较，两者同取即可精确续读。
-    /// 无 event_log 或工作流不存在时返回空列表——历史是**可选**的观测面。
+    /// 游标 `after` 的精确续读方式与「无 event_log 时返回空列表」见
+    /// `actant/actant.pyi` 的同名声明。
     #[tracing::instrument(name = "py.get_workflow_history", level = "debug", skip(self, py), fields(workflow_id = %workflow_id))]
     // 显式签名：`after` 必须**可选且仅关键字**，与 `actant.pyi` 的声明一致
     // （缺省时 PyO3 会把它变成必填位置参数，存根因此撒谎）。
@@ -1706,9 +1659,9 @@ impl PyRuntimeCore {
             item.set_item("payload", pyo3::types::PyBytes::new(py, raw))?;
             match postcard::from_bytes::<JournalEvent>(raw) {
                 Ok(ev) => {
-                    item.set_item("kind", event_payload_kind(&ev))?;
-                    item.set_item("task_id", event_payload_task_id(&ev).map(|t| t.to_string()))?;
-                    item.set_item("error", event_payload_error(&ev).map(|s| s.to_string()))?;
+                    item.set_item("kind", ev.kind_pascal())?;
+                    item.set_item("task_id", ev.task_id().map(|t| t.to_string()))?;
+                    item.set_item("error", ev.error().map(|s| s.to_string()))?;
                 }
                 Err(_) => {
                     // 解码失败（历史格式变更）仍回传字节，但观测字段为 None。
@@ -1722,21 +1675,11 @@ impl PyRuntimeCore {
         Ok(list.into_any().unbind())
     }
 
-    /// 返回工作流的稳定 journal（跨语言消费面）。
+    /// 返回工作流的稳定 journal（跨语言消费面）：每项含固定字段，并按事件类型
+    /// 附带 `condition` / `invocation`。
     ///
-    /// 每项固定含 ``seq`` / ``timestamp_ns`` / ``kind`` / ``workflow_id`` /
-    /// ``task_id`` / ``wait_key`` / ``error`` / ``payload``，并按事件类型附带
-    /// ``condition``（等待点）与 ``invocation``（提交描述）。
-    ///
-    /// - ``kind`` 是稳定的小写下划线事件名（如 ``"submitted"`` /
-    ///   ``"task_completed"``）。取值集合大于 Python 侧 lifecycle 事件，还含
-    ///   ``nodes_sealed`` / ``deadline_set`` / ``started_at`` / ``evicted``
-    ///   等编排元事件；消费方须容忍未知 kind，且 ``evicted`` 可能出现在终态
-    ///   事件之后，末条记录不是稳定的终态事件；
-    /// - ``payload`` 是该事件携带的不透明字节（节点定义入参、任务结果、
-    ///   信号载荷、上下文值），可直接 JSON base64 导出；
-    /// - 无法解码的历史条目以 ``kind="undecodable"`` 保留位置并带解码错误，
-    ///   不静默跳过。
+    /// 字段清单、未知 kind 的容忍要求与 `evicted` 的非末位性质见
+    /// `actant/actant.pyi` 的同名声明。
     fn get_workflow_journal(&self, py: Python<'_>, workflow_id: String) -> PyResult<Py<PyAny>> {
         use actant_core::runtime::state::event_log::EventId;
 
@@ -1760,16 +1703,17 @@ impl PyRuntimeCore {
                     let ev = &record.event;
                     item.set_item("kind", ev.kind())?;
                     item.set_item("workflow_id", ev.workflow_id().as_str())?;
-                    item.set_item("task_id", event_payload_task_id(ev))?;
-                    item.set_item("wait_key", event_payload_wait_key(ev))?;
-                    item.set_item("error", event_payload_error(ev))?;
+                    item.set_item("task_id", ev.task_id())?;
+                    item.set_item("wait_key", ev.wait_key())?;
+                    item.set_item("error", ev.error())?;
                     item.set_item(
                         "payload",
-                        event_payload_bytes(ev).map(|b| pyo3::types::PyBytes::new(py, b)),
+                        ev.payload_bytes().map(|b| pyo3::types::PyBytes::new(py, b)),
                     )?;
                     item.set_item(
                         "condition",
-                        event_payload_condition(ev).map(wait_condition_label),
+                        ev.condition()
+                            .map(actant_core::common::journal::wait_condition_label),
                     )?;
                     match ev {
                         JournalEvent::Submitted {
@@ -1818,24 +1762,6 @@ impl PyRuntimeCore {
         Ok(py.None())
     }
 
-    /// 记录一次 capability effect 调用（Python 分发层内部指标埋点）。
-    ///
-    /// 仅统计 Python 侧 `actant.ask/perform/emit` 入口；`_` 前缀使其
-    /// 停留在 internal 稳定性级别，不进入公开参考页。
-    fn _record_capability_invocation(&self, capability: String, effect: String) {
-        actant_core::metrics::inc_capability_invocation(&capability, &effect);
-    }
-
-    /// 批量记录 capability effect 调用（Python 分发层内部指标埋点）。
-    ///
-    /// 与 `_record_capability_invocation` 语义相同，但整批只发生一次
-    /// Python→Rust 边界穿越，供 `aio.perform_batch` 保持批量快路径的单次穿越特性。
-    fn _record_capability_invocations(&self, entries: Vec<(String, String)>) {
-        for (capability, effect) in entries {
-            actant_core::metrics::inc_capability_invocation(&capability, &effect);
-        }
-    }
-
     /// 返回工作流 ID 列表。
     ///
     /// `include_archived=False` 仅返回内存中活跃（已提交未淘汰）的工作流；
@@ -1855,9 +1781,9 @@ impl PyRuntimeCore {
     /// 枚举当前在线的 peer 节点（节点可见性）。
     ///
     /// 返回 dict 列表，每项为 ``node_id`` / ``endpoint`` / ``available_slots`` /
-    /// ``max_slots`` / ``labels`` / ``platform`` / ``last_heartbeat_ms``。在线判定
-    /// 复用心跳新鲜度语义；是面板与资源核算类第 3 层应用的数据源（核心不内置
-    /// 调度策略）。
+    /// ``max_slots`` / ``labels`` / ``platform`` / ``last_heartbeat_ms`` /
+    /// ``role`` / ``draining`` / ``available_quotas``。在线判定复用心跳新鲜度
+    /// 语义；供面板与资源核算采样（核心不内置调度策略）。
     #[tracing::instrument(name = "py.peers", level = "debug", skip(self, py))]
     fn peers(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
         let Some(worker) = self.runtime.as_ref().and_then(|rt| rt.worker()) else {
@@ -1875,6 +1801,9 @@ impl PyRuntimeCore {
             dict.set_item("available_slots", info.available_slots)?;
             dict.set_item("max_slots", info.max_slots)?;
             dict.set_item("labels", info.labels.clone())?;
+            dict.set_item("role", info.role.as_str())?;
+            dict.set_item("draining", info.draining)?;
+            dict.set_item("available_quotas", info.available_quotas.clone())?;
             match &info.platform {
                 Some(p) => {
                     let pd = pyo3::types::PyDict::new(py);
@@ -1895,6 +1824,7 @@ impl PyRuntimeCore {
     /// 测试专用故障注入：模拟本节点到 `target` 的单向网络分区。
     ///
     /// 仅供 `actant.testkit` 使用；以 `_test_` 前缀从公开 API 面隔离。
+    #[cfg(feature = "test-support")]
     fn _test_close_peer(&self, target: String) -> PyResult<()> {
         let failover = fault_injection_target(self.runtime.as_ref())?;
         failover.block_peer(&actant_core::common::NodeId::from(target));
@@ -1902,6 +1832,7 @@ impl PyRuntimeCore {
     }
 
     /// 测试专用故障注入：解除对 `target` 的分区模拟。
+    #[cfg(feature = "test-support")]
     fn _test_reopen_peer(&self, target: String) -> PyResult<()> {
         let failover = fault_injection_target(self.runtime.as_ref())?;
         failover.unblock_peer(&actant_core::common::NodeId::from(target));
@@ -1909,15 +1840,9 @@ impl PyRuntimeCore {
     }
 
     /// 测试专用故障注入：在接下来 `ms` 毫秒内不广播心跳（0 立即恢复）。
+    #[cfg(feature = "test-support")]
     fn _test_delay_heartbeat(&self, ms: u64) -> PyResult<()> {
         fault_injection_target(self.runtime.as_ref())?.pause_heartbeat_for_ms(ms);
-        Ok(())
-    }
-
-    /// 测试专用故障注入：给本节点 HLC 施加时钟偏移（毫秒，可正可负），0 恢复。
-    fn _test_inject_hlc_drift(&self, ms: i64) -> PyResult<()> {
-        let runtime = self.core()?;
-        runtime.inject_hlc_drift_ms(ms);
         Ok(())
     }
 
@@ -2044,6 +1969,33 @@ impl PyRuntimeCore {
         // 后续注册经它追加（recv 唤醒即时生效，无需额外 notify）。
         *self.task_result_pumps.lock() = Some(add_tx.clone());
 
+        // 单条阻塞消费任务串行执行全部 Python 回调：回调必须离开 tokio
+        // worker（可能长时间持 GIL 做反序列化），但**不需要**每事件
+        // spawn_blocking + join——后者每次约十几微秒，在事件吞吐高时直接
+        // 吃掉单任务调度时延。单消费者天然保持 correctness 通道的 FIFO
+        // 顺序（同一任务的 Started 先于终态）。
+        let (deliver_tx, mut deliver_rx) =
+            tokio::sync::mpsc::channel::<(Arc<Py<PyAny>>, PyTaskCompletion)>(256);
+        let deliver_handle = tokio.spawn_blocking(move || {
+            while let Some((cb, py_completion)) = deliver_rx.blocking_recv() {
+                // 解释器进入收尾时 attach 会 abort 进程；try_attach 返回 None
+                // 即放弃本次回调（进程正在退出，回调引用会被回收）。
+                if Python::try_attach(|py| {
+                    let t0 = std::time::Instant::now();
+                    let cb_ref = cb.clone_ref(py);
+                    if let Err(e) = cb_ref.call1(py, (py_completion,)) {
+                        tracing::warn!("task result callback error: {}", e);
+                    }
+                    actant_core::metrics::observe_event_bridge_ms(t0.elapsed().as_millis() as u64);
+                })
+                .is_none()
+                {
+                    tracing::warn!("task result callback dropped: interpreter unavailable");
+                    break;
+                }
+            }
+        });
+
         let handle = tokio.spawn(async move {
             loop {
                 tokio::select! {
@@ -2066,36 +2018,19 @@ impl PyRuntimeCore {
                                 target_node: None,
                                 attempt,
                             },
-                            TaskLifecycleEvent::TaskCompleted(c) => task_completion_to_py(&c),
-                            TaskLifecycleEvent::TaskFailed(c) => task_completion_to_py(&c),
-                            TaskLifecycleEvent::TaskCancelled(c) => task_completion_to_py(&c),
+                            TaskLifecycleEvent::TaskCompleted(c) => task_completion_to_py(c),
+                            TaskLifecycleEvent::TaskFailed(c) => task_completion_to_py(c),
+                            TaskLifecycleEvent::TaskCancelled(c) => task_completion_to_py(c),
                         };
                         for cb in &callbacks {
-                            let cb = cb.clone();
-                            let py_completion = py_completion.clone();
-                            // 串行交付：把回调移出 tokio worker 线程执行，但
-                            // **await 它**而不是 detached。correctness 通道的
-                            // FIFO 保证（同一任务的 Started 一定先于终态）只在
-                            // 逐条串行时成立；早先为每条事件起独立 blocking
-                            // 任务（并发 64），同一任务的 Started/终态会并发
-                            // 抢 GIL，顺序不确定。GIL 本就全局串行化，并发化
-                            // 不增吞吐，只放大持载荷的内存。
-                            let join = tokio::task::spawn_blocking(move || {
-                                Python::attach(|py| {
-                                    let t0 = std::time::Instant::now();
-                                    let cb_ref = cb.clone_ref(py);
-                                    if let Err(e) = cb_ref.call1(py, (py_completion,)) {
-                                        tracing::warn!("task result callback error: {}", e);
-                                    }
-                                    actant_core::metrics::observe_event_bridge_ms(
-                                        t0.elapsed().as_millis() as u64
-                                    );
-                                });
-                            });
-                            if join.await.is_err() {
+                            let item = (cb.clone(), py_completion.clone());
+                            // 有界通道形成背压：消费侧卡住时泵停止取事件，
+                            // 事件留在 correctness 队列，不另建无界缓冲。
+                            if deliver_tx.send(item).await.is_err() {
                                 tracing::warn!(
-                                    "task result callback panicked; event already delivered"
+                                    "task result delivery channel closed; event dropped"
                                 );
+                                break;
                             }
                         }
                     }
@@ -2112,6 +2047,9 @@ impl PyRuntimeCore {
         // 跟踪 spawned task 句柄：shutdown 时 abort + await，避免孤儿 task
         // 持有 Py<PyAny> callback 引用阻止 GC（参见字段文档）。
         self.task_result_callback_handles.lock().push(handle);
+        self.task_result_callback_handles
+            .lock()
+            .push(deliver_handle);
         Ok(())
     }
 
@@ -2177,19 +2115,25 @@ impl PyRuntimeCore {
                 };
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    Python::attach(|py| {
+                    if Python::try_attach(|py| {
                         let dict = pyo3::types::PyDict::new(py);
                         if dict.set_item("task_id", task_id).is_err()
                             || dict.set_item("level", level).is_err()
                             || dict.set_item("message", message).is_err()
                         {
+                            // dict 构造失败意味着事件载荷无法交付，不能静默丢弃。
+                            tracing::warn!("task log event dict build failed; event dropped");
                             return;
                         }
                         let cb_ref = cb.clone_ref(py);
                         if let Err(e) = cb_ref.call1(py, (dict,)) {
                             tracing::warn!("task log callback error: {}", e);
                         }
-                    });
+                    })
+                    .is_none()
+                    {
+                        tracing::warn!("task log callback dropped: interpreter unavailable");
+                    }
                 });
             }
         });
@@ -2236,12 +2180,14 @@ impl PyRuntimeCore {
                 let node_id = node_id.clone();
                 let cb = callback.clone();
                 let task = tokio::task::spawn_blocking(move || {
-                    Python::attach(|py| {
+                    if Python::try_attach(|py| {
                         let t0 = std::time::Instant::now();
                         let dict = pyo3::types::PyDict::new(py);
                         if dict.set_item("state", state).is_err()
                             || dict.set_item("node_id", node_id.as_str()).is_err()
                         {
+                            // dict 构造失败意味着事件载荷无法交付，不能静默丢弃。
+                            tracing::warn!("worker state event dict build failed; event dropped");
                             return;
                         }
                         let cb_ref = cb.clone_ref(py);
@@ -2251,7 +2197,11 @@ impl PyRuntimeCore {
                         actant_core::metrics::observe_event_bridge_ms(
                             t0.elapsed().as_millis() as u64
                         );
-                    });
+                    })
+                    .is_none()
+                    {
+                        tracing::warn!("worker state callback dropped: interpreter unavailable");
+                    }
                 });
                 // 生命周期回调必须按事件顺序送达：broadcast 通道本身保序，但每个事件
                 // 各起一个 spawn_blocking 后回调会并发执行，可能出现 stopped
@@ -2272,10 +2222,13 @@ impl PyRuntimeCore {
     /// 若 worker 未初始化则返回错误。
     #[tracing::instrument(name = "py.serve", level = "info", skip(self, py))]
     fn serve(&self, py: Python<'_>) -> PyResult<()> {
-        // 幂等：每次调用都会 spawn 一个新的 `worker.run()`，两个循环并行消费同一
-        // 队列既抢任务又互相覆盖句柄。以「句柄在册」作为已启动判据，`shutdown`
-        // 会清空它，因此 stop → start 仍可重新拉起。
-        if self.worker_handle.lock().is_some() {
+        // 幂等 + 并发安全：检查与占位在同一次锁持有内完成（check-and-set）。
+        // 从检查到 spawn 之间无 await（tokio.spawn 同步返回句柄），持锁安全；
+        // 并发 serve() 只有一个能通过，避免两个 worker.run() 循环并行消费
+        // 同一队列。以「句柄在册」作为已启动判据，`shutdown` 会清空它，
+        // 因此 stop → start 仍可重新拉起。
+        let mut worker_guard = self.worker_handle.lock();
+        if worker_guard.is_some() {
             tracing::debug!("serve() ignored: worker daemon loop already running");
             return Ok(());
         }
@@ -2296,7 +2249,8 @@ impl PyRuntimeCore {
             worker.notify_stopped();
             tracing::info!("worker daemon loop exited");
         });
-        *self.worker_handle.lock() = Some(handle);
+        *worker_guard = Some(handle);
+        drop(worker_guard);
 
         // 启动 submit_task 后台投递 task。
         //
@@ -2350,35 +2304,37 @@ impl PyRuntimeCore {
 
         // 事件驱动等待 Worker 进入任务执行循环（``run()`` 完成初始化）。
         // ``wait_for_ready`` 基于 ``watch`` channel 的状态变更，
-        // 无轮询、无固定延迟；当 ``run()`` 设就绪标志后立即返回，
-        // spawn 失败时 ``watch::Sender`` drop 使 ``changed()`` 返回 Err 也会解除阻塞。
+        // 无轮询、无固定延迟；当 ``run()`` 设就绪标志后立即返回。
         // 释放 GIL 以避免与 tokio worker 的 pyo3_log 回调死锁。
-        py.detach(move || {
-            // wait_for_ready 返回 Err 仅在 Worker spawn 失败导致 watch sender drop；
-            // 此时 daemon loop 已 log 错误，serve() 返回 Ok 让调用方继续；后续 submit
-            // 会因 worker 未就绪而显式失败，错误路径不会被掩盖。
-            if let Err(e) = tokio.block_on(worker_for_wait.wait_for_ready()) {
-                tracing::warn!(
-                    error = %e,
-                    "worker did not become ready; submissions will fail until it does"
-                );
-            }
+        //
+        // 就绪前 Worker 退出意味着任务执行循环永远启动不了：submit 通道仍可
+        // 接收，任务却无人消费。必须在 serve() 显式失败，不能让调用方把
+        // 一个不会执行任务的节点当成已就绪。
+        let ready = py.detach(move || {
+            tokio
+                .block_on(worker_for_wait.wait_for_ready())
+                .map_err(|e| {
+                    tracing::error!(error = %e, "worker did not become ready");
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "worker did not become ready: {e}"
+                    ))
+                })
         });
+        ready?;
         Ok(())
     }
 
-    /// 停止运行时，释放 tokio runtime 并触发后台任务优雅退出。
+    /// 停止运行时，触发后台任务优雅退出。
     ///
     /// 关闭顺序：
     /// 1. 关闭 submit/submit_batch channel，等待后台 task 退出；
     /// 2. 在 tokio runtime 上执行 `Runtime::shutdown()`（停止 Actor 并
     ///    关闭 iroh endpoint，避免 `Endpoint` 被无声 drop 触发 iroh 的
-    ///    "Aborting ungracefully" 警告）；
-    /// 3. `shutdown_timeout` 关闭 tokio runtime。超时时间内无法完成则强制关闭。
-    /// 重复调用为幂等。
-    #[pyo3(signature = (timeout_ms = 5000))]
-    #[tracing::instrument(name = "py.shutdown", level = "info", skip(self, py), fields(timeout_ms = timeout_ms))]
-    fn shutdown(&self, py: Python<'_>, timeout_ms: u64) {
+    ///    "Aborting ungracefully" 警告），整体 15s 软超时。
+    /// tokio runtime 是进程级全局共享的（`GLOBAL_TOKIO` 持有强引用），
+    /// 本实例无法也无需显式关闭它，随进程结束自然回收。重复调用为幂等。
+    #[tracing::instrument(name = "py.shutdown", level = "info", skip(self, py))]
+    fn shutdown(&self, py: Python<'_>) {
         let t0 = std::time::Instant::now();
         // 先关闭 submit channel：drop sender 让后台 task 退出 recv 循环。
         if let Some(tx) = self.submit_tx.lock().take() {
@@ -2437,24 +2393,21 @@ impl PyRuntimeCore {
                 // Runtime::shutdown() 内部会先 worker.shutdown()（发 cancel），
                 // 等 worker.run() 循环退出（状态→Stopped）再 network.shutdown()
                 // （endpoint.close）。serve() spawn 的 worker.run() 任务会在
-                // cancel 信号下优雅退出。给整体设 5s 上限，超时则由后续
-                // shutdown_timeout 强制关闭 tokio runtime。
+                // cancel 信号下优雅退出。
                 py.detach(move || {
                     tokio_for_shutdown.block_on(async {
                         // 15s 软超时：超时表示 shutdown 流程卡住（如远端 actor
                         // 未响应或 iroh endpoint.close 阻塞），此时不阻塞 Python
-                        // 主线程，由后续 shutdown_timeout 强制 drop tokio runtime 收尾。
+                        // 主线程，仅记录告警；tokio runtime 随进程结束自然回收。
                         // 5s 不足以覆盖多 actor stop（每个 500ms）+ network.shutdown()
                         // （endpoint.close 含 QUIC 连接 drain），导致 endpoint 被强 drop
                         // 影响后续测试的 iroh 资源释放。15s 在 loopback 上足够完成
-                        // 优雅关闭，慢机/CI 仍有 shutdown_timeout 兜底。
+                        // 优雅关闭。
                         if tokio::time::timeout(std::time::Duration::from_secs(15), rt.shutdown())
                             .await
                             .is_err()
                         {
-                            tracing::warn!(
-                                "runtime shutdown exceeded 15s; forcing tokio runtime shutdown"
-                            );
+                            tracing::warn!("runtime shutdown exceeded 15s; giving up gracefully");
                         }
                     });
                 });
@@ -2494,16 +2447,9 @@ impl PyRuntimeCore {
                     );
                 }
             }
-            // 2. 关闭 tokio runtime（超时强制）。
-            // 如果是进程级共享 runtime，GLOBAL_TOKIO 持有强引用，try_unwrap 不会成功，
-            // 此时只关闭 ActantRuntime，tokio runtime 随进程结束自然回收。
-            if let Ok(runtime) = Arc::try_unwrap(tokio) {
-                py.detach(move || {
-                    runtime.shutdown_timeout(std::time::Duration::from_millis(timeout_ms));
-                });
-            } else {
-                tracing::info!("shared tokio runtime still in use by other instances, skipping shutdown_timeout");
-            }
+            // tokio runtime 进程级共享（GLOBAL_TOKIO 持有强引用），本实例
+            // 不持有唯一所有权，不做显式关闭，随进程结束自然回收。
+            drop(tokio);
         }
         // 清空 serve 的在册句柄：Runtime::shutdown 已等待 worker 进入 Stopped，
         // 该任务不会再被 join；留着会阻止后续 serve() 重新拉起（幂等判据）。
@@ -2579,67 +2525,6 @@ impl Drop for PyRuntimeCore {
     }
 }
 
-/// Actor 返回错误时转换为对应的 `ActantError` 异常。
-/// `JournalEvent` 的观测访问器在 core 内按 `python` 特性门控
-/// （纯框架构建零 dead_code），绑定壳在此自行实现（enum 变体字段天然可见）。
-fn event_payload_task_id(ev: &JournalEvent) -> Option<&str> {
-    match ev {
-        JournalEvent::TaskDispatched { task_id, .. }
-        | JournalEvent::TaskRunning { task_id, .. }
-        | JournalEvent::TaskCompleted { task_id, .. }
-        | JournalEvent::TaskFailed { task_id, .. }
-        | JournalEvent::TaskCancelled { task_id, .. } => Some(task_id.as_str()),
-        _ => None,
-    }
-}
-fn event_payload_error(ev: &JournalEvent) -> Option<&str> {
-    match ev {
-        JournalEvent::Failed { error, .. } | JournalEvent::TaskFailed { error, .. } => {
-            Some(error.as_str())
-        }
-        _ => None,
-    }
-}
-fn event_payload_wait_key(ev: &JournalEvent) -> Option<&str> {
-    match ev {
-        JournalEvent::WaitPointRegistered { wait_key, .. }
-        | JournalEvent::SignalReceived { wait_key, .. }
-        | JournalEvent::TimerFired { wait_key, .. } => Some(wait_key.as_str()),
-        _ => None,
-    }
-}
-/// 事件携带的不透明业务字节：节点入参、任务结果、信号载荷、上下文值。
-/// 重放与导出都需要它们，故 journal 视为可消费数据而非仅元数据。
-fn event_payload_bytes(ev: &JournalEvent) -> Option<&[u8]> {
-    match ev {
-        JournalEvent::Submitted {
-            invocation: Some(inv),
-            ..
-        } => Some(&inv.args),
-        JournalEvent::NodeAdded { node, .. } => Some(&node.payload),
-        JournalEvent::TaskCompleted { result, .. } => Some(result),
-        JournalEvent::SignalReceived { payload, .. } => Some(payload),
-        JournalEvent::ContextValue { value, .. } => Some(value),
-        _ => None,
-    }
-}
-fn event_payload_condition(ev: &JournalEvent) -> Option<&WaitCondition> {
-    match ev {
-        JournalEvent::WaitPointRegistered { condition, .. } => Some(condition),
-        _ => None,
-    }
-}
-/// 等待条件的稳定字符串标签（``signal:<name>`` / ``timer:<deadline_ms>`` /
-/// ``suspend``），供导出面跨语言消费；完整条件以 ``JournalEvent`` 为准。
-fn wait_condition_label(condition: &WaitCondition) -> String {
-    match condition {
-        WaitCondition::Signal { name } => format!("signal:{name}"),
-        WaitCondition::Timer { deadline_ms } => format!("timer:{deadline_ms}"),
-        WaitCondition::Suspend => "suspend".to_string(),
-        // 枚举 non_exhaustive：未来变体在旧消费端以显式标签暴露而非静默丢失。
-        other => format!("unknown:{other:?}"),
-    }
-}
 fn invocation_to_py(py: Python<'_>, inv: &WorkflowInvocation) -> PyResult<Py<PyAny>> {
     let item = pyo3::types::PyDict::new(py);
     item.set_item("workflow_id", inv.workflow_id.as_str())?;
@@ -2648,31 +2533,8 @@ fn invocation_to_py(py: Python<'_>, inv: &WorkflowInvocation) -> PyResult<Py<PyA
     item.set_item("args", pyo3::types::PyBytes::new(py, &inv.args))?;
     Ok(item.into_any().unbind())
 }
-fn event_payload_kind(ev: &JournalEvent) -> &'static str {
-    match ev {
-        JournalEvent::Submitted { .. } => "Submitted",
-        JournalEvent::NodeAdded { .. } => "NodeAdded",
-        JournalEvent::TaskDispatched { .. } => "TaskDispatched",
-        JournalEvent::Started { .. } => "Started",
-        JournalEvent::TaskRunning { .. } => "TaskRunning",
-        JournalEvent::TaskCompleted { .. } => "TaskCompleted",
-        JournalEvent::TaskFailed { .. } => "TaskFailed",
-        JournalEvent::TaskCancelled { .. } => "TaskCancelled",
-        JournalEvent::Completed { .. } => "Completed",
-        JournalEvent::Failed { .. } => "Failed",
-        JournalEvent::Cancelled { .. } => "Cancelled",
-        JournalEvent::WaitPointRegistered { .. } => "WaitPointRegistered",
-        JournalEvent::SignalReceived { .. } => "SignalReceived",
-        JournalEvent::TimerFired { .. } => "TimerFired",
-        JournalEvent::ContextValue { .. } => "ContextValue",
-        JournalEvent::Recovered { .. } => "Recovered",
-        JournalEvent::NodesSealed { .. } => "NodesSealed",
-        JournalEvent::DeadlineSet { .. } => "DeadlineSet",
-        JournalEvent::Evicted { .. } => "Evicted",
-        JournalEvent::StartedAt { .. } => "StartedAt",
-    }
-}
-/// "同一结构两处构造"漂移。
+/// get_dag 返回的 retry_policy 以 dict 暴露；字段集合必须与
+/// `_RetryPolicy` 构造器保持一致，避免同一结构两处构造漂移。
 fn retry_policy_to_py(py: Python<'_>, policy: Option<&RetryPolicy>) -> PyResult<Py<PyAny>> {
     let Some(p) = policy else {
         return Ok(py.None());
@@ -2700,7 +2562,11 @@ fn batch_progress_to_py(
     Ok(d.into_any().unbind())
 }
 
-fn task_completion_to_py(completion: &TaskCompletion) -> PyTaskCompletion {
+/// 把 Rust 任务终态转为 Python 事件对象。
+///
+/// 按值接收：结果字节（可达帧上限 256MB）直接从事件 move 进
+/// `PyTaskCompletion`，不再为每条完成事件复制一份。
+fn task_completion_to_py(completion: TaskCompletion) -> PyTaskCompletion {
     match completion {
         TaskCompletion::Completed {
             workflow_id,
@@ -2712,12 +2578,12 @@ fn task_completion_to_py(completion: &TaskCompletion) -> PyTaskCompletion {
         } => PyTaskCompletion {
             workflow_id: workflow_id.as_str().to_string(),
             task_id: task_id.as_str().to_string(),
-            task_name: task_name.clone(),
+            task_name,
             state: "Completed".to_string(),
-            result: Some(result.clone()),
+            result: Some(result),
             error: None,
             target_node: target_node.as_ref().map(|n| n.as_str().to_string()),
-            attempt: *attempt,
+            attempt,
         },
         TaskCompletion::Failed {
             workflow_id,
@@ -2729,12 +2595,12 @@ fn task_completion_to_py(completion: &TaskCompletion) -> PyTaskCompletion {
         } => PyTaskCompletion {
             workflow_id: workflow_id.as_str().to_string(),
             task_id: task_id.as_str().to_string(),
-            task_name: task_name.clone(),
+            task_name,
             state: "Failed".to_string(),
             result: None,
-            error: Some(error.clone()),
+            error: Some(error),
             target_node: target_node.as_ref().map(|n| n.as_str().to_string()),
-            attempt: *attempt,
+            attempt,
         },
         TaskCompletion::Cancelled {
             workflow_id,
@@ -2745,12 +2611,12 @@ fn task_completion_to_py(completion: &TaskCompletion) -> PyTaskCompletion {
         } => PyTaskCompletion {
             workflow_id: workflow_id.as_str().to_string(),
             task_id: task_id.as_str().to_string(),
-            task_name: task_name.clone(),
+            task_name,
             state: "Cancelled".to_string(),
             result: None,
             error: None,
             target_node: target_node.as_ref().map(|n| n.as_str().to_string()),
-            attempt: *attempt,
+            attempt,
         },
     }
 }
@@ -2762,6 +2628,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyListenAddresses>()?;
     m.add_class::<PyRuntimeCore>()?;
     m.add_function(pyo3::wrap_pyfunction!(metrics_text, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(_record_capability_invocation, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(_record_capability_invocations, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(_ensure_identity, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(_identity_peer_id, m)?)?;
     Ok(())
@@ -2794,4 +2662,25 @@ fn _identity_peer_id(data_dir: &str) -> PyResult<Option<String>> {
 #[pyfunction]
 fn metrics_text() -> String {
     actant_core::metrics::prometheus_text()
+}
+
+/// 记录一次 capability effect 调用（Python 分发层内部指标埋点）。
+///
+/// 仅统计 Python 侧 `actant.ask/perform/emit` 入口；`_` 前缀使其
+/// 停留在 internal 稳定性级别，不进入公开参考页。不依赖任何 Runtime 实例，
+/// 故为模块级函数——Runtime 未启动时指标管道缺失，计数仍安全。
+#[pyfunction]
+fn _record_capability_invocation(capability: String, effect: String) {
+    actant_core::metrics::inc_capability_invocation(&capability, &effect);
+}
+
+/// 批量记录 capability effect 调用（Python 分发层内部指标埋点）。
+///
+/// 与 [`_record_capability_invocation`] 语义相同，但整批只发生一次
+/// Python→Rust 边界穿越，供 `actant.perform_batch` 保持批量快路径的单次穿越特性。
+#[pyfunction]
+fn _record_capability_invocations(entries: Vec<(String, String)>) {
+    for (capability, effect) in entries {
+        actant_core::metrics::inc_capability_invocation(&capability, &effect);
+    }
 }

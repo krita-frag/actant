@@ -27,9 +27,21 @@ fn decode_postcard_rejects_oversized_input() {
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
-        err.contains("exceeds MAX_DECODE_SIZE"),
+        err.contains("exceeds decode limit"),
         "error should mention size limit: {err}"
     );
+}
+
+/// 帧层允许的大载荷（如远端任务结果）需要按帧上限解码，否则会出现
+/// “帧被接受、解码被拒绝”造成的永久重试。
+#[test]
+fn decode_postcard_with_limit_accepts_larger_payload() {
+    let payload = vec![7u8; MAX_DECODE_SIZE + 1];
+    let bytes = postcard::to_allocvec(&payload).unwrap();
+
+    assert!(decode_postcard::<Vec<u8>>(&bytes).is_err());
+    let decoded: Vec<u8> = decode_postcard_with_limit(&bytes, bytes.len()).unwrap();
+    assert_eq!(decoded.len(), payload.len());
 }
 
 #[test]

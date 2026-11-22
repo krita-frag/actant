@@ -48,9 +48,14 @@ async fn spawn_node_opt(name: &str, with_blobs: bool) -> (NetworkManager, tempfi
         let store = BlobStore::open(&dir.path().join("blobs"))
             .await
             .expect("open blob store");
-        NetworkManager::with_blob_store(NodeId::new(name.to_string()), config, store.into())
-            .await
-            .expect("spawn network manager")
+        NetworkManager::connect(
+            NodeId::new(name.to_string()),
+            config,
+            Some(store.into()),
+            None,
+        )
+        .await
+        .expect("spawn network manager")
     } else {
         NetworkManager::new(NodeId::new(name.to_string()), config)
             .await
@@ -127,7 +132,7 @@ async fn blob_roundtrip_with_direct_protocol_coexistence() {
             .await
             .expect("blob_fetch must not hang")
             .expect("fetch start");
-    assert_eq!(fetch.hash(), &hash);
+    // 内容寻址等价性由流校验与结尾 computed == blake3::hash(&data) 断言承载。
     let (computed, total, _) = drain(&mut fetch).await;
     assert_eq!(total, data.len());
     assert_eq!(computed, blake3::hash(&data));

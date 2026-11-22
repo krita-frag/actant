@@ -2,15 +2,13 @@
 //!
 //! 测量编排器的纯计算热点路径：
 //! - `Dag::topological_sort` — 任务调度前的拓扑排序
-//! - `Dag::roots` / `Dag::sinks` — 调度入口/出口节点查询
-//! - `Dag::predecessors_of` / `Dag::successors_of` — 任务完成后的后继查找
+//! - `Dag::roots` — 调度入口节点查询
+//! - `Dag::predecessors_of` / `Dag::successor_ids` — 任务完成后的后继查找
 //!
 //! 这些路径在每次任务完成回调、调度决策、条件边求值时都会执行，
 //! 其延迟直接影响编排器的吞吐量。
 //!
 //! 运行：`cargo bench --bench orchestrator`
-
-use std::collections::HashMap;
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 
@@ -32,7 +30,7 @@ fn build_linear_dag(n: usize) -> Dag {
             retry_policy: None,
             timeout_ms: None,
             priority: 0,
-            metadata: HashMap::new(),
+
             tags: Vec::new(),
             quota: None,
         })
@@ -61,7 +59,7 @@ fn build_wide_dag(n: usize) -> Dag {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        metadata: HashMap::new(),
+
         tags: Vec::new(),
         quota: None,
     })
@@ -73,7 +71,7 @@ fn build_wide_dag(n: usize) -> Dag {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        metadata: HashMap::new(),
+
         tags: Vec::new(),
         quota: None,
     })
@@ -87,7 +85,7 @@ fn build_wide_dag(n: usize) -> Dag {
             retry_policy: None,
             timeout_ms: None,
             priority: 0,
-            metadata: HashMap::new(),
+
             tags: Vec::new(),
             quota: None,
         })
@@ -128,17 +126,15 @@ fn bench_topological_sort_wide(c: &mut Criterion) {
     group.finish();
 }
 
-/// roots / sinks 查询：调度器在每轮决策时调用。
-fn bench_roots_sinks(c: &mut Criterion) {
-    let mut group = c.benchmark_group("orchestrator/roots_sinks");
+/// roots 查询：调度器在每轮决策时调用。
+fn bench_roots(c: &mut Criterion) {
+    let mut group = c.benchmark_group("orchestrator/roots");
     for &n in &[100usize, 1_000, 10_000] {
         let dag = build_wide_dag(n);
         group.bench_with_input(BenchmarkId::from_parameter(n), &dag, |b, dag| {
             b.iter(|| {
                 let roots = dag.roots();
-                let sinks = dag.sinks();
                 black_box(roots);
-                black_box(sinks);
             });
         });
     }
@@ -146,14 +142,14 @@ fn bench_roots_sinks(c: &mut Criterion) {
 }
 
 /// 后继节点查询：任务完成回调中触发后继任务就绪检查的高频路径。
-fn bench_successors_of(c: &mut Criterion) {
-    let mut group = c.benchmark_group("orchestrator/successors_of");
+fn bench_successor_ids(c: &mut Criterion) {
+    let mut group = c.benchmark_group("orchestrator/successor_ids");
     for &n in &[100usize, 1_000, 10_000] {
         let dag = build_wide_dag(n);
         let root_id: TaskId = "root".into();
         group.bench_with_input(BenchmarkId::from_parameter(n), &root_id, |b, id| {
             b.iter(|| {
-                let succs = dag.successors_of(id);
+                let succs = dag.successor_ids(id);
                 black_box(succs);
             });
         });
@@ -165,7 +161,7 @@ criterion_group!(
     orchestrator_benches,
     bench_topological_sort_linear,
     bench_topological_sort_wide,
-    bench_roots_sinks,
-    bench_successors_of,
+    bench_roots,
+    bench_successor_ids,
 );
 criterion_main!(orchestrator_benches);

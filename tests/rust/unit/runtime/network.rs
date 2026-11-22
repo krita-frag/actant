@@ -182,47 +182,29 @@ async fn direct_response_channel_send_response_on_stub_returns_error() {
 }
 
 // ───────────────────────── Discovery trait ─────────────────────────
-
-#[test]
-fn no_discovery_name() {
-    assert_eq!(NoDiscovery.name(), discovery_mode::NONE);
-}
-
-#[test]
-fn local_discovery_name() {
-    assert_eq!(LocalDiscovery.name(), discovery_mode::LOCAL);
-}
-
-#[test]
-fn boxed_discovery_delegates_name() {
-    let boxed = BoxedDiscovery::new(NoDiscovery);
-    assert_eq!(boxed.name(), discovery_mode::NONE);
-
-    let boxed = BoxedDiscovery::new(LocalDiscovery);
-    assert_eq!(boxed.name(), discovery_mode::LOCAL);
-}
-
-// ───────────────────────── discovery_from_name ─────────────────────────
+//
+// `Discovery` 已收缩为 pub(crate) 内部选择机制（自定义注入缝因零调用方
+// 删除），工厂结果的正确性改以 Debug 类型名断言。
 
 #[test]
 fn discovery_from_name_none_returns_no_discovery() {
     let cfg = NetworkConfig::default();
     let d = discovery_from_name(discovery_mode::NONE, &cfg).unwrap();
-    assert_eq!(d.name(), discovery_mode::NONE);
+    assert!(format!("{d:?}").contains("NoDiscovery"));
 }
 
 #[test]
 fn discovery_from_name_local_returns_local_discovery() {
     let cfg = NetworkConfig::default();
     let d = discovery_from_name(discovery_mode::LOCAL, &cfg).unwrap();
-    assert_eq!(d.name(), discovery_mode::LOCAL);
+    assert!(format!("{d:?}").contains("LocalDiscovery"));
 }
 
 #[test]
 fn discovery_from_name_dns_returns_dns_discovery() {
     let cfg = NetworkConfig::default();
     let d = discovery_from_name(discovery_mode::DNS, &cfg).unwrap();
-    assert_eq!(d.name(), discovery_mode::DNS);
+    assert!(format!("{d:?}").contains("DnsDiscovery"));
 }
 
 #[test]
@@ -232,7 +214,8 @@ fn discovery_from_name_dns_uses_custom_origin_domain() {
         ..Default::default()
     };
     let d = discovery_from_name(discovery_mode::DNS, &cfg).unwrap();
-    assert_eq!(d.name(), discovery_mode::DNS);
+    assert!(format!("{d:?}").contains("DnsDiscovery"));
+    assert!(format!("{d:?}").contains("actant.internal.example.com"));
 }
 
 #[test]
@@ -864,6 +847,17 @@ async fn route_direct_request_reports_channel_full() {
         "only the filler event should be in the channel"
     );
     assert!(rx.is_empty());
+}
+
+/// event channel 已关闭（事件循环已退出）时请求被丢弃并回错，路由结果
+/// 如实上报 ChannelClosed——不得谎报 Forwarded 让对端干等自身超时。
+#[tokio::test]
+async fn route_direct_request_reports_channel_closed() {
+    let (tx, rx) = mpsc::channel::<NetworkEvent>(4);
+    drop(rx); // 模拟事件循环退出
+
+    let outcome = route_direct_request(&tx, stub_direct_event()).await;
+    assert_eq!(outcome, DirectRouteOutcome::ChannelClosed);
 }
 
 /// 并发订阅同一 topic：所有调用成功，且订阅表恰好只有一条记录

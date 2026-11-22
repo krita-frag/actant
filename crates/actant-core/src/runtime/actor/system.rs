@@ -208,15 +208,15 @@ impl RunningActor {
 
 /// 退出计数挂在 `Drop` 上，而不是 `run()` 的收尾代码。
 ///
-/// 三种退出方式都在此处收敛：正常结束（mailbox 关闭 / cancel）、`kill` 的
-/// `JoinHandle::abort`、`stop_timeout` 超时后的 abort。abort 会直接丢弃
-/// future，`run()` 末尾的语句不执行；把计数写在 `Drop` 里才能保证「每个
-/// spawn 恰好扣减一次」——否则 `active_actors` 只增不减。
+/// 两种退出方式都在此处收敛：正常结束（mailbox 关闭 / cancel 触发的
+/// `handle_stop`）、`stop_timeout` 超时后的 `JoinHandle::abort`。abort 会直接
+/// 丢弃 future，`run()` 末尾的语句不执行；把计数写在 `Drop` 里才能保证
+/// 「每个 spawn 恰好扣减一次」——否则 `active_actors` 只增不减。
 impl Drop for RunningActor {
     fn drop(&mut self) {
         #[cfg(test)]
         record_settlement(&self.actor_id);
-        // registry 的注销由 ActorSystem::cleanup_actor 统一完成（stop/kill
+        // registry 的注销由 ActorSystem::cleanup_actor 统一完成（stop_timeout
         // 路径都会走到）；此处仅结算在途计数。
         crate::metrics::inc_actors_stopped();
         crate::metrics::dec_active_actors();
@@ -254,7 +254,17 @@ impl ActorSystem {
         }
     }
 
-    pub fn with_config(mut self, config: ActorConfig) -> Self {
+    pub fn with_config(mut self, mut config: ActorConfig) -> Self {
+        // 钳制而非信任调用方：tokio `mpsc::channel(0)` 会 assert panic
+        // （违反"库代码不 panic"）。builder 路径的 validate 已拒绝 0，此处
+        // 兜住绕过 RuntimeBuilder 直用 ActorSystem 的嵌入方。
+        if config.mailbox_capacity == 0 {
+            tracing::warn!(
+                "mailbox_capacity=0 is invalid; falling back to default {}",
+                ActorConfig::default().mailbox_capacity
+            );
+            config.mailbox_capacity = ActorConfig::default().mailbox_capacity;
+        }
         self.config = config;
         self
     }
@@ -421,34 +431,18 @@ impl ActorSystem {
         }
     }
 
-    pub async fn stop(&self, actor_id: &ActorId) -> Result<()> {
-        if let Some(entry) = self.actors.get(actor_id) {
-            // cancel.send 失败仅当 task 已完成 drop 了 cancel receiver；
-            // 此时 task.await 会立即返回，无需通过 cancel 通知。
-            let _ = entry.cancel.send(true);
-            drop(entry);
-        }
-        if let Some((_, entry)) = self.actors.remove(actor_id) {
-            // task.await 失败仅当 task 已被 abort/panic；stop 路径下视为正常退出。
-            let _ = entry.task.await;
-        }
-        self.cleanup_actor(actor_id);
-        Ok(())
-    }
-
-    pub fn kill(&self, actor_id: &ActorId) -> Result<()> {
-        if let Some((_, entry)) = self.actors.remove(actor_id) {
-            entry.task.abort();
-        }
-        self.cleanup_actor(actor_id);
-        Ok(())
-    }
-
     pub async fn stop_timeout(
         &self,
         actor_id: &ActorId,
         timeout: std::time::Duration,
     ) -> Result<()> {
+        // 已知窗口：stop 的 remove/cleanup 与并发 spawn 同 id 交错时，
+        // cleanup 可能注销新注册的 mailbox（新 actor 报 "not found"）。
+        // 不加锁的原因：spawn/stop 的锁互斥会与 on_stop 内经本 system 的
+        // spawn/stop 互等（死锁，曾被尝试并回退——builder 的
+        // leases_persist_and_expire 回归钉住）。仓库内无生产 respawn 路径
+        // （stop 仅存在于 shutdown），窗口为理论性；监督式 respawn 若成为
+        // 真实用例，应引入代际编号而非粗粒度锁。
         if let Some(entry) = self.actors.get(actor_id) {
             // cancel.send 失败仅当 task 已完成 drop 了 cancel receiver；
             // 此时 timeout 包裹的 task.await 会立即返回。
@@ -495,18 +489,13 @@ impl ActorSystem {
         });
     }
 
+    /// 列出当前注册的全部 actor id。
+    ///
+    /// 仅测试诊断用：生产路径（指标 / shutdown）各自持有目标 actor id，
+    /// 不需要遍历面，故以 `cfg(test)` 收口，避免暴露未接线的 API。
+    #[cfg(test)]
     pub fn list_actors(&self) -> Vec<ActorId> {
         self.actors.iter().map(|r| r.key().clone()).collect()
-    }
-
-    pub fn actor_status(&self, actor_id: &ActorId) -> Option<ActorStatus> {
-        self.actors.get(actor_id).map(|e| {
-            if e.task.is_finished() {
-                ActorStatus::Stopped
-            } else {
-                ActorStatus::Running
-            }
-        })
     }
 }
 

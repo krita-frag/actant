@@ -23,11 +23,10 @@ from actant.exceptions import InvalidStateError, TaskCancelledError
 class TestWorkerLifecycle:
     """单进程 worker 生命周期测试。"""
 
-    def test_start_serve_stop_completes_cleanly(self) -> None:
-        """start → serve → stop 全流程无异常且无 endpoint 警告。"""
+    def test_start_stop_completes_cleanly(self) -> None:
+        """start → stop 全流程无异常且无 endpoint 警告。"""
         rt = actant.Runtime()
         rt.start()
-        rt.serve()
         # 给 worker 守护循环一点时间启动
         time.sleep(0.5)
         # stop 应在 5s 内完成（PyRuntimeCore.shutdown 默认 timeout_ms=5000）
@@ -37,15 +36,15 @@ class TestWorkerLifecycle:
         assert elapsed < 10.0, f"shutdown took {elapsed:.1f}s, expected <10s"
 
     def test_serve_is_idempotent(self) -> None:
-        """重复 serve() 不得再 spawn 一个执行循环。
+        """重复触发 worker 启动不得再 spawn 一个执行循环。
 
-        ``start()`` 已经拉起循环；CLI 早先又显式调了一次，导致两个
+        ``start()`` 已经拉起循环；重复进入必须复用同一执行循环，否则两个
         ``worker.run()`` 并行消费同一队列、旧句柄泄漏。
         """
         rt = actant.Runtime()
         rt.start()
-        rt.serve()
-        rt.serve()
+        rt._serve()
+        rt._serve()
         t0 = time.monotonic()
         rt.stop()
         assert time.monotonic() - t0 < 10.0
@@ -54,7 +53,6 @@ class TestWorkerLifecycle:
         """重复调用 stop() 不抛异常。"""
         rt = actant.Runtime()
         rt.start()
-        rt.serve()
         time.sleep(0.3)
         rt.stop()
         rt.stop()  # 幂等：第二次不抛
@@ -62,7 +60,6 @@ class TestWorkerLifecycle:
     def test_context_manager_cleans_up(self) -> None:
         """with 块退出时自动 stop()。"""
         with actant.Runtime() as rt:
-            rt.serve()
             time.sleep(0.3)
         # 退出 with 块后 _rust_core 应为 None
         assert rt._rust_core is None
@@ -174,10 +171,40 @@ class TestStopSettlesPendingHandles:
             time.sleep(0.05)
         assert handle.state in {"pending", "running"}
 
-        rt.stop(timeout=0)
+        rt.stop()
 
         assert handle.state == "cancelled", (
             f"stop 后句柄应结算为 cancelled，实际 {handle.state!r}"
         )
         with pytest.raises(TaskCancelledError):
             handle.result(timeout=1)
+
+
+class TestRuntimeHealth:
+    """``Runtime.health()``：健康 / 就绪快照。"""
+
+    def test_not_started_snapshot(self) -> None:
+        rt = actant.Runtime()
+        snapshot = rt.health()
+        assert snapshot["started"] is False
+        assert snapshot["ready"] is False
+        assert snapshot["worker_state"] == "stopped"
+        assert snapshot["store"] is None
+
+    def test_started_snapshot_is_ready(self) -> None:
+        with actant.Runtime() as rt:
+            snapshot = rt.health()
+            assert snapshot["started"] is True
+            assert snapshot["worker_state"] == "healthy"
+            assert snapshot["draining"] is False
+            assert snapshot["ready"] is True
+            assert snapshot["peer_count"] == 0
+            assert snapshot["store"] is not None
+            assert snapshot["store_error"] is None
+
+    def test_draining_marks_not_ready(self) -> None:
+        with actant.Runtime() as rt:
+            rt.update_node_state(draining=True)
+            snapshot = rt.health()
+            assert snapshot["draining"] is True
+            assert snapshot["ready"] is False

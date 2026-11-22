@@ -24,8 +24,8 @@ proptest! {
         key in prop::collection::vec(any::<u8>(), 1..64),
         payload in prop::collection::vec(any::<u8>(), 0..256)
     ) {
-        let signed = sign(&key, &payload).unwrap();
-        let verified = verify(&key, &signed).unwrap();
+        let signed = sign(&key, payload.clone());
+        let verified = verify(&key, signed).unwrap();
         prop_assert_eq!(verified, payload);
     }
 
@@ -43,9 +43,9 @@ proptest! {
             payload.len() < MAC_PREFIX.len() || &payload[..MAC_PREFIX.len()] != MAC_PREFIX,
             "payloads starting with MAC_PREFIX are rejected when signing is disabled"
         );
-        let signed = sign(&[], &payload).unwrap();
+        let signed = sign(&[], payload.clone());
         prop_assert_eq!(&signed[..], &payload[..]);
-        let verified = verify(&[], &payload).unwrap();
+        let verified = verify(&[], payload.clone()).unwrap();
         prop_assert_eq!(verified, payload);
     }
 
@@ -58,8 +58,8 @@ proptest! {
     ) {
         // 跳过 key 相同的情况
         prop_assume!(key_a != key_b);
-        let signed = sign(&key_a, &payload).unwrap();
-        prop_assert!(verify(&key_b, &signed).is_err());
+        let signed = sign(&key_a, payload.clone());
+        prop_assert!(verify(&key_b, signed).is_err());
     }
 
     /// 篡改 signed payload 的任意字节都应导致验证失败。
@@ -70,10 +70,10 @@ proptest! {
         byte_idx in 0usize..256,
         bit in 0u8..8,
     ) {
-        let signed = sign(&key, &payload).unwrap();
+        let signed = sign(&key, payload.clone());
         prop_assume!(byte_idx < signed.len());
         let mut tampered = signed.clone();
         tampered[byte_idx] ^= 1 << bit;
-        prop_assert!(verify(&key, &tampered).is_err());
+        prop_assert!(verify(&key, tampered).is_err());
     }
 }

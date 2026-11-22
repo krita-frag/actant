@@ -16,9 +16,11 @@ use crate::runtime::dispatcher::CancelFlag;
 use crate::runtime::events::{EventTap, TapEvent, TaskLifecycleEvent, TaskResultFeed};
 use crate::runtime::network::{DirectResponseChannel, NetworkEvent, Transport};
 use crate::runtime::workflow::actor::{ResultSource, TaskResultOutcome};
-use crate::runtime::workflow::messaging::{decode, encode};
+use crate::runtime::workflow::messaging::encode;
 use crate::runtime::workflow::Scheduler;
 use tracing::Instrument;
+
+use super::completion::{enqueue_with_retry, ingest_task_result_verdict};
 
 /// 将传入的网络事件路由到适当的处理程序。
 ///
@@ -40,6 +42,11 @@ pub(crate) struct NetworkEventRouterConfig {
     pub(crate) failover: Option<Arc<crate::runtime::workflow::FailoverManager>>,
     pub(crate) cancel_flags: Arc<parking_lot::Mutex<HashMap<String, CancelFlag>>>,
     pub(crate) cancelled_tasks: Arc<parking_lot::Mutex<HashMap<String, Instant>>>,
+    /// payload 签名密钥：远端 TaskResult 的 Completed 载荷在投递进结果泵
+    /// （cloudpickle.loads）前必须验签——被攻破的执行节点 otherwise 可经
+    /// 结果帧投递恶意 pickle（框架契约的结果方向承诺）。空 = 禁用验签
+    /// （开发模式，已在文档声明任意代码执行风险）。
+    pub(crate) signing_key: Vec<u8>,
 }
 
 pub(crate) struct NetworkEventRouter {
@@ -53,6 +60,7 @@ pub(crate) struct NetworkEventRouter {
     failover: Option<Arc<crate::runtime::workflow::FailoverManager>>,
     cancel_flags: Arc<parking_lot::Mutex<HashMap<String, CancelFlag>>>,
     cancelled_tasks: Arc<parking_lot::Mutex<HashMap<String, Instant>>>,
+    signing_key: Vec<u8>,
 }
 
 impl NetworkEventRouter {
@@ -61,6 +69,7 @@ impl NetworkEventRouter {
             network: cfg.network,
             tap: cfg.tap,
             result_feed: cfg.result_feed,
+            signing_key: cfg.signing_key,
             scheduler: cfg.scheduler,
             actor_system: cfg.actor_system,
             workflow_actor_id: cfg.workflow_actor_id,
@@ -109,10 +118,11 @@ impl NetworkEventRouter {
         // 解析入站 W3C traceparent，若成功则：
         //   1. 创建 `wire.recv` span，把 traceparent 字符串与解析出的 trace-id/span-id
         //      记录为 span field，便于日志检索与 OTLP 桥接；
-        //   2. 通过 `current_trace_scope` 把入站 TraceContext 压入 thread-local，
-        //      使本 span 内（同步代码路径）调用的 `WireEnvelope::wrap()` 能生成
-        //      child traceparent（继承 trace-id、生成新 span-id），实现多跳链路
-        //      trace-id 延续。
+        //   2. 通过 `scope_inbound_trace` 把入站 TraceContext 挂到本 task 的
+        //      task-local，使分发路径内调用的 `WireEnvelope::wrap()` 能生成
+        //      child traceparent（继承 trace-id、生成新 span-id），实现多跳
+        //      链路 trace-id 延续。task-local 随任务绑定线程迁移，无
+        //      thread-local 版本的跨线程覆写/丢失问题。
         //
         // 失败时（旧版本节点、不支持 trace 传播或解析错误）创建独立 span，
         // thread-local 保持空，wrap() 退化为生成 root trace。
@@ -144,39 +154,41 @@ impl NetworkEventRouter {
         }
         // 不使用 `span.enter()`：其 guard 若跨 await 持有，await 期间同一线程上
         // 轮询的其他 task 会被错误地归入本 span。改用 `Instrument`：span 只在
-        // 分发 future 轮询期间生效，await 挂起时自动退出。
-        self.dispatch_topic(&topic, decoded, payload, parsed_ctx)
-            .instrument(span)
-            .await;
+        // 分发 future 轮询期间生效，await 挂起时自动退出。入站 trace 同理经
+        // `scope_inbound_trace` 以 task-local 作用域包裹分发 future。
+        match parsed_ctx {
+            Some(ctx) => {
+                crate::common::wire::scope_inbound_trace(
+                    Some(ctx.clone()),
+                    self.dispatch_topic(&topic, decoded, payload),
+                )
+                .instrument(span)
+                .await;
+            }
+            None => {
+                self.dispatch_topic(&topic, decoded, payload)
+                    .instrument(span)
+                    .await;
+            }
+        }
     }
 
     /// 按话题分类分发已解码的 wire message。
     ///
-    /// 在调用方 `wire.recv` span 的 `Instrument` 作用域内执行；`parsed_ctx`
-    /// 在此同步压入 thread-local（guard 生命周期等同本 future），
-    /// 使分发路径中的同步 `WireEnvelope::wrap()` 调用延续入站 trace。
+    /// 在调用方 `wire.recv` span 的 `Instrument` 作用域内执行；入站
+    /// `parsed_ctx` 由调用方经 `scope_inbound_trace` 挂到本 task 的
+    /// task-local，使分发路径中的 `WireEnvelope::wrap()` 调用延续入站 trace。
     async fn dispatch_topic(
         &self,
         topic: &Topic,
         decoded: Option<(WireMessage, Option<String>)>,
         payload: &[u8],
-        parsed_ctx: Option<crate::common::wire::TraceContext>,
     ) {
-        let _scope = parsed_ctx.map(crate::common::wire::current_trace_scope);
+        // 入站 ctx 已由调用方经 `scope_inbound_trace` 挂到本 task 的
+        // task-local；此处不再自设 scope（thread-local 版本的 guard 跨 await
+        // 会在 work stealing 下写错线程，已被移除）。
 
         match topic.classify() {
-            crate::common::TopicRoute::Task(_) => {
-                if let Some((WireMessage::TaskDispatch(task), _)) = decoded {
-                    // task 已按值 move 出消息，无需克隆整份 payload 入队；
-                    // 先留下标识再交出所有权——入队失败即任务被丢弃，必须以
-                    // error 级别留下任务标识，否则任务在日志中完全消失（提交方
-                    // 只能观察到永久等待）。
-                    tracing::debug!(task_id = %task.id.as_str(), "enqueuing gossip-dispatched task");
-                    if let Err(e) = self.scheduler.enqueue(task).await {
-                        tracing::error!(error = %e, "scheduler rejected task dispatch; task dropped");
-                    }
-                }
-            }
             crate::common::TopicRoute::Heartbeat => {
                 if let Some((WireMessage::NodeHeartbeat(hb), _)) = decoded {
                     match &self.failover {
@@ -200,35 +212,17 @@ impl NetworkEventRouter {
                     );
                 }
             }
-            crate::common::TopicRoute::Failover => {
-                match decoded {
-                    Some((WireMessage::SignedOrchestratorClaim(signed), _)) => {
-                        match &self.failover {
-                            Some(failover) => failover.handle_signed_claim(&signed).await,
-                            None => tracing::warn!(
-                                claim_node = %signed.claim.node_id.0,
-                                workflow_id = %signed.claim.workflow_id.as_str(),
-                                "no failover manager configured; dropping inbound claim"
-                            ),
-                        }
-                    }
-                    Some((WireMessage::OrchestratorClaim(claim), _)) => {
-                        match &self.failover {
-                            Some(failover) => {
-                                // 控制面直连：更新本地租约表，非本节点 claim 时移除
-                                // 本地 active 状态，构成双主防护。
-                                failover.handle_claim(&claim).await;
-                            }
-                            None => tracing::warn!(
-                                claim_node = %claim.node_id.0,
-                                workflow_id = %claim.workflow_id.as_str(),
-                                "no failover manager configured; dropping inbound claim"
-                            ),
-                        }
-                    }
-                    _ => tracing::warn!("failover topic but failed to unwrap claim envelope"),
-                }
-            }
+            crate::common::TopicRoute::Failover => match decoded {
+                Some((WireMessage::SignedOrchestratorClaim(signed), _)) => match &self.failover {
+                    Some(failover) => failover.handle_signed_claim(&signed).await,
+                    None => tracing::warn!(
+                        claim_node = %signed.claim.node_id.0,
+                        workflow_id = %signed.claim.workflow_id.as_str(),
+                        "no failover manager configured; dropping inbound claim"
+                    ),
+                },
+                _ => tracing::warn!("failover topic but failed to unwrap claim envelope"),
+            },
             crate::common::TopicRoute::Heads => {
                 if let Some((WireMessage::HeadsExchange(exchange), _)) = decoded {
                     // 控制面直连：workflow 发现 / adopt / 按需请求全量状态。
@@ -270,24 +264,15 @@ impl NetworkEventRouter {
                         workflow_id = %msg.workflow_id,
                         "received remote cancel broadcast"
                     );
-                    {
-                        let flags = self.cancel_flags.lock();
-                        if let Some(flag) = flags.get(msg.task_id.as_str()) {
-                            flag.store(true, std::sync::atomic::Ordering::Release);
-                        }
-                    }
-                    {
-                        let mut cancelled_tasks = self.cancelled_tasks.lock();
-                        // 仅在新插入时增加计数；已存在的条目为重复取消，不重复计数。
-                        // 口径与本地 cancel_task 一致：确认的取消（此处 = 新登记）。
-                        if cancelled_tasks
-                            .insert(msg.task_id.to_string(), Instant::now())
-                            .is_none()
-                        {
-                            crate::metrics::inc_cancelled_tasks_pending();
-                            crate::metrics::inc_tasks_cancelled();
-                        }
-                    }
+                    // 与本地 `Worker::cancel_task` 共用 `apply_cancel_request`：
+                    // 两口径（flag 置位 / 派发前登记）由同一实现保证永不漂移。
+                    // 取消的终态结算由各执行路径统一承担，此处只做登记。
+                    super::apply_cancel_request(
+                        &self.cancel_flags,
+                        &self.cancelled_tasks,
+                        msg.task_id.as_str(),
+                        0,
+                    );
                     // 请求腿到此为止：取消的**终态结算**由各执行路径统一承担——
                     // 在途任务经 cancel_flag 协作检查点走 publish_task_completion
                     //（远端直连回传 origin / 本地 correctness 通道），排队任务经
@@ -400,10 +385,49 @@ impl NetworkEventRouter {
 
     /// 将远程 TaskResult 路由到本地 WorkflowActor。
     ///
-    /// 统一经 `ON_TASK_RESULT` 单入口回灌：失败语义（FailureScope）与
-    /// attempt fencing 与失败语义均由 `WorkflowActor::on_task_result` 裁决，
-    /// 本路径不做 scope 决策。返回 `true` 表示已成功提交给 WorkflowActor（不保证
-    /// workflow 状态更新成功）。
+    /// 统一经 `ON_TASK_RESULT` 单入口回灌：失败语义（`FailureStrategy`）与
+    /// attempt fencing 均由 `WorkflowActor::on_task_result` 裁决，本路径不做
+    /// scope 决策。返回值驱动执行节点的重投策略：
+    /// - `false`：暂时性失败（actor 不可达 / 调用超时）——执行节点按既有
+    ///   背压路径重投；
+    /// - `true`：结果已被确定性受理（入账 / 裁决 / 迟到重复丢弃 / 业务拒绝）。
+    ///   actor 业务 error envelope（如工作流已删除）是确定性答复，重投只会
+    ///   原样再被拒，故同样返回 `true` 终止重投。
+    ///
+    /// 结果方向完整性归一化：Completed 载荷在配置密钥时验签剥 MAC，失败
+    /// 转 Failed（origin 绝不把未验证字节交给 Python 反序列化）。
+    fn settle_outcome_integrity(
+        &self,
+        task_id: &TaskId,
+        attempt: u32,
+        outcome: WireTaskOutcome,
+    ) -> TaskResultOutcome {
+        match outcome {
+            WireTaskOutcome::Completed(result_payload) => {
+                if self.signing_key.is_empty() {
+                    TaskResultOutcome::Completed(result_payload)
+                } else {
+                    match crate::common::payload::verify(&self.signing_key, result_payload) {
+                        Ok(inner) => TaskResultOutcome::Completed(inner),
+                        Err(e) => {
+                            tracing::warn!(
+                                task_id = %task_id.as_str(),
+                                attempt,
+                                error = %e,
+                                "rejecting result with invalid MAC; settling as failed"
+                            );
+                            TaskResultOutcome::Failed(format!(
+                                "result MAC verification failed: {e}"
+                            ))
+                        }
+                    }
+                }
+            }
+            WireTaskOutcome::Failed(error) => TaskResultOutcome::Failed(error),
+            WireTaskOutcome::Cancelled => TaskResultOutcome::Cancelled,
+        }
+    }
+
     pub(super) async fn handle_task_result(
         &self,
         workflow_id: WorkflowId,
@@ -418,22 +442,37 @@ impl NetworkEventRouter {
             // 也不得移除新 attempt 的在途登记。执行节点崩溃转移会自行推进 attempt，
             // 那种「比登记更新」的结果是当前有效结果，必须接受。
             if let Some(failover) = self.failover.as_ref() {
-                if failover
-                    .take_outbound_if_not_stale(task_id.as_str(), attempt)
-                    .is_none()
-                {
+                let taken = failover.take_outbound_if_not_stale(task_id.as_str(), attempt);
+                if taken.is_none() {
+                    // None 有两种含义，必须区分处置：
+                    // - 登记存在但 attempt 更新（真陈旧）→ 丢弃并确认，当前
+                    //   attempt 的在途登记保留；
+                    // - 登记根本不存在（转发撕裂/重复投递的残余副本）→ 丢弃
+                    //   会让任务永久悬空（无重投触发、无终态发布、句柄等到
+                    //   调用方超时）。缺失时接受并发布——它可能是唯一结果
+                    //   副本；句柄已不存在的场景由
+                    //   `_report_result_without_handle` 兜底。
+                    if failover.outbound_attempt(task_id.as_str()).is_some() {
+                        tracing::warn!(
+                            task_id = %task_id.as_str(),
+                            attempt,
+                            worker = %worker_node.as_str(),
+                            "rejecting stale standalone task result"
+                        );
+                        // 旧 attempt 已作废：确认收到以停止 executor 重试，
+                        // 同时保留当前 attempt 的在途登记（不在此清除）。
+                        return true;
+                    }
                     tracing::warn!(
                         task_id = %task_id.as_str(),
                         attempt,
                         worker = %worker_node.as_str(),
-                        "rejecting stale standalone task result"
+                        "no in-flight registration for standalone result; accepting as the only copy"
                     );
-                    // 旧 attempt 已作废：确认收到以停止 executor 重试，
-                    // 同时保留当前 attempt 的在途登记（不在此清除）。
-                    return true;
                 }
             }
-            self.publish_remote_completion(
+            let outcome = self.settle_outcome_integrity(&task_id, attempt, outcome);
+            self.publish_completion(
                 &workflow_id,
                 &task_id,
                 &task_name,
@@ -463,11 +502,12 @@ impl NetworkEventRouter {
 
         let Some(ref actor_system) = self.actor_system else {
             tracing::debug!("no actor system; publishing remote task result to result feed");
-            self.publish_remote_completion(
+            let settled = self.settle_outcome_integrity(&task_id, attempt, outcome);
+            self.publish_completion(
                 &workflow_id,
                 &task_id,
                 &task_name,
-                &outcome,
+                &settled,
                 &worker_node,
                 attempt,
             )
@@ -476,11 +516,12 @@ impl NetworkEventRouter {
         };
         let Some(ref workflow_actor_id) = self.workflow_actor_id else {
             tracing::debug!("no workflow actor; publishing remote task result to result feed");
-            self.publish_remote_completion(
+            let settled = self.settle_outcome_integrity(&task_id, attempt, outcome);
+            self.publish_completion(
                 &workflow_id,
                 &task_id,
                 &task_name,
-                &outcome,
+                &settled,
                 &worker_node,
                 attempt,
             )
@@ -488,160 +529,125 @@ impl NetworkEventRouter {
             return true;
         };
 
-        let outcome_wire = outcome.clone();
-        let outcome = match outcome {
-            WireTaskOutcome::Completed(result_payload) => {
-                TaskResultOutcome::Completed(result_payload)
-            }
-            WireTaskOutcome::Failed(error) => TaskResultOutcome::Failed(error),
-            WireTaskOutcome::Cancelled => TaskResultOutcome::Cancelled,
-        };
-        let payload = match encode(&(
-            workflow_id.clone(),
-            task_id.clone(),
-            outcome,
-            Some(attempt),
+        let outcome = self.settle_outcome_integrity(&task_id, attempt, outcome);
+        // 回灌与本地发布共用同一份已验签结果；不复制大结果载荷。
+        let is_failure = matches!(&outcome, TaskResultOutcome::Failed(_));
+        // 结果回灌共享核心（encode → actor call 含传输重试 → 裁决解码）。
+        let verdict = ingest_task_result_verdict(
+            actor_system,
+            workflow_actor_id,
+            &workflow_id,
+            &task_id,
+            &outcome,
+            attempt,
             ResultSource::Remote,
-        )) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!("failed to encode ON_TASK_RESULT message: {}", e);
-                return false;
-            }
-        };
-        let call_result = actor_system
-            .call(
-                workflow_actor_id,
-                crate::runtime::workflow::workflow_methods::ON_TASK_RESULT,
-                payload,
-            )
-            .await;
+        )
+        .await;
 
-        match call_result {
-            Ok(result) => {
-                if let Some(error) = result.error {
-                    tracing::error!(
-                        workflow_id = %workflow_id.as_str(),
-                        task_id = %task_id.as_str(),
-                        error = %error,
-                        "workflow actor rejected task result"
-                    );
-                    return false;
-                }
-                // 结果已被编排入口接受：现在才清除在途登记。若 actor 调用
-                // 失败（下方 Err 分支），登记保留，执行节点失联时仍可结算。
+        match verdict {
+            // 传输级失败（actor 不可达 / 超时，共享核心已重试 3 次）：在途登记
+            // 保留，返回 false 让执行节点按既有背压路径重投。
+            Err(e) => {
+                tracing::error!(
+                    workflow_id = %workflow_id.as_str(),
+                    task_id = %task_id.as_str(),
+                    error = %e,
+                    "failed to deliver task result to workflow actor"
+                );
+                false
+            }
+            Ok(verdict) => {
+                // 编排入口已确定性受理（含 actor 业务拒绝与裁决丢失）：清除
+                // 在途登记。actor 明确报错（如 NotFound / 工作流已删除）是
+                // 确定性拒绝，重投只会原样再被拒——与暂时性失败（返回 false
+                // 重投）不同，此处返回 true 停止执行节点重投。
                 if let Some(failover) = self.failover.as_ref() {
                     failover.take_outbound_if_not_stale(task_id.as_str(), attempt);
                 }
-                // 三态裁决：orchestrator 判定重试时随响应返回重派发任务，由
-                // 本节点调度器延迟入队（远端执行的 flow 任务其编排者在本节点）；
-                // 终局结果发布到 correctness 通道，使提交方 `AsyncResult` 解析（远端
-                // 执行路径若无事件，flow 句柄无法跨节点解析）。结果回灌是
-                // at-least-once：Failed 的 `Ignored` / `Settled` 是迟到重复或
-                // 过期代数，不得发布（否则提交方句柄在重试在途时被错误置为
-                // 失败）；Completed / Cancelled 的 `Settled` 仍须发布——事件
-                // 发布是远端结果抵达提交方的唯一通道。
-                let verdict: Option<crate::runtime::workflow::actor::TaskResultVerdict> =
-                    if result.payload.is_empty() {
-                        tracing::warn!(
-                            workflow_id = %workflow_id.as_str(),
-                            task_id = %task_id.as_str(),
-                            "empty ON_TASK_RESULT response payload; treating verdict as ignored"
-                        );
-                        None
-                    } else {
-                        decode(&result.payload).ok()
-                    };
-                let is_failure = matches!(outcome_wire, WireTaskOutcome::Failed(_));
                 match verdict {
-                    Some(crate::runtime::workflow::actor::TaskResultVerdict::Retry(
-                        task,
-                        delay_ms,
-                    )) => {
+                    Some(crate::runtime::workflow::FailureOutcome::Retry(task, delay_ms)) => {
+                        // orchestrator 判定重试：随响应返回重派发任务，由本节点
+                        // 调度器延迟入队（远端执行的 flow 任务其编排者在本节点）。
                         let scheduler = self.scheduler.clone();
+                        let result_feed = self.result_feed.clone();
                         tokio::spawn(async move {
-                            if delay_ms > 0 {
-                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
-                                    .await;
-                            }
-                            const MAX_ENQUEUE_ATTEMPTS: usize = 3;
-                            let mut backoff = std::time::Duration::from_millis(100);
-                            for attempt in 1..=MAX_ENQUEUE_ATTEMPTS {
-                                match scheduler.enqueue((*task).clone()).await {
-                                    Ok(()) => return,
-                                    Err(e) if attempt < MAX_ENQUEUE_ATTEMPTS => {
-                                        tracing::warn!(
-                                            attempt,
-                                            error = %e,
-                                            "failed to enqueue orchestrator-driven retry task; retrying"
-                                        );
-                                        tokio::time::sleep(backoff).await;
-                                        backoff = backoff.saturating_mul(2);
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(
-                                            attempt,
-                                            error = %e,
-                                            "failed to enqueue orchestrator-driven retry task after retries; workflow may stall"
-                                        );
-                                        return;
-                                    }
-                                }
-                            }
+                            enqueue_with_retry(
+                                scheduler,
+                                vec![*task],
+                                std::time::Duration::from_millis(delay_ms),
+                                "orchestrator-driven retry task (remote result)",
+                                &result_feed,
+                            )
+                            .await;
                         });
                     }
-                    Some(crate::runtime::workflow::actor::TaskResultVerdict::FinalFailure) => {
-                        self.publish_remote_completion(
+                    Some(crate::runtime::workflow::FailureOutcome::Final) => {
+                        // 终局结果发布到 correctness 通道，使提交方 `AsyncResult`
+                        // 解析（远端执行路径若无事件，flow 句柄无法跨节点解析）。
+                        self.publish_completion(
                             &workflow_id,
                             &task_id,
                             &task_name,
-                            &outcome_wire,
+                            &outcome,
                             &worker_node,
                             attempt,
                         )
                         .await;
                     }
-                    Some(crate::runtime::workflow::actor::TaskResultVerdict::Settled) => {
+                    Some(crate::runtime::workflow::FailureOutcome::Settled) => {
                         // 失败被守卫丢弃（过期代数 / 淘汰工作流）→ 不发布；
                         // 完成 / 取消入账 → 事件发布是提交方解析的唯一通道。
                         if !is_failure {
-                            self.publish_remote_completion(
+                            self.publish_completion(
                                 &workflow_id,
                                 &task_id,
                                 &task_name,
-                                &outcome_wire,
+                                &outcome,
                                 &worker_node,
                                 attempt,
                             )
                             .await;
                         }
                     }
-                    // 迟到重复失败（重试在途 / 已终态）或裁决解码失败：
-                    // 不发布终态——重投仍可能到达，真实终态随后会来。
-                    other => {
+                    Some(crate::runtime::workflow::FailureOutcome::Superseded) => {
+                        // 本代结果被 fencing 拒绝：新代结果仍在途，任何终态
+                        // 发布（成功或失败）都会让提交方拿到陈旧结论。
                         tracing::debug!(
                             workflow_id = %workflow_id.as_str(),
                             task_id = %task_id.as_str(),
-                            verdict = ?other.map(|v| match v {
-                                crate::runtime::workflow::actor::TaskResultVerdict::Retry(..) => "retry",
-                                crate::runtime::workflow::actor::TaskResultVerdict::FinalFailure => "final",
-                                crate::runtime::workflow::actor::TaskResultVerdict::Settled => "settled",
-                                crate::runtime::workflow::actor::TaskResultVerdict::Ignored => "ignored",
-                            }),
-                            "ignored duplicate failure report; not publishing terminal event"
+                            outcome = ?outcome,
+                            "superseded result report ignored; newer attempt still in flight"
                         );
+                    }
+                    // 迟到重复失败（重试在途 / 已终态）：不发布终态——重投仍
+                    // 可能到达，真实终态随后会来。
+                    Some(crate::runtime::workflow::FailureOutcome::Ignored) => {
+                        tracing::debug!(
+                            workflow_id = %workflow_id.as_str(),
+                            task_id = %task_id.as_str(),
+                            outcome = ?outcome,
+                            "ignored duplicate result report; not publishing terminal event"
+                        );
+                    }
+                    // 裁决丢失（空载荷 / 解码失败）或 actor 确定性拒绝：按
+                    // outcome 降级。Completed / Cancelled 仍须发布——事件是
+                    // 远端结果抵达提交方的唯一通道，终态守卫吸收重复；Failed
+                    // 按忽略处理，不发布（真实终态经后续结果帧到达）。
+                    None => {
+                        if !is_failure {
+                            self.publish_completion(
+                                &workflow_id,
+                                &task_id,
+                                &task_name,
+                                &outcome,
+                                &worker_node,
+                                attempt,
+                            )
+                            .await;
+                        }
                     }
                 }
                 true
-            }
-            Err(e) => {
-                tracing::error!(
-                    workflow_id = %workflow_id.as_str(),
-                    task_id = %task_id.as_str(),
-                    error = %e,
-                    "failed to dispatch task result to workflow actor"
-                );
-                false
             }
         }
     }
@@ -650,17 +656,19 @@ impl NetworkEventRouter {
     ///
     /// 当本地无 `WorkflowActor`（如 Python `@task` 无工作流）时，
     /// 远程任务结果通过事件总线投递给 Python 层订阅者。
-    async fn publish_remote_completion(
+    /// 把已过完整性结算（verify→剥 MAC / 转 Failed）的 outcome 投递到
+    /// result_feed（无 actor 的结果泵路径）。
+    async fn publish_completion(
         &self,
         workflow_id: &WorkflowId,
         task_id: &TaskId,
         task_name: &str,
-        outcome: &WireTaskOutcome,
+        outcome: &TaskResultOutcome,
         worker_node: &NodeId,
         attempt: u32,
     ) {
         let completion = match outcome {
-            WireTaskOutcome::Completed(result) => TaskCompletion::Completed {
+            TaskResultOutcome::Completed(result) => TaskCompletion::Completed {
                 workflow_id: workflow_id.clone(),
                 task_id: task_id.clone(),
                 task_name: task_name.to_string(),
@@ -668,7 +676,7 @@ impl NetworkEventRouter {
                 target_node: Some(worker_node.clone()),
                 attempt,
             },
-            WireTaskOutcome::Failed(error) => TaskCompletion::Failed {
+            TaskResultOutcome::Failed(error) => TaskCompletion::Failed {
                 workflow_id: workflow_id.clone(),
                 task_id: task_id.clone(),
                 task_name: task_name.to_string(),
@@ -676,7 +684,7 @@ impl NetworkEventRouter {
                 target_node: Some(worker_node.clone()),
                 attempt,
             },
-            WireTaskOutcome::Cancelled => TaskCompletion::Cancelled {
+            TaskResultOutcome::Cancelled => TaskCompletion::Cancelled {
                 workflow_id: workflow_id.clone(),
                 task_id: task_id.clone(),
                 task_name: task_name.to_string(),
@@ -684,12 +692,8 @@ impl NetworkEventRouter {
                 attempt,
             },
         };
-        let lifecycle_event = match completion {
-            TaskCompletion::Failed { .. } => TaskLifecycleEvent::TaskFailed(completion),
-            TaskCompletion::Cancelled { .. } => TaskLifecycleEvent::TaskCancelled(completion),
-            TaskCompletion::Completed { .. } => TaskLifecycleEvent::TaskCompleted(completion),
-        };
-        self.result_feed.send(lifecycle_event);
+        self.result_feed
+            .send(TaskLifecycleEvent::terminal_from_completion(completion));
     }
 }
 

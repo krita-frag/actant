@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+import actant._internal.runtime
 from actant import Runtime, flow, host_flows
 from actant._internal.flow import (
     _FlowState,
@@ -63,7 +64,7 @@ class TestSettleFlowFailure:
     """业务异常 → Failed；协程取消 → Cancelled，不能混为一谈。"""
 
     def test_business_exception_marks_failed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(_FLOW_MODULE, "get_current_runtime", lambda: None)
+        monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: None)
         rt = _SettleRuntime()
         state = _FlowState("wf-fail")
         state.workflow_created = True
@@ -76,7 +77,7 @@ class TestSettleFlowFailure:
     def test_cancelled_error_marks_cancelled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import asyncio
 
-        monkeypatch.setattr(_FLOW_MODULE, "get_current_runtime", lambda: None)
+        monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: None)
         rt = _SettleRuntime()
         state = _FlowState("wf-cancel")
         state.workflow_created = True
@@ -119,7 +120,7 @@ class TestFlowRegistry:
         assert definition.func.__name__ == "pipeline"
 
     def test_host_flows_requires_runtime(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(_FLOW_MODULE, "get_current_runtime", lambda: None)
+        monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: None)
         with pytest.raises(InvalidStateError):
             host_flows()
 
@@ -198,7 +199,8 @@ def test_emit_terminal_cancelled_publishes_cancelled_kind(monkeypatch) -> None:
     import actant._internal.flow as flow_mod
 
     events = []
-    monkeypatch.setattr(flow_mod, "emit", lambda _cap, ev: events.append(ev))
+    # emit 经 _emit_capability_event 从 actant.effects 取用，替身打在真实缝上。
+    monkeypatch.setattr("actant.effects.emit", lambda _cap, ev: events.append(ev))
 
     assert flow_mod._emit_terminal("wf-cancel-kind", {"error": "boom"}, "cancelled")
     assert [e.kind for e in events] == ["cancelled"]

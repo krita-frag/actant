@@ -68,7 +68,6 @@ with TestCluster("demo", seed=7) as cluster:
 | --- | --- | --- |
 | `in-process` | 无 | 功能/一致性测试，快、易调试 |
 | `process` | 独立进程组 | 真实 SIGSTOP/SIGKILL、独立环境、硬超时 |
-| `container` | 容器 | 需要容器边界的重场景（需 Docker） |
 
 测试声明的隔离等级、网络保真度与故障类型由 `BackendCapabilities` 协商。
 能力不足时抛 `CapabilityError`，不会静默降级。
@@ -95,8 +94,6 @@ with TestCluster("demo", seed=7) as cluster:
 | --- | --- | --- | --- | --- |
 | `dev` | `none` | `semantic` | HLC | 否 |
 | `ci` | `process` | `semantic` | HLC | 否 |
-| `staging` | `container` | `proxy` | REAL | 是 |
-| `prod_like` | `netns` | `kernel` | REAL | 是 |
 
 `TestCluster(profile="ci")` 会在启动时校验后端能力；`strict_profile=False`
 可关闭硬校验（仅建议用于排查）。
@@ -181,24 +178,6 @@ assert_no_duplicate_execution(trace)
 丢包 → 概率性短暂分区。`duplicate` 与 `bandwidth_kbps` 无法在控制面表达，
 构造时直接抛 `NetemUnsupported`。
 
-### TcNetemFabric（Linux）
-
-```python
-from act_ext_testkit import NetworkProfile, TcNetemFabric
-
-fabric = TcNetemFabric(
-    {"worker-0": "eth0", "worker-1": "eth0"},
-    peer_ips={"worker-0": "10.0.0.2", "worker-1": "10.0.0.3"},
-)
-fabric.apply(NetworkProfile(latency_ms=80, jitter_ms=10, loss=0.05))
-fabric.partition("worker-0", "worker-1")
-fabric.heal("worker-0", "worker-1")
-fabric.clear()
-```
-
-需要 root（或 `CAP_NET_ADMIN`）、`tc` 与 `iptables`。没有独立网络命名空间时，
-对共享接口执行 `tc` 会影响所有节点，应配合 netns 使用。
-
 ### DnctlFabric（macOS）
 
 ```python
@@ -277,7 +256,7 @@ Fixtures：
 | `--testkit-seed` | 随机种子（默认读 `ACTANT_TEST_SEED` 或 `0`） |
 | `--testkit-backend` | 节点后端名称（默认 `actant`） |
 | `--testkit-app` | 从 `module:factory` 加载外部后端 |
-| `--testkit-profile` | `dev` / `ci` / `staging` / `prod_like` |
+| `--testkit-profile` | `dev` / `ci` |
 | `--testkit-require` | 追加场景最低要求，如 `isolation=process` |
 | `--testkit-artifacts` | 失败现场输出目录 |
 | `--testkit-keep-sandbox` | 失败时保留沙箱目录 |

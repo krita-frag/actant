@@ -5,6 +5,8 @@ from typing import Any, final
 
 def get_version() -> str: ...
 def metrics_text() -> str: ...
+def _record_capability_invocation(capability: str, effect: str) -> None: ...
+def _record_capability_invocations(entries: list[tuple[str, str]]) -> None: ...
 def _ensure_identity(data_dir: str) -> str: ...
 def _identity_peer_id(data_dir: str) -> str | None: ...
 
@@ -37,8 +39,6 @@ class WorkflowCancelledError(ActantError): ...
 class FlowReplayError(ActantError): ...
 
 @final
-
-@final
 class _RetryPolicy:
     def __new__(
         cls,
@@ -55,7 +55,6 @@ class _RetryPolicy:
     def backoff_multiplier(self) -> float: ...
     @property
     def max_delay_ms(self) -> int: ...
-    def to_bytes(self) -> bytes: ...
 
 @final
 class _NetworkConfig:
@@ -78,7 +77,6 @@ class _NetworkConfig:
         cls,
         preset: str | None = None,
         bootstrap_nodes: list[str] | None = None,
-        hlc_max_drift_ms: int = 500,
         max_pending_direct_requests: int = 1024,
         gossip_bootstrap_peers: list[str] | None = None,
         max_message_size: int = 16777216,
@@ -95,8 +93,6 @@ class _NetworkConfig:
     def preset(self) -> str: ...
     @property
     def bootstrap_nodes(self) -> list[str]: ...
-    @property
-    def hlc_max_drift_ms(self) -> int: ...
     @property
     def max_pending_direct_requests(self) -> int: ...
     @property
@@ -115,7 +111,10 @@ class _NetworkConfig:
     def event_channel_capacity(self) -> int: ...
     @property
     def dns_origin_domain(self) -> str:
-        """自定义 DNS 起源域，仅当 ``preset = "dns"`` 时生效；空 = n0 默认 ``iroh.link``。"""
+        """自定义 DNS 起源域，仅当 ``preset = "dns"`` 时生效；空 = n0 默认 ``iroh.link``。
+
+        非空时不再向 n0 Pkarr 发布，自建 DNS 的 TXT 记录须由运维侧维护。
+        """
     @property
     def relay_endpoints(self) -> list[str]:
         """自定义 relay 集群 URL 列表；非空时覆盖 preset 自带的 relay 配置。"""
@@ -161,8 +160,8 @@ class _StoreConfig:
     """本地持久化配置（LMDB）。
 
     ``map_size`` 是 mmap 虚拟地址上限，不预分配磁盘；``sync_mode`` 取
-    ``"sync"`` / ``"group_commit"`` / ``"no_sync"``，``flush_interval_ms``
-    仅在 ``"group_commit"`` 下生效。
+    ``"sync"``（提交即 fsync，默认）或 ``"no_sync"``（跳过 fsync，依赖
+    OS page cache 刷盘）。
     """
 
     def __new__(
@@ -171,7 +170,6 @@ class _StoreConfig:
         map_size: int | None = None,
         max_dbs: int | None = None,
         sync_mode: str | None = None,
-        flush_interval_ms: int | None = None,
     ) -> _StoreConfig: ...
     @property
     def data_dir(self) -> str | None: ...
@@ -181,8 +179,6 @@ class _StoreConfig:
     def max_dbs(self) -> int: ...
     @property
     def sync_mode(self) -> str: ...
-    @property
-    def flush_interval_ms(self) -> int: ...
 
 @final
 class _ActantConfig:
@@ -328,7 +324,6 @@ class _DagNode:
     `task_id` 是节点在 DAG 中的唯一标识（对应 Orchestrator 侧 TaskId），
     flow 路径下由提交序号确定性生成（重放身份）；`name` 为人类可读名称。
     `priority` 为有符号整数；语义由 Python 层定义。
-    `metadata` 为不透明 key-value 映射，Rust 透传不解释。
     `tags`/`quota` 为放置诉求，随节点派发为 `TaskDefinition` 的对应字段。
     """
     task_id: str
@@ -337,7 +332,6 @@ class _DagNode:
     retry: _RetryPolicy | None
     timeout_ms: int | None
     priority: int | None
-    metadata: dict[str, str] | None
     tags: list[str]
     quota: str | None
 
@@ -359,9 +353,8 @@ class _TaskDef:
     `target_node`/`target_endpoint_addr` 由 Python 路由器填写；
     为 `None` 表示本地执行或尚未路由。
 
-    `timeout_ms`/`retry_policy` 必须在路由过程中保留，否则重试任务会
-    错误地使用 worker 全局默认值（如默认 30s 超时、无重试），
-    导致超时任务被误判为成功完成。
+    `timeout_ms` 必须在路由过程中保留，否则重试任务会使用 worker 全局默认值。
+    独立任务的重试由 payload 头部 `retries` 驱动，构造器不接收 RetryPolicy。
     """
     task_id: str
     name: str
@@ -376,9 +369,6 @@ class _TaskDef:
     # `pinned_target` 由 Rust 侧按构造时的 `target_node` 推断：Python 传入
     # 非空 target_node 即视为 `submit_to` 的持久指定，路由层不会覆盖。
     pinned_target: bool
-    # 注意：Rust 侧 `_TaskDef.retry_policy` 没有 `#[pyo3(get)]`（与 `timeout_ms`
-    # 不同），故此处**不声明**该属性——按存根访问会 AttributeError。
-    # 需要读节点重试策略请用 `Runtime.get_dag()` 的 `nodes[*].retry_policy`。
 
     def __new__(
         cls,
@@ -392,22 +382,19 @@ class _TaskDef:
         tags: list[str] | None = None,
         quota: str | None = None,
         priority: int | None = None,
-        retry_policy: _RetryPolicy | None = None,
     ) -> _TaskDef: ...
 
 @final
 class _CapabilityRuntime:
-    """Rust `capability::Runtime` 的 PyO3 包装。
+    """Rust 数据面 `Store` 执行器的 PyO3 包装。
 
-    Python `Runtime` 在内部延迟创建此对象，用于执行 Rust 内置 capability
-    handler。普通用户直接使用 `actant.Runtime()` 即可。
+    Python `Runtime` 在内部延迟创建此对象；Python handler 链未覆盖 `Store`
+    时，`perform("Store", ...)` 落入 Rust 直接读写本节点 LMDB。普通用户直接
+    使用 `actant.Runtime()` 即可。
     """
 
     def __new__(cls) -> _CapabilityRuntime: ...
-    def builtin_capabilities(self) -> list[tuple[str, str]]: ...
-    def registered_capabilities(self) -> list[str]: ...
     def perform(self, name: str, request: Any) -> Any: ...
-    def emit(self, name: str, request: Any) -> None: ...
     def perform_async(self, name: str, request: Any) -> Any: ...
     def perform_batch_async(self, items: list[tuple[str, Any]]) -> Any: ...
 
@@ -470,22 +457,33 @@ class _RuntimeCore:
     ) -> _RuntimeCore: ...
     def capability_runtime(self) -> _CapabilityRuntime: ...
     def serve(self) -> None: ...
-    def shutdown(self, timeout_ms: int = 5000) -> None: ...
+    def shutdown(self) -> None:
+        """停止运行时并触发 Rust 侧优雅关闭（内部 15s 软超时）；重复调用幂等。"""
+        ...
     def node_id(self) -> str: ...
+    def worker_state(self) -> str:
+        """Worker 状态：``healthy`` / ``draining`` / ``stopped``。"""
     def peer_id(self) -> str: ...
     def listen_addresses(self) -> _ListenAddresses: ...
     def storage_stats(self) -> _StoreStats:
         """返回本地存储容量与使用情况快照；启动时已同步上报一次 ``actant.store.*`` 指标。"""
     def backup_to(self, path: str) -> int:
         """在线热备份本地存储到 ``path``，返回备份文件字节数。"""
+    def backup_data_dir(self, dest_dir: str) -> int:
+        """在线备份主 Store 与 orchestrator Store 到目录，返回总字节数。
+
+        ``data_dir/blobs`` 不在范围内；内容寻址目录需停机后做文件系统快照。
+        """
     def dial(self, addr: str) -> None: ...
     def add_gossip_peer(self, peer_id: str) -> None: ...
     def discover_peers(self) -> list[str]: ...
-    def _test_close_peer(self, target: str) -> None: ...
-    def _test_reopen_peer(self, target: str) -> None: ...
-    def _test_delay_heartbeat(self, ms: int) -> None: ...
-    def _test_inject_hlc_drift(self, ms: int) -> None: ...
-    def cancel_task(self, task_id: str) -> bool: ...
+    def _test_close_peer(self, target: str) -> None:
+        """仅测试构建可用：需 ``test-support`` feature。"""
+    def _test_reopen_peer(self, target: str) -> None:
+        """仅测试构建可用：需 ``test-support`` feature。"""
+    def _test_delay_heartbeat(self, ms: int) -> None:
+        """仅测试构建可用：需 ``test-support`` feature。"""
+    def cancel_task(self, task_id: str, force_after_ms: int = 0) -> bool: ...
     def update_node_state(
         self,
         labels: dict[str, str] | None = None,
@@ -493,8 +491,11 @@ class _RuntimeCore:
         draining: bool | None = None,
     ) -> None:
         """运行时更新节点状态（标签 / 配额容量 / draining）。"""
-    def set_max_concurrent_tasks(self, new_max: int) -> None: ...
+    def set_max_concurrent_tasks(self, new_max: int) -> bool:
+        """扩容返回 ``True``；缩容（``new_max <= 当前值``）不支持，返回 ``False``。"""
     def max_concurrent_tasks(self) -> int: ...
+    def is_draining(self) -> bool:
+        """本节点是否处于 soft-drain（不再接收本地路由，在途任务继续完成）。"""
     def broadcast_cancel(self, task_id: str, workflow_id: str) -> None: ...
     def submit_task(self, task: _TaskDef) -> None: ...
     def submit_tasks_batch(self, tasks: list[_TaskDef]) -> None:
@@ -534,7 +535,10 @@ class _RuntimeCore:
         """增量加入单个 DAG 节点（先持久化再派发；重放命中时返回历史状态）。
 
         返回 ``{"created": bool, "state": str | None, "result": bytes | None,
-        "error": str | None}``。
+        "error": str | None}``（``created=False`` 时后三项为历史中的任务状态、
+        结果与失败信息；``created=True`` 时三项均为 ``None``）。节点已存在但定义
+        与本次提交的指纹不一致时抛 ``FlowReplayError``——提交序列的确定性契约被
+        破坏，显式失败而不是继续跑一份混合了两次代码的历史。
         """
     def cancel_workflow(self, workflow_id: str) -> None: ...
     def fail_workflow(self, workflow_id: str, error: str) -> None:
@@ -571,10 +575,13 @@ class _RuntimeCore:
         """递交信号唤醒等待点（信号缓冲：注册前抵达的信号进入缓冲，不丢弃）。
 
         ``payload`` 原样随信号进入工作流历史，``wait_wait_point`` 返回同一份字节；
-        返回唤醒的 payload；``None`` 表示**此刻没有等待点可被唤醒**，信号已入
-        缓冲，将来注册同一 `wait_key` 时立即命中。**未知工作流**抛
-        ``NotFoundError``；**工作流已终态不报错**（递交方重试时会撞上刚跑完的
-        终态，报错就等于"明明送到了却报错"）。
+        返回唤醒的 payload（首次递交胜出）；``None`` 表示**此刻没有等待点可被
+        唤醒**，信号已入缓冲，将来注册同一 `wait_key` 时立即命中。缓冲是**闩锁**：
+        同一 `wait_key` 已有缓冲时重复递交不追加历史、不覆盖，直接返回 ``None``
+        ——「按返回值重试」因此是安全的 no-op。缓冲与等待点快照同批落盘，跨重启
+        存活。**未知工作流**抛 ``NotFoundError``；`wait_key` 为空抛 ``ValueError``；
+        **工作流已终态不报错**（递交方重试时会撞上刚跑完的终态，报错就等于
+        "明明送到了却报错"）。
         """
     def resume_suspended(self, workflow_id: str) -> int:
         """恢复挂起：唤醒该工作流所有等待中的 `suspend` 等待点。
@@ -632,15 +639,14 @@ class _RuntimeCore:
     ) -> dict[str, Any]:
         """上报本地 flow 任务终态结果（Python 事件泵调用）。
 
-        `workflow_id` 为空串表示独立 ``@task``（非编排任务），直接返回空裁决。
-        `state` 为 ``"Completed"`` / ``"Failed"`` / ``"Cancelled"``。
-        `attempt` 是产出该结果的派发代数，必须原样取自 `_TaskCompletion.attempt`
-        （不得自行构造）：编排器据此丢弃被放弃那次执行的迟到结果，代数为
-        ``0`` 而任务已重试过的结果会被当作过期结果拒绝；返回
-        ``{"verdict": str, "delay_ms": int}``——``verdict`` 为 ``"retry"``
-        （orchestrator 已排定重试并按 ``delay_ms`` 重新入队，提交方句柄应继续
-        等待）、``"final"``（终局失败）或 ``"none"``（完成/取消入账、迟到重复
-        失败被忽略或编排未绑定，无裁决动作）。
+        `workflow_id` 为空串表示独立 ``@task``（非编排任务），直接返回无裁决。
+        `attempt` 必须原样取自 `_TaskCompletion.attempt`（不得自行构造）：编排器
+        据此丢弃被放弃那次执行的迟到结果。返回 ``{"verdict", "delay_ms"}``，各
+        裁决对提交方句柄的含义见 `docs/architecture/execution-model.md`
+        「结果回灌与裁决」。
+
+        抛 ``ValueError``（`state` 不是已知终态，fail-fast 避免静默错分）与
+        ``RuntimeError``（Runtime 未启动或 Worker 未初始化）。
         """
     def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None: ...
     def get_workflow_state_summary(self, workflow_id: str) -> dict[str, Any] | None:
@@ -656,8 +662,11 @@ class _RuntimeCore:
 
         与 `get_workflow_state`（**执行**状态）分工：本方法是**结构**。
         返回 ``None``（工作流不存在）或含 ``nodes`` / ``edges`` /
-        ``default_retry_policy`` / ``failure_strategy`` 的 dict。**不含任务
-        payload**（对 Rust 不透明且可能很大）——需要结果查 `get_workflow_state`。
+        ``default_retry_policy`` / ``failure_strategy`` 的 dict；``nodes`` 每项为
+        ``{task_id, name, deps, timeout_ms, priority, retry_policy}``，``edges``
+        每项为 ``{from, to}``。**不含任务 payload**（对 Rust 不透明且可能很大）
+        ——需要结果查 `get_workflow_state`。``default_retry_policy`` 一并暴露，
+        否则节点 ``retry_policy`` 为 ``None`` 时 Python 侧无法还原生效策略。
         """
 
     def get_workflow_history(
@@ -668,7 +677,8 @@ class _RuntimeCore:
         每项 ``{sequence, timestamp_ns, kind, task_id, error, payload}``；``kind``
         / ``task_id`` / ``error`` 供筛选，``payload`` 为不透明字节。`after` 是
         ``(sequence, timestamp_ns)`` 游标（``timestamp_ns`` 为 epoch 纳秒），
-        ``None`` 从头读取。
+        ``None`` 从头读取。无 event_log 或工作流不存在时返回空列表——历史是
+        **可选**的观测面。
         """
 
     def get_workflow_journal(self, workflow_id: str) -> list[dict[str, Any]]:
@@ -677,7 +687,12 @@ class _RuntimeCore:
         每项固定含 ``seq`` / ``timestamp_ns`` / ``kind`` / ``workflow_id`` /
         ``task_id`` / ``wait_key`` / ``error`` / ``payload``，并按事件类型附带
         ``condition``（等待点标签）与 ``invocation``（提交描述 dict / ``None``）。
-        ``kind`` 为小写稳定事件名；``payload`` 是该事件的业务字节。
+        ``kind`` 为小写稳定事件名（如 ``"submitted"`` / ``"task_completed"``）；
+        ``payload`` 是该事件的业务字节。取值集合大于 lifecycle 事件（含
+        ``nodes_sealed`` / ``deadline_set`` / ``started_at`` / ``evicted`` 等编排
+        元事件）：消费方须容忍未知 kind，且 ``evicted`` 可能出现在终态事件之后，
+        末条记录不是稳定的终态事件。无法解码的历史条目以 ``kind="undecodable"``
+        保留位置并带解码错误，不静默跳过。
         """
 
     def get_workflow_invocation(self, workflow_id: str) -> dict[str, Any] | None:
@@ -687,10 +702,6 @@ class _RuntimeCore:
         旧记录或非 flow 提交路径返回 ``None``。``args`` 是上层序列化字节。
         """
 
-    def _record_capability_invocation(self, capability: str, effect: str) -> None: ...
-    def _record_capability_invocations(
-        self, entries: list[tuple[str, str]]
-    ) -> None: ...
     def list_workflows(self, include_archived: bool = False) -> list[str]: ...
     def peers(self) -> list[dict[str, Any]]: ...
     def delete_workflow(self, workflow_id: str) -> None:

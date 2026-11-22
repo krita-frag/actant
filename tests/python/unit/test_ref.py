@@ -14,12 +14,11 @@ from typing import Any
 import cloudpickle
 import pytest
 
-from actant import Runtime, aio
+from actant import Runtime, gather
 from actant._internal.tasks.async_result import AsyncResult, _collect_dep_ids
+from actant._internal.tasks.helpers import RESULT_FLAG_SUCCESS
 from actant._internal.tasks.ref import (
-    REF_INLINE_THRESHOLD,
     Ref,
-    _degrade_large_values,
     _materialize_refs,
     _RefArg,
     _resolve_ref_arg,
@@ -88,8 +87,8 @@ def test_value_store_handler_override() -> None:
 
 
 def _make_ref(rt: Runtime, value: object) -> Ref:
-    """按结果帧约定构造 Ref：blob 内容 = cloudpickle((True, value))。"""
-    frame = cloudpickle.dumps((True, value))
+    """按结果帧约定构造 Ref：blob 内容 = 成功标志 + cloudpickle(value)。"""
+    frame = RESULT_FLAG_SUCCESS + cloudpickle.dumps(value)
     ref_bytes = rt._dispatch_perform(VALUE_STORE, ValueStoreReq(op="store", data=frame))
     return Ref(ref_bytes)
 
@@ -111,17 +110,6 @@ def test_ref_hash_and_node() -> None:
         assert r.hash in repr(r)
 
 
-def test_ref_direct_value_convention() -> None:
-    """unwrap_frame=False（参数直传约定）：loads 即值。"""
-    with Runtime() as rt:
-        payload = cloudpickle.dumps([1, 2, 3])
-        ref_bytes = rt._dispatch_perform(
-            VALUE_STORE, ValueStoreReq(op="store", data=payload)
-        )
-        r = Ref(ref_bytes, unwrap_frame=False)
-        assert r.result() == [1, 2, 3]
-
-
 def test_ref_requires_active_runtime() -> None:
     r = Ref(b"not-a-real-ref")
     with pytest.raises(InvalidStateError):
@@ -131,54 +119,34 @@ def test_ref_requires_active_runtime() -> None:
 
 
 def test_resolve_ref_arg_worker_side() -> None:
-    """worker 侧解哨兵：两种 blob 约定 + 递归容器。"""
-    frame_arg = _RefArg(cloudpickle.dumps((True, "from-frame")), unwrap_frame=True)
-    direct_arg = _RefArg(cloudpickle.dumps({"k": 1}), unwrap_frame=False)
-    resolved = _resolve_ref_arg((frame_arg, {"nested": [direct_arg]}))
+    """worker 侧解哨兵：取结果帧的 payload + 递归容器。"""
+    frame_arg = _RefArg(RESULT_FLAG_SUCCESS + cloudpickle.dumps("from-frame"))
+    nested_arg = _RefArg(RESULT_FLAG_SUCCESS + cloudpickle.dumps({"k": 1}))
+    resolved = _resolve_ref_arg((frame_arg, {"nested": [nested_arg]}))
     assert resolved == ("from-frame", {"nested": [{"k": 1}]})
     # 无哨兵参数原样返回（含元组）。
     assert _resolve_ref_arg((1, ("a",))) == (1, ("a",))
 
 
-def test_degrade_large_values() -> None:
-    """超阈值直传参数落 blob + 哨兵；小参数 / 标量 / 哨兵原样保留。
+def test_ref_result_caches_none(monkeypatch) -> None:
+    """缓存哨兵必须区分「已缓存 None」与「未解析」，避免重复拉取 blob。"""
+    calls: list[bytes] = []
+    frame = RESULT_FLAG_SUCCESS + cloudpickle.dumps(None)
 
-    降级按提交参数树的顶层值逐一测量（容器子树随整值 pickle），与
-    ``_prepare_task_def`` 的逐参数调用方式一致。
-    """
-    stored: list[bytes] = []
+    def _fetch(ref_bytes: bytes) -> bytes:
+        calls.append(ref_bytes)
+        return frame
 
-    def _store(data: bytes) -> bytes:
-        stored.append(data)
-        return b"ref-bytes"
-
-    big = "x" * (REF_INLINE_THRESHOLD + 1)
-    small = {"k": "v"}
-    sentinel = _RefArg(b"already", unwrap_frame=False)
-
-    # 大值：哨兵内联原 pickle 字节（测量 pickle 复用，无二次序列化）。
-    out = _degrade_large_values(big, _store)
-    assert isinstance(out, _RefArg)
-    assert out.payload == cloudpickle.dumps(big)
-    assert not out.unwrap_frame
-    assert stored == [cloudpickle.dumps(big)]
-    # 小值 / 标量 / 哨兵：原样返回，不触碰 store。
-    assert _degrade_large_values(small, _store) is small
-    assert _degrade_large_values(7, _store) == 7
-    assert _degrade_large_values(None, _store) is None
-    assert _degrade_large_values(sentinel, _store) is sentinel
-    assert stored == [cloudpickle.dumps(big)]
-
-
-def test_degrade_large_values_unserializable_kept() -> None:
-    """不可序列化值原样保留，交由 _safe_serialize 输出定位诊断。"""
-    out = _degrade_large_values(lambda: 1, lambda data: b"ref")
-    assert callable(out)
+    monkeypatch.setattr(ref_module, "_value_fetch", _fetch)
+    ref = Ref(b"ref-none")
+    assert ref.result() is None
+    assert ref.result() is None
+    assert calls == [b"ref-none"], "second result() must hit the cache"
 
 
 def test_materialize_refs_fetches_in_parent() -> None:
-    """提交方父进程代取：Ref → _RefArg(帧字节, unwrap_frame=True)。"""
-    frame = cloudpickle.dumps((True, "big-value"))
+    """提交方父进程代取：Ref → _RefArg（结果帧字节原样内联）。"""
+    frame = RESULT_FLAG_SUCCESS + cloudpickle.dumps("big-value")
     fetched: list[bytes] = []
 
     def _fetch(ref_bytes: bytes) -> bytes:
@@ -190,7 +158,6 @@ def test_materialize_refs_fetches_in_parent() -> None:
     assert fetched == [b"ref-1"]
     assert isinstance(out["a"][0], _RefArg)
     assert out["a"][0].payload == frame
-    assert out["a"][0].unwrap_frame
     assert out["b"] == ("keep",)
 
 
@@ -209,7 +176,7 @@ def test_large_result_ref_state() -> None:
     """大结果：Ref 态，ref() 可用、result() 透明反序列化、回灌引用字节。"""
     h = AsyncResult("t1")
     value = {"big": list(range(1000))}
-    ref_bytes = cloudpickle.dumps((True, value))
+    ref_bytes = RESULT_FLAG_SUCCESS + cloudpickle.dumps(value)
     h._set_result_ref(ref_bytes)
     r = h.ref()
     assert r is not None
@@ -246,9 +213,8 @@ def test_collect_dep_ids_pending_large_result_keeps_ref(monkeypatch) -> None:
     """下游提交早于上游完成时（eager flow 常态），大结果同样保留 Ref。
 
     ``Ref`` 只在结果抵达回调中产生；pending handle 不允许落 ``result()``——
-    那会把大值整体反序列化进提交方（随后再被 ``_degrade_large_values``
-    二次落 blob + 重 pickle）。此处令 ``Ref.result`` 抛错——解析路径一旦
-    触碰对象级反序列化即失败。
+    那会把大值整体反序列化进提交方。此处令 ``Ref.result`` 抛错——解析路径
+    一旦触碰对象级反序列化即失败。
     """
     h = AsyncResult("up-pending")
 
@@ -336,8 +302,8 @@ def test_await_cancelled_handle() -> None:
     asyncio.run(_main())
 
 
-def test_aio_gather_timeout_and_exceptions() -> None:
-    """aio.gather：桥接 future 等待，超时抛 ActantTimeoutError；return_exceptions 语义不变。"""
+def test_gather_timeout_and_exceptions() -> None:
+    """actant.gather：桥接 future 等待，超时抛 ActantTimeoutError；return_exceptions 语义不变。"""
 
     async def _main() -> None:
         done_h = AsyncResult("done")
@@ -347,28 +313,28 @@ def test_aio_gather_timeout_and_exceptions() -> None:
         pending_h = AsyncResult("pending")
 
         # 全部完成 + return_exceptions=True：失败结果为异常对象。
-        results = await aio.gather(done_h, fail_h, timeout=1.0, return_exceptions=True)
+        results = await gather(done_h, fail_h, timeout=1.0, return_exceptions=True)
         assert results[0] == 1
         assert isinstance(results[1], ValueError)
         # return_exceptions=False：失败异常透传。
         with pytest.raises(ValueError, match="bad"):
-            await aio.gather(done_h, fail_h, timeout=1.0)
+            await gather(done_h, fail_h, timeout=1.0)
         # 超时：pending 未完成 → ActantTimeoutError。
         with pytest.raises(ActantTimeoutError):
-            await aio.gather(done_h, pending_h, timeout=0.05)
+            await gather(done_h, pending_h, timeout=0.05)
 
     asyncio.run(_main())
     _no_await_threads()
 
 
-def test_aio_gather_none_result_value() -> None:
+def test_gather_none_result_value() -> None:
     """await / gather 对 None 结果（对象缓存态初值）同样正确投递。"""
 
     async def _main() -> None:
         h = AsyncResult("t1")
         h._set_result(None)
         assert await h is None
-        results = await aio.gather(h, timeout=1.0)
+        results = await gather(h, timeout=1.0)
         assert results == [None]
 
     asyncio.run(_main())

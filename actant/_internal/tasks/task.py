@@ -13,14 +13,11 @@ from collections.abc import Callable, Iterable
 from functools import wraps
 from typing import Any
 
-from actant._internal.runtime import get_current_runtime
+from actant._internal.runtime import _require_runtime
 from actant._internal.tasks.async_result import AsyncResult, _resolve_args_with_deps
 from actant._internal.tasks.context import TaskContext
-from actant._internal.tasks.helpers import (
-    _is_coroutine_function,
-    _run_coroutine_on_worker_thread,
-    _safe_serialize,
-)
+from actant._internal.tasks.helpers import _safe_serialize
+from actant.actant import _DagNode, _RetryPolicy, _TaskDef
 from actant.exceptions import InvalidStateError
 
 _logger = logging.getLogger("actant.tasks")
@@ -99,22 +96,8 @@ class Task:
     def name(self) -> str:
         return self._name
 
-    @property
-    def func(self) -> Callable[..., Any]:
-        return self._func
-
-    @property
-    def tags(self) -> list[str]:
-        """任务放置诉求（标签选择器）。"""
-        return list(self._tags)
-
-    @property
-    def quota(self) -> str | None:
-        """任务所需的命名配额。"""
-        return self._quota
-
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """本地同步调用（等价于原函数）。
+        """本地调用（等价于原函数）。
 
         .. warning::
             **此路径不经过分布式调度**：不进入 Worker 队列、不应用 ``retries`` /
@@ -128,13 +111,10 @@ class Task:
               后处理）；
             - 调试 / 单元测试场景下复用 task 包装的函数体。
 
-        对于 ``async def`` 函数，在临时 event loop 中同步执行 coroutine
-        并返回其结果，而非返回 coroutine 对象。这使用户可以直接
-        ``result = task(x)`` 调用 async task，无需手动 ``asyncio.run``。
+        声明驱动：原函数是 ``async def`` 时返回 coroutine，由调用方
+        ``await`` / ``asyncio.run`` 执行；是普通 ``def`` 时直接返回结果。
+        框架不替调用方隐式创建事件循环。
         """
-        if _is_coroutine_function(self._func):
-            coro = self._func(*args, **kwargs)
-            return _run_coroutine_on_worker_thread(coro)
         return self._func(*args, **kwargs)
 
     def submit(
@@ -218,12 +198,7 @@ class Task:
         target_endpoint_addr: str | None,
         idempotency_key: str | None = None,
     ) -> AsyncResult:
-        runtime = get_current_runtime()
-        if runtime is None:
-            raise InvalidStateError(
-                "task.submit: no active Runtime; "
-                "wrap your code in `with actant.Runtime() as rt:`"
-            )
+        runtime = _require_runtime("task.submit")
         if idempotency_key is not None:
             if not isinstance(idempotency_key, str) or not idempotency_key:
                 raise ValueError("idempotency_key must be a non-empty string")
@@ -243,6 +218,14 @@ class Task:
         resolved_args, resolved_kwargs, deps = _resolve_args_with_deps(args, kwargs)
         flow_state = _current_flow_state()
         if flow_state is not None:
+            if target_node is not None:
+                # flow 节点由 orchestrator 按放置诉求派发，节点模型没有 pin 字段；
+                # 静默忽略会给出「跑在指定节点」的错误保证。
+                raise InvalidStateError(
+                    "task.submit_to: target pinning is not supported inside a flow; "
+                    "flow nodes are dispatched by the orchestrator. Use tag/quota "
+                    "placement requirements, or submit the task outside the flow"
+                )
             return self._flow_submit(
                 runtime, flow_state, resolved_args, resolved_kwargs, deps
             )
@@ -297,35 +280,39 @@ class Task:
         # ——创建只此一处，事件时序才能稳定；各自实现一遍会让时序漂移。
         from actant._internal.flow import _ensure_workflow_created
 
-        _ensure_workflow_created(runtime, state)
+        try:
+            _ensure_workflow_created(runtime, state)
 
-        # @task(retries=...) 映射为节点 RetryPolicy（orchestrator 是唯一
-        # 重试执行者）；payload 头部 retries 已在 flow_mode 下剥离。
-        from actant.actant import _DagNode, _RetryPolicy
+            # @task(retries=...) 映射为节点 RetryPolicy（orchestrator 是唯一
+            # 重试执行者）；payload 头部 retries 已在 flow_mode 下剥离。
+            retry = (
+                _RetryPolicy(max_retries=self._retries, delay_ms=self._retry_delay_ms)
+                if self._retries > 0
+                else None
+            )
+            node = _DagNode(
+                task_id=task_id,
+                name=self._name,
+                payload=_payload,
+                timeout_ms=self._timeout_ms if self._timeout_ms > 0 else None,
+                priority=self._priority,
+                tags=self._tags,
+                quota=self._quota,
+            )
+            # retry 经属性设置：`_DagNode` 构造器只收位置/放置参数，避免参数列
+            # 继续膨胀。
+            node.retry = retry
+            outcome = runtime._add_workflow_node(state.workflow_id, node, deps)
+            if not outcome.get("created"):
+                # 重放命中：按历史状态重建句柄，不重新提交、不重跑。
+                from actant._internal.flow import _replay_node_outcome
 
-        retry = (
-            _RetryPolicy(max_retries=self._retries, delay_ms=self._retry_delay_ms)
-            if self._retries > 0
-            else None
-        )
-        node = _DagNode(
-            task_id=task_id,
-            name=self._name,
-            payload=_payload,
-            timeout_ms=self._timeout_ms if self._timeout_ms > 0 else None,
-            priority=self._priority,
-            tags=self._tags,
-            quota=self._quota,
-        )
-        # retry 经属性设置：`_DagNode` 构造器只收位置/放置参数，避免参数列
-        # 继续膨胀。
-        node.retry = retry
-        outcome = runtime._add_workflow_node(state.workflow_id, node, deps)
-        if not outcome.get("created"):
-            # 重放命中：按历史状态重建句柄，不重新提交、不重跑。
-            from actant._internal.flow import _replay_node_outcome
-
-            _replay_node_outcome(runtime, handle, outcome)
+                _replay_node_outcome(runtime, handle, outcome)
+        except BaseException:
+            # 句柄在 _prepare_task_def 中已注册；建槽/加节点/重放重建任一失败
+            # 都必须回滚，否则孤儿句柄会永久留在 _tasks 中。
+            runtime._unregister_task(task_id)
+            raise
         return handle
 
     def _prepare_task_def(
@@ -357,35 +344,23 @@ class Task:
             或（flow 路径）以 payload 构造 DAG 节点经 orchestrator 派发。
         """
         if task_id is None:
-            task_id = f"{self._name}-{uuid.uuid4().hex[:8]}"
+            task_id = f"{self._name}-{uuid.uuid4().hex[:16]}"
         # 从 flow 上下文继承 workflow_id，使 TaskEvent 归属正确。
         from actant._internal.flow import current_workflow_id
 
         workflow_id = current_workflow_id() or ""
 
-        # 值引用降级（均发生在提交方父进程）：
-        # 1. 参数树中的 Ref（上游大结果 / 用户显式传入）→ _RefArg 帧内联字节
-        #    （blob 字节原样搬运，无对象级序列化）。
-        # 2. 直传大值（> REF_INLINE_THRESHOLD）→ 落 blob + _RefArg。
-        from actant._internal.tasks.ref import _degrade_large_values, _materialize_refs
+        # 值引用降级（提交方父进程）：参数树中的 Ref（上游大结果 / 用户显式
+        # 传入）→ _RefArg 帧内联字节（blob 字节原样搬运，无对象级序列化）。
+        # 其余参数由 `_safe_serialize` 一次性序列化，不做额外预处理。
+        from actant._internal.tasks.ref import _materialize_refs, _value_fetch
 
         def _fetch(rb: bytes) -> bytes:
-            from actant._internal.tasks.ref import _value_fetch
-
             return _value_fetch(rb, runtime=runtime)
-
-        def _store(data: bytes) -> bytes:
-            from actant._internal.tasks.ref import _value_store
-
-            return _value_store(data, runtime=runtime)
 
         resolved_args = tuple(_materialize_refs(a, _fetch) for a in resolved_args)
         resolved_kwargs = {
             k: _materialize_refs(v, _fetch) for k, v in resolved_kwargs.items()
-        }
-        resolved_args = tuple(_degrade_large_values(a, _store) for a in resolved_args)
-        resolved_kwargs = {
-            k: _degrade_large_values(v, _store) for k, v in resolved_kwargs.items()
         }
 
         # 只放 `_build_v2_envelope` 真正写进头部的四个键：放置/超时/静默语义各有
@@ -414,8 +389,6 @@ class Task:
         runtime._register_task(task_id, handle)
 
         # 构造 _TaskDef 并提交到 Rust Worker 调度器。
-        from actant.actant import _TaskDef
-
         task_def = _TaskDef(
             task_id=task_id,
             name=self._name,
@@ -489,12 +462,7 @@ class Task:
                 handles = add.submit_batch([(1, 2), (3, 4)], unpack=True)
                 results = actant.gather(*handles)  # [3, 7]
         """
-        runtime = get_current_runtime()
-        if runtime is None:
-            raise InvalidStateError(
-                "task.submit_batch: no active Runtime; "
-                "wrap your code in `with actant.Runtime() as rt:`"
-            )
+        runtime = _require_runtime("task.submit_batch")
 
         # 判定：flow 上下文中逐项走 orchestrator 驱动的编排路径（节点
         # 先持久化再派发），不做批量直调——编排节点的持久化与派发裁决必须
@@ -505,20 +473,33 @@ class Task:
         if flow_state is not None:
             # 编排节点的持久化与派发裁决必须逐节点进行；batch 成员索引需在
             # 派发前建立，当前 flow 路径无法满足该顺序，故拒绝而非静默丢进度。
+            # target 参数与 submit_to 同口径：flow 内静默忽略会给出错误保证。
+            if target_node is not None or target_endpoint_addr is not None:
+                raise InvalidStateError(
+                    "submit_batch(target_node=...) is not supported inside an @flow; "
+                    "flow nodes route via the orchestrator"
+                )
             if batch_id is not None:
                 raise InvalidStateError(
                     "submit_batch(batch_id=...) is not supported inside an @flow; "
                     "use standalone @task submission for batch progress tracking"
                 )
             handles: list[AsyncResult] = []
-            for item in items:
-                raw_args, raw_kwargs = _unpack_item(item, unpack)
-                resolved_args, resolved_kwargs, deps = _resolve_args_with_deps(
-                    raw_args, raw_kwargs
-                )
-                handles.append(
-                    self._flow_submit(runtime, flow_state, resolved_args, resolved_kwargs, deps)
-                )
+            try:
+                for item in items:
+                    raw_args, raw_kwargs = _unpack_item(item, unpack)
+                    resolved_args, resolved_kwargs, deps = _resolve_args_with_deps(
+                        raw_args, raw_kwargs
+                    )
+                    handles.append(
+                        self._flow_submit(runtime, flow_state, resolved_args, resolved_kwargs, deps)
+                    )
+            except BaseException:
+                # 已成功提交的节点句柄留在 _tasks 中；批量路径失败时统一回滚，
+                # 与独立任务 submit_batch 的 rollback 语义一致。
+                for handle in handles:
+                    runtime._unregister_task(handle.task_id)
+                raise
             return handles
 
         core = runtime._rust_core

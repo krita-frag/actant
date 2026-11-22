@@ -45,9 +45,10 @@ class TaskContext:
         self._called: set[int] = set()
         self._callback_lock = threading.Lock()
         self._force_timer: threading.Timer | None = None
-        # 记录已设置的 force_after 秒数，用于 context 迁移时在新 context 上
-        # 重启定时器（避免旧 context 的定时器触发时回调已迁移走而漏执行）。
-        self._force_after: float | None = None
+        # 终态不可逆：``close()`` 之后不再接受新的取消/宽限定时器。任务完成
+        # 与 Cancel 帧并发时，取消线程可能已读到 ctx 再晚一步调用
+        # ``_start_force_timer``；无此标记会为已完成任务重新拉起定时器。
+        self._closed = False
         self._callback_counter = 0
 
     @property
@@ -78,46 +79,70 @@ class TaskContext:
             force_after: 取消后若任务未在 ``force_after`` 秒内退出，强制调用
                 callback。``None`` 表示不强制（仅在收到取消信号或注册时调用一次）。
         """
-        start_timer = False
-        invoke_now = False
-        # 在锁内捕获具名值，使 mypy 跨锁收窄 force_after 类型（避免 float | None 传入）。
-        timer_after: float | None = None
         with self._callback_lock:
-            callback_id = self._callback_counter
-            self._callback_counter += 1
-            self._callbacks.append((callback_id, callback))
+            if self._closed:
+                # 任务已终态：清理钩子注册得太晚，不再执行也不再挂定时器。
+                return
+            # 同一 callable 只登记一次：清除逻辑重复执行往往不是幂等的。
+            # 用身份比较而不是 ==，避免自定义 __eq__ 把不同回调判成同一个。
+            already_registered = any(cb is callback for _, cb in self._callbacks)
+            if not already_registered:
+                callback_id = self._callback_counter
+                self._callback_counter += 1
+                self._callbacks.append((callback_id, callback))
             invoke_now = self._cancelled.is_set()
-            if force_after is not None and self._force_timer is None:
-                start_timer = True
-                timer_after = force_after
         if invoke_now:
+            # _called 保证已执行过的回调不会重复执行。
             self._invoke_callbacks()
-        if start_timer and timer_after is not None:
-            self._start_force_timer(timer_after)
+        if force_after is not None:
+            self._start_force_timer(force_after)
 
     def _cancel(self, *, force_after: float | None = None) -> bool:
         """内部方法：标记取消并触发回调。返回是否成功设置（已为 True 返回 False）。"""
+        with self._callback_lock:
+            if self._closed:
+                # 任务已终态：迟到的取消不得再执行清理钩子或启动宽限定时器。
+                return False
         if self._cancelled.is_set():
             # 已取消状态下仍可启动新的 force_after 定时器
-            if force_after is not None and self._force_timer is None:
+            if force_after is not None:
                 self._start_force_timer(force_after)
             return False
         self._cancelled.set()
         self._invoke_callbacks()
-        if force_after is not None and self._force_timer is None:
+        if force_after is not None:
             self._start_force_timer(force_after)
         return True
 
     def _start_force_timer(self, force_after: float) -> None:
-        """启动 force_after 定时器并记录秒数，供 context 迁移时重启。
+        """启动 force_after 定时器（幂等）。
 
-        必须在调用方确认 ``_force_timer is None`` 后调用（避免重复启动）。
+        检查、创建、赋值全部在 ``_callback_lock`` 内完成：``on_cancel`` 与
+        ``_cancel`` 可从不同线程并发触发，锁外检查会让双方都看到 ``None``
+        并各启动一个定时器，第二个覆盖第一个引用使其无法再取消。定时器回调
+        （``_force_cleanup``）也会抢同一把锁，若定时器立即到期只会短暂等待
+        本方法返回后释放的锁，无死锁。
         """
-        self._force_after = force_after
-        timer = threading.Timer(force_after, self._force_cleanup)
-        timer.daemon = True
-        self._force_timer = timer
-        timer.start()
+        with self._callback_lock:
+            if self._closed or self._force_timer is not None:
+                return
+            timer = threading.Timer(force_after, self._force_cleanup)
+            timer.daemon = True
+            self._force_timer = timer
+            timer.start()
+
+    def close(self) -> None:
+        """终态收尾：取消 force_after 定时器并拒绝后续取消定时器。
+
+        由句柄终态写入（``AsyncResult._finish``）调用。任务已完成后定时器
+        无意义——不取消会在 ``force_after`` 秒后误触发并打出误导性的
+        "force_after reached" 告警。
+        """
+        with self._callback_lock:
+            self._closed = True
+            if self._force_timer is not None:
+                self._force_timer.cancel()
+                self._force_timer = None
 
     def _invoke_callbacks(self) -> None:
         """顺序调用所有未执行过的清理钩子，错误被捕获并 log。
@@ -144,33 +169,13 @@ class TaskContext:
                     exc_info=True,
                 )
 
-    def _migrate_callbacks_to(self, other: TaskContext) -> None:
-        """将本 context 上已注册的回调迁移到 ``other``，用于 worker 线程启动时
-        把 submit 阶段预注册的回调迁移到 ``_DispatchTaskContext``。
-
-        已执行过的回调不会重复迁移；若本 context 已被取消，迁移后立即触发
-        ``other`` 的回调（保证预取消阶段设置的回调仍然执行）。
-
-        force_after 定时器状态也一并迁移：若本 context 已启动 force_after
-        定时器，在 ``other`` 上以相同的 force_after 秒数重启定时器。这避免了
-        竞态场景下旧 context 的定时器触发时回调已迁移走而漏执行。
-        """
-        with self._callback_lock:
-            callbacks = list(self._callbacks)
-            cancelled = self._cancelled.is_set()
-            force_after = self._force_after
-        if callbacks:
-            with other._callback_lock:
-                for _, cb in callbacks:
-                    other._callbacks.append((other._callback_counter, cb))
-                    other._callback_counter += 1
-        if cancelled:
-            # 迁移取消状态：若旧 context 已设置 force_after，在新 context 上
-            # 也启动 force_after 定时器（_cancel 内部会检查 _force_timer is None）。
-            other._cancel(force_after=force_after)
-
     def _force_cleanup(self) -> None:
         """force_after 超时后强制调用所有未执行的清理钩子。"""
+        with self._callback_lock:
+            has_pending = any(cid not in self._called for cid, _ in self._callbacks)
+        if not has_pending:
+            # 任务已在宽限内协作退出并执行过回调：不再打误导性的告警。
+            return
         _logger.warning(
             "task %s: force_after reached, invoking cancel callbacks",
             self._task_id,

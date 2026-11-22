@@ -74,10 +74,30 @@ class RuntimeConfigBuilder:
         return self
 
     def build(self) -> _ActantConfig:
-        """构造 PyO3 配置对象。"""
-        if self._require_payload_signing and not self._payload_signing_key:
-            raise ValueError("require_payload_signing=True requires a non-empty signing key")
+        """构造 PyO3 配置对象。
+
+        用户开启生产约束（``signing(required=True)``，即
+        ``require_payload_signing=True``）时套用与 ``Runtime.production()``
+        相同的生产安全硬约束——两条装配路径共用
+        ``_validate_production_safety``，校验集合不得漂移。
+
+        Raises:
+            ValueError: 角色 / 调度器 / 配额非法。
+            ConfigError: 生产约束开启但 signing key 为空，或
+                ``allowed_peer_ids`` / ``require_signed_records`` 不满足生产
+                语义（与 ``Runtime.production()`` 同一约束集合）。
+        """
         network = _NetworkConfig(**self._network) if self._network is not None else None
+        if self._require_payload_signing:
+            from actant._internal.runtime import _validate_production_safety
+
+            _validate_production_safety(
+                self._payload_signing_key,
+                allowed_peer_ids=network.allowed_peer_ids if network is not None else None,
+                require_signed_records=(
+                    bool(network.require_signed_records) if network is not None else False
+                ),
+            )
         return _ActantConfig(
             self._payload_signing_key,
             network=network,

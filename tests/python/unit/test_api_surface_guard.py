@@ -24,7 +24,8 @@ def test_removed_dead_paths_do_not_reappear() -> None:
 
     assert not hasattr(helpers, "_EventBatcherScope")
     assert not hasattr(helpers, "_get_event_batcher")
-    assert hasattr(_RuntimeBase, "_perform_one")
+    assert hasattr(_RuntimeBase, "_dispatch_perform")
+    assert not hasattr(_RuntimeBase, "_perform_one")
     assert not hasattr(_RuntimeBase, "_perform_one_async")
 
 
@@ -32,6 +33,26 @@ def test_public_all_resolves_without_duplicates() -> None:
     assert len(actant.__all__) == len(set(actant.__all__))
     for name in actant.__all__:
         assert getattr(actant, name) is not None
+
+
+def test_pyi_module_classes_are_registered() -> None:
+    """``.pyi`` 声明的模块级 PyO3 类必须在编译产物上真实注册。
+
+    stub 声明而运行时不存在的类（幽灵类）会被 mypy 放行、运行时
+    AttributeError：历史案例是 ``PyAsyncAwaitable``。此门禁遍历 ``actant.pyi``
+    顶层 ``class`` 声明逐一 ``hasattr`` 校验，使 stub 漂移结构性地被发现。
+    """
+    import actant.actant as native
+
+    pyi = _REPO_ROOT / "actant" / "actant.pyi"
+    names: list[str] = []
+    for line in pyi.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("class "):
+            names.append(stripped.split()[1].split("(")[0].split(":")[0])
+    assert names, "actant.pyi 解析不到任何模块级类"
+    missing = [name for name in names if not hasattr(native, name)]
+    assert not missing, f"pyi declares module-level classes missing at runtime: {missing}"
 
 
 def test_docs_runtime_methods_exist() -> None:

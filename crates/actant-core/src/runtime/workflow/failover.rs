@@ -15,14 +15,13 @@ use serde::{Deserialize, Serialize};
 use crate::common::{
     should_claim_workflow, ActorId, FailoverConfig, NodeHeartbeat, NodeId, OrchestratorClaim,
     PlatformInfo, Result, SignedOrchestratorClaim, TaskCompletion, TaskDefinition, TaskId,
-    WireEnvelope, WireMessage, WorkflowId, STORE_KEY_LEASE, TOPIC_FAILOVER, TOPIC_HEADS,
-    TOPIC_HEARTBEAT,
+    WireMessage, WorkflowId, STORE_KEY_LEASE, TOPIC_FAILOVER, TOPIC_HEADS, TOPIC_HEARTBEAT,
 };
 use crate::runtime::actor::ActorSystem;
 use crate::runtime::events::{TaskLifecycleEvent, TaskResultFeed};
-use crate::runtime::state::{HybridLogicalClock, LmdbStore};
+use crate::runtime::state::LmdbStore;
 use crate::runtime::workflow::actor::workflow_methods;
-use crate::runtime::workflow::messaging;
+use crate::runtime::workflow::orchestrator::types::{ActiveInventory, ActiveInventorySnapshot};
 use crate::runtime::workflow::route::RouteCandidate;
 
 /// 在途目标主动存活探测的单次超时上界。
@@ -31,6 +30,23 @@ use crate::runtime::workflow::route::RouteCandidate;
 /// 对端已死时直连握手可能拖到 QUIC 超时（数十秒），必须由本上界截断，
 /// 否则探测会拖住整轮失联扫描。2s 对健康对端是极宽裕的往返预算。
 const OUTBOUND_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 租约在 Store 中的键。
+fn lease_store_key(workflow_id: &WorkflowId) -> String {
+    format!("{}{}", STORE_KEY_LEASE, workflow_id.0)
+}
+
+/// 租约的持久化编码（单条写入与批量续租共用同一布局）。
+fn encode_lease(lease: &LeaseEntry) -> Result<Vec<u8>> {
+    let persisted = PersistedLease {
+        node_id: lease.node_id.clone(),
+        claimed_at_ms: lease.claimed_at_ms,
+        expires_at_ms: lease.expires_at_ms,
+    };
+    rkyv::to_bytes::<rkyv::rancor::Error>(&persisted)
+        .map(|bytes| bytes.to_vec())
+        .map_err(|e| crate::common::ActantError::Serialization(e.to_string()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(bytecheck())]
@@ -48,6 +64,8 @@ struct PeerState {
     /// 失联判定发生在此字段最后一次被刷新的时刻之后，因此它等价于"对端失联
     /// 时仍在驱动的工作流"，是接管的对象清单。
     active_workflows: HashSet<WorkflowId>,
+    /// 上述清单对应的代际（增量心跳据此判断是否需要覆盖）。
+    inventory_version: u64,
     available_slots: u32,
     max_slots: u32,
     endpoint_addr: Option<String>,
@@ -63,7 +81,9 @@ struct PeerState {
 
 /// 已转发到远端 peer、结果尚未回来的在途任务条目。
 ///
-/// 保存任务快照是为了租约到期后由 origin 重新入队——重投必须有完整载荷。
+/// 只有**直提任务**需要完整任务快照：租约到期后由 origin 重新入队，重投必须
+/// 有载荷。编排任务的失败结算只用 `attempt` 与 `task_name`，不保存 payload——
+/// 否则每个跨节点在途任务都会常驻一份可能很大的载荷副本。
 /// 登记表条目随结果回传或重投移除，不会长期驻留。
 #[derive(Debug, Clone)]
 pub struct OutboundTask {
@@ -71,6 +91,8 @@ pub struct OutboundTask {
     pub workflow_id: WorkflowId,
     /// 任务名（失败完成事件的 `task_name` 字段）。
     pub task_name: String,
+    /// 转发时的派发代数；结果 fencing 与失败结算使用。
+    pub attempt: u32,
     /// 转发目标节点。
     pub target_node: NodeId,
     /// 转发目标的可达地址（iroh 公钥）。用于心跳视图不可用时的主动存活探测；
@@ -82,34 +104,28 @@ pub struct OutboundTask {
     /// origin 的租约检查点兜底，探测无信息增量——豁免使后续每轮检测腿
     /// 跳过对已知死目标的重复 2s 直连超时。
     pub probe_exempt: bool,
-    /// 转发时的任务快照。直提任务租约到期后用它重新入队；编排任务仅用于
-    /// 失败完成事件字段。
-    pub task: TaskDefinition,
+    /// 转发时的任务快照；仅直提任务（`workflow_id.is_none()`）保存，
+    /// 供租约到期后重新入队。编排任务为 `None`。
+    pub task: Option<TaskDefinition>,
 }
 
-/// 对外暴露的 peer 视图（节点可见性）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 对外暴露的 peer 视图（节点可见性）。纯内存视图，不上 wire、不落盘。
+#[derive(Debug, Clone)]
 pub struct PeerInfo {
     pub node_id: NodeId,
     pub last_heartbeat_ms: u64,
     /// 对端最近一次心跳声明的活跃工作流（接管时的孤儿清单）。
-    #[serde(default)]
     pub active_workflows: HashSet<WorkflowId>,
     pub available_slots: u32,
     pub max_slots: u32,
     pub endpoint_addr: Option<String>,
-    #[serde(default)]
     pub labels: BTreeMap<String, String>,
-    #[serde(default)]
     pub platform: Option<PlatformInfo>,
     /// 对端各命名配额的剩余容量（心跳快照）。
-    #[serde(default)]
     pub available_quotas: BTreeMap<String, u32>,
     /// 对端拓扑角色。
-    #[serde(default)]
     pub role: crate::common::NodeRole,
     /// 对端是否正在 draining。
-    #[serde(default)]
     pub draining: bool,
 }
 
@@ -217,8 +233,7 @@ impl Clone for LeaseEntry {
 pub struct FailoverManager {
     node_id: NodeId,
     network: Arc<dyn crate::runtime::network::Transport>,
-    actor_system: Arc<ActorSystem>,
-    workflow_actor_id: ActorId,
+    workflow: crate::runtime::workflow::messaging::WorkflowClient,
     scheduler: parking_lot::Mutex<Option<Arc<dyn crate::runtime::workflow::Scheduler>>>,
     peers: Arc<DashMap<NodeId, PeerState>>,
     heartbeat_interval_ms: u64,
@@ -227,7 +242,6 @@ pub struct FailoverManager {
     lease_expiry_check_interval_secs: u64,
     leases: Arc<DashMap<WorkflowId, LeaseEntry>>,
     store: Option<LmdbStore>,
-    clock: Arc<HybridLogicalClock>,
     /// Local node's available task capacity (updated by the worker).
     local_available_capacity: Arc<AtomicU32>,
     /// Local node's maximum task capacity.
@@ -255,8 +269,10 @@ pub struct FailoverManager {
     /// 允许加入集群的 iroh endpoint id（z32 字符串）。空 = 不校验成员资格。
     allowed_peer_ids: Vec<String>,
     /// 故障注入：本节点忽略其心跳的 peer（模拟单向网络分区）。
+    #[cfg(any(test, feature = "test-support"))]
     blocked_peers: Arc<DashMap<NodeId, ()>>,
     /// 故障注入：心跳静默截止时刻（epoch ms）。之前不广播心跳。
+    #[cfg(any(test, feature = "test-support"))]
     heartbeat_paused_until_ms: Arc<AtomicU64>,
     /// 本节点命名配额计数器（用于心跳广播剩余容量）。由 builder 在 Worker
     /// 创建后注入；`None` 时广播空表（等价"不提供任何配额"）。
@@ -274,14 +290,29 @@ pub struct FailoverManager {
     /// 心跳查询失败时沿用该清单，避免发送空清单让 peers 误以为本节点没有
     /// 孤儿 workflow（随后失联将无人接管）。
     last_active_workflows: Arc<parking_lot::RwLock<Vec<WorkflowId>>>,
+    /// 活跃清单共享句柄（与 orchestrator 状态同一份缓存）。
+    ///
+    /// 注入后心跳与租约不再经 actor 拉全量清单：代际未变时只做 `Arc::clone`。
+    /// `None` 仅出现在独立构造的测试/嵌入路径，此时回退到 actor 查询。
+    active_inventory: Option<Arc<ActiveInventory>>,
+    /// 状态副本来源表（与 `DagGossip` 共享；builder 装配时注入）。
+    replica_origins: Option<crate::runtime::workflow::gossip::ReplicaOrigins>,
+    /// orchestrator 句柄：接管后的副本就绪判定（占位符 → Ready）需要查
+    /// slot 状态，reschedule 的再触发以此为准。
+    /// `None` 同上（测试/嵌入路径），此时接管后不重试副本等待。
+    orchestrator: Option<crate::runtime::workflow::orchestrator::Orchestrator>,
+    /// 最近一次成功广播的活跃清单代际（决定下一拍是否需要带全量）。
+    last_sent_inventory_version: AtomicU64,
+    /// 心跳序号（驱动周期性全量重发）。
+    heartbeat_seq: AtomicU64,
     /// 重调度入队失败的任务，按 task_id 保留以便逐轮重试。
     pending_reschedules: Arc<DashMap<TaskId, crate::common::TaskDefinition>>,
-    /// 待接管工作流：本轮被选举接管、但因租约仍被原 owner 有效持有而退让。
+    /// 待接管工作流 → 触发退让的原 owner（用于判断它是否复活）。
     ///
-    /// 退让不能是终点。触发退让的 peer 当轮已被 `expire_stale_peers` 移出视图，
-    /// 后续轮次不再扫描它；而租约到期后 `expire_leases` 会把条目删掉。若退让即
-    /// 作罢，工作流此后永久无人驱动。键是工作流，值是原 owner（用于判断它是否
-    /// 复活）。条目在接管成功或原 owner 复活时移除，因此不会无限累积。
+    /// 本表是第 3 腿的唯一入口：触发退让的 peer 当轮已被 `expire_stale_peers`
+    /// 移出视图，后续不再被扫描。为何退让项必须逐轮重试见
+    /// `docs/architecture/failover.md`「六条处置腿」第 3 腿。条目在接管成功或
+    /// 原 owner 复活时移除，不会无限累积。
     pending_claims: DashMap<WorkflowId, NodeId>,
 }
 
@@ -292,24 +323,6 @@ impl Drop for FailoverManager {
 }
 
 impl FailoverManager {
-    /// 使用默认 failover 配置创建 manager。
-    pub fn new(
-        node_id: NodeId,
-        network: Arc<dyn crate::runtime::network::Transport>,
-        actor_system: Arc<ActorSystem>,
-        workflow_actor_id: ActorId,
-    ) -> Self {
-        let config = FailoverConfig::default();
-        Self::with_config(
-            node_id,
-            network,
-            actor_system,
-            workflow_actor_id,
-            config,
-            None,
-        )
-    }
-
     pub(crate) fn with_config(
         node_id: NodeId,
         network: Arc<dyn crate::runtime::network::Transport>,
@@ -321,8 +334,10 @@ impl FailoverManager {
         let fm = Self {
             node_id,
             network,
-            actor_system,
-            workflow_actor_id,
+            workflow: crate::runtime::workflow::messaging::WorkflowClient::new(
+                actor_system,
+                workflow_actor_id,
+            ),
             scheduler: parking_lot::Mutex::new(None),
             peers: Arc::new(DashMap::new()),
             heartbeat_interval_ms: config.heartbeat_interval_ms,
@@ -331,7 +346,6 @@ impl FailoverManager {
             lease_expiry_check_interval_secs: config.lease_expiry_check_interval_secs,
             leases: Arc::new(DashMap::new()),
             store,
-            clock: Arc::new(HybridLogicalClock::new()),
             local_available_capacity: Arc::new(AtomicU32::new(0)),
             local_max_capacity: Arc::new(AtomicU32::new(0)),
             outbound: Arc::new(DashMap::new()),
@@ -343,14 +357,21 @@ impl FailoverManager {
             signing_key: None,
             require_signed_records: false,
             allowed_peer_ids: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
             blocked_peers: Arc::new(DashMap::new()),
+            #[cfg(any(test, feature = "test-support"))]
             heartbeat_paused_until_ms: Arc::new(AtomicU64::new(0)),
             local_quota_tracker: Arc::new(parking_lot::Mutex::new(None)),
             peers_version: AtomicU64::new(0),
             route_snapshot: parking_lot::RwLock::new(None),
             last_active_workflows: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            active_inventory: None,
+            orchestrator: None,
+            last_sent_inventory_version: AtomicU64::new(0),
+            heartbeat_seq: AtomicU64::new(0),
             pending_reschedules: Arc::new(DashMap::new()),
             pending_claims: DashMap::new(),
+            replica_origins: None,
         };
         fm.recover_leases_from_store();
         fm
@@ -376,12 +397,16 @@ impl FailoverManager {
     }
 
     /// 心跳签名域：`signature = None` 的心跳序列化字节。
-    fn signing_payload(hb: &NodeHeartbeat) -> Vec<u8> {
+    ///
+    /// 序列化失败返回错误而非降级为空载荷：空载荷是常量，以其为签名域会让
+    /// 签名对任意消息内容有效，信任模型失效。
+    fn signing_payload(hb: &NodeHeartbeat) -> Result<Vec<u8>> {
         let unsigned = NodeHeartbeat {
             signature: None,
             ..hb.clone()
         };
-        postcard::to_allocvec(&unsigned).unwrap_or_default()
+        postcard::to_allocvec(&unsigned)
+            .map_err(|e| crate::common::ActantError::Serialization(e.to_string()))
     }
 
     /// claim 签名域：带长度前缀的 `(node_id, workflow_id, timestamp_ms)`。
@@ -399,6 +424,35 @@ impl FailoverManager {
         payload
     }
 
+    /// 注入活跃清单共享句柄（心跳增量同步）。
+    ///
+    /// 与 orchestrator 状态持有同一份缓存：心跳只读代际与 `Arc` 快照，
+    /// 不再每秒经 actor 拉全量清单。
+    /// 注入 orchestrator 句柄（builder 装配时提供；测试可缺省——缺省时
+    /// 接管后不做副本就绪重试）。
+    pub(crate) fn with_orchestrator(
+        mut self,
+        orchestrator: crate::runtime::workflow::orchestrator::Orchestrator,
+    ) -> Self {
+        self.orchestrator = Some(orchestrator);
+        self
+    }
+
+    pub(crate) fn with_active_inventory(mut self, inventory: Arc<ActiveInventory>) -> Self {
+        self.active_inventory = Some(inventory);
+        self
+    }
+
+    /// 注入副本来源表（与 `DagGossip` 共享）：孤儿判定除心跳清单外，还看
+    /// "本节点这份副本是从谁那里取来的"。
+    pub(crate) fn with_replica_origins(
+        mut self,
+        origins: crate::runtime::workflow::gossip::ReplicaOrigins,
+    ) -> Self {
+        self.replica_origins = Some(origins);
+        self
+    }
+
     /// 设置本节点拓扑角色。
     ///
     /// `Worker` 角色的节点永不参与 workflow claim / 故障接管；角色同时随
@@ -406,11 +460,6 @@ impl FailoverManager {
     pub fn with_role(mut self, role: crate::common::NodeRole) -> Self {
         self.role = role;
         self
-    }
-
-    /// 返回本节点拓扑角色。
-    pub fn role(&self) -> crate::common::NodeRole {
-        self.role
     }
 
     /// 应用运行时节点状态更新（标签 / draining）。
@@ -447,81 +496,32 @@ impl FailoverManager {
         self
     }
 
-    /// 向 WorkflowActor 发起调用。
-    async fn call_workflow<T: serde::Serialize>(
-        &self,
-        method: &str,
-        payload: T,
-    ) -> crate::common::Result<crate::common::ActorMessageResult> {
-        let bytes = messaging::encode(&payload)?;
-        self.actor_system
-            .call(&self.workflow_actor_id, method, bytes)
-            .await
-            .map_err(|e| crate::common::ActantError::Actor(e.to_string()))
-    }
-
-    /// 调用无返回值的 WorkflowActor 方法，仅检查错误。
-    async fn call_workflow_void<T: serde::Serialize>(
-        &self,
-        method: &str,
-        payload: T,
-    ) -> crate::common::Result<()> {
-        let result = self.call_workflow(method, payload).await?;
-        if let Some(err) = result.error {
-            Err(crate::common::ActantError::from(err))
-        } else {
-            Ok(())
-        }
-    }
-
     /// 获取本地编排器当前的活跃 workflow ID 列表（用于租约续期）。
     async fn active_workflow_ids(&self) -> crate::common::Result<Vec<WorkflowId>> {
-        let result = self
-            .call_workflow(workflow_methods::ACTIVE_WORKFLOW_IDS, ())
-            .await?;
-        messaging::decode(&result.payload)
+        self.workflow
+            .call_decode(workflow_methods::ACTIVE_WORKFLOW_IDS, ())
+            .await
     }
 
     /// 从本地编排器接管指定 workflow。
     async fn adopt_workflow(&self, workflow_id: &WorkflowId) -> crate::common::Result<()> {
-        self.call_workflow_void(workflow_methods::ADOPT_WORKFLOW, workflow_id)
+        self.workflow
+            .call_void(workflow_methods::ADOPT_WORKFLOW, workflow_id)
             .await
     }
 
     /// 从本地编排器中移除指定 workflow（仅内存状态）。
     async fn remove_active_workflow(&self, workflow_id: &WorkflowId) -> crate::common::Result<()> {
-        self.call_workflow_void(workflow_methods::REMOVE_ACTIVE_WORKFLOW, workflow_id)
+        self.workflow
+            .call_void(workflow_methods::REMOVE_ACTIVE_WORKFLOW, workflow_id)
             .await
-    }
-
-    /// 覆盖心跳发送间隔。
-    ///
-    /// 主要供测试或特殊部署调参使用；生产配置通常来自
-    /// [`FailoverConfig`]。
-    pub fn with_heartbeat_interval(mut self, ms: u64) -> Self {
-        self.heartbeat_interval_ms = ms;
-        self
-    }
-
-    /// 设置本节点当前可用容量快照。
-    ///
-    /// Worker 会通过容量回调持续更新该值，心跳广播会携带它供远端路由决策使用。
-    pub fn with_capacity(self, available: u32, max: u32) -> Self {
-        self.local_available_capacity
-            .store(available, Ordering::Relaxed);
-        self.local_max_capacity.store(max, Ordering::Relaxed);
-        self
     }
 
     /// 本节点是否有权执行该工作流的任务（派发前唯一闸口）。
     ///
-    /// 判据只有一条：租约表里该工作流归谁。三种情形：
-    /// - 无租约条目：本节点未参与租约协调（单机、或工作流从未被 claim），放行；
-    /// - 租约归本节点：放行（含已过期但尚未被对端夺走——被夺走会立刻改写条目）；
-    /// - 租约归对端：拒绝。这是「收到对端 claim 后只摘编排状态、执行层仍继续跑」
-    ///   的第二道闸：只摘 slot 的话，已经出队（`inflight`/执行中）的任务仍会被
-    ///   派发，副作用在新旧两个主上各发生一次；而完成回灌时 slot 已删、结果被
-    ///   静默丢弃。排队中的任务由 `remove_workflow_tasks` 撤销，本条兜住已出队部分。
+    /// 判据只有一条：无租约或租约归本节点则放行，归对端则拒绝。三种情形与
+    /// 「只摘编排 slot 不够」的理由见 `docs/architecture/failover.md`
+    /// 「让位：编排层与执行层必须同时退」。
     pub fn dispatch_permitted(&self, workflow_id: &WorkflowId) -> bool {
         match self.leases.get(workflow_id) {
             Some(entry) => entry.node_id == self.node_id,
@@ -536,7 +536,7 @@ impl FailoverManager {
 
     /// 注入本节点配额计数器：心跳随之广播各配额剩余容量。
     ///
-    /// 采用 setter 而非构造参数，保持既有 `FailoverManager::new` 调用点不变；
+    /// 采用 setter 而非构造参数：QuotaTracker 在 Worker 创建后才存在，
     /// builder 在 Worker 创建后调用（Worker 持有同一 Arc）。
     pub fn set_quota_tracker(&self, tracker: Arc<crate::runtime::quota::QuotaTracker>) {
         *self.local_quota_tracker.lock() = Some(tracker);
@@ -544,8 +544,8 @@ impl FailoverManager {
 
     /// 注入本地事件总线，用于失联时终结在途任务（见 `fail_outbound_tasks_to`）。
     ///
-    /// 采用 builder 方法而非构造参数，是为了让既有 11 处
-    /// `FailoverManager::new` 调用点（多为不需要该腿的单元测试桩）保持不变。
+    /// 采用 builder 方法而非构造参数：不需要该腿的调用方（如单元测试桩）
+    /// 可省略注入。
     pub fn with_result_feed(mut self, result_feed: TaskResultFeed) -> Self {
         self.result_feed = Some(result_feed);
         self
@@ -569,18 +569,20 @@ impl FailoverManager {
                     .clone()
                     .unwrap_or_else(|| WorkflowId::from(String::new())),
                 task_name: task.name.clone(),
+                attempt: task.attempt,
                 target_node: target_node.clone(),
                 target_endpoint_addr: target_endpoint_addr.map(str::to_string),
                 forwarded_at: Instant::now(),
                 probe_exempt: false,
-                task: task.clone(),
+                // 仅直提任务需要重投快照；编排任务的结果失败结算不需要 payload。
+                task: task.workflow_id.is_none().then(|| task.clone()),
             },
         );
     }
 
     /// 当前在途登记的任务 attempt（无登记返回 `None`）。
     pub(crate) fn outbound_attempt(&self, task_id: &str) -> Option<u32> {
-        self.outbound.get(task_id).map(|entry| entry.task.attempt)
+        self.outbound.get(task_id).map(|entry| entry.attempt)
     }
 
     /// 取出并移除所有租约已失效的直提任务登记。
@@ -588,18 +590,25 @@ impl FailoverManager {
     /// 判定统一走 [`TaskDefinition::lease_expired_at`]：无有效租约（从未租出
     /// 或已被放弃）与已过截止时刻对检查点等效。编排任务不参与租约重投。
     pub fn take_expired_standalone(&self, now_ms: u64) -> Vec<(String, OutboundTask)> {
-        let keys: Vec<String> = self
-            .outbound
-            .iter()
-            .filter(|entry| {
-                let task = &entry.value().task;
-                task.workflow_id.is_none() && task.lease_expired_at(now_ms)
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
+        let keys: Vec<String> =
+            self.outbound
+                .iter()
+                .filter(|entry| {
+                    entry.value().task.as_ref().is_some_and(|task| {
+                        task.workflow_id.is_none() && task.lease_expired_at(now_ms)
+                    })
+                })
+                .map(|entry| entry.key().clone())
+                .collect();
         let mut expired = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some((_, entry)) = self.outbound.remove(&key) {
+            // remove_if 复检谓词：collect 与 remove 之间重路由可能改写该
+            // 登记（转发新目标、新 attempt），无条件 remove 会误删新值。
+            if let Some((_, entry)) = self.outbound.remove_if(&key, |_, v| {
+                v.task
+                    .as_ref()
+                    .is_some_and(|task| task.workflow_id.is_none() && task.lease_expired_at(now_ms))
+            }) {
                 expired.push((key, entry));
             }
         }
@@ -608,22 +617,18 @@ impl FailoverManager {
 
     /// 取出并移除在途登记，除非结果比登记更旧（严格 fencing）。
     ///
-    /// 用于直提任务的结果 fencing：租约重投后旧执行的迟到结果不得被接受，
-    /// 也不得移除新 attempt 的登记。
-    ///
-    /// 判据是 `entry.attempt <= attempt` 而非相等——attempt 有两个独立的
-    /// 推进者：origin 的租约重投，以及**执行节点自己的崩溃转移**
-    /// （本地派发崩溃后 `attempt += 1` 并在同节点重投）。后者不经过 origin，
-    /// origin 的登记仍停留在转发时的 attempt。若要求精确相等，执行节点自愈
-    /// 后的结果会被误判为陈旧并丢弃，origin 随后还会按租约再投一次。
+    /// 判据是 `entry.attempt <= attempt` 而非相等。两个 attempt 推进者
+    /// （origin 租约重投、执行节点崩溃转移）与为何不能要求相等，见
+    /// `docs/architecture/failover.md`「直提任务租约与 attempt fencing」。
     pub fn take_outbound_if_not_stale(&self, task_id: &str, attempt: u32) -> Option<OutboundTask> {
         self.outbound
-            .remove_if(task_id, |_, entry| entry.task.attempt <= attempt)
+            .remove_if(task_id, |_, entry| entry.attempt <= attempt)
             .map(|(_, entry)| entry)
     }
 
-    /// 当前在途登记条数（诊断 / 测试用）。
-    pub fn outbound_len(&self) -> usize {
+    /// 当前在途登记条数（测试观测用：在途表无其他只读出口）。
+    #[cfg(test)]
+    pub(crate) fn outbound_len(&self) -> usize {
         self.outbound.len()
     }
 
@@ -637,7 +642,9 @@ impl FailoverManager {
             .collect();
         let mut drained = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some((_, entry)) = self.outbound.remove(&key) {
+            // remove_if 复检谓词：collect 与 remove 之间 record_outbound
+            // 可能已把该 task 重写为新目标的登记，无条件 remove 会误删。
+            if let Some((_, entry)) = self.outbound.remove_if(&key, |_, v| v.target_node == *dead) {
                 drained.push((key, entry));
             }
         }
@@ -653,20 +660,12 @@ impl FailoverManager {
         })
     }
 
-    /// 失联处置第 2 腿之二：对**心跳视图不可判**的在途目标做主动存活探测。
+    /// 失联处置第 2 腿之二：对心跳视图不可判的在途目标做主动存活探测。
     ///
-    /// 心跳视图有一个天然盲区：节点在发出第一个可被观测的心跳之前就失联
-    /// （或从未与本节点建立心跳关系，例如仅按 `endpoint_addr` 直投）。此时
-    /// `peers` 里既没有它的条目、也没有可用于超时判定的时间基线，第 1 腿与
-    /// 第 2 腿的前半段都无从触发，在途任务会永久挂起。对一个**已经成功转发过
-    /// 任务**的目标，本节点持有直连通道，可以直接探测——这是该情形下唯一
-    /// 可靠的存活信号。
-    ///
-    /// 探测成功即认为对端仍在服务：**不**终结其任务（避免误杀健康任务）；
-    /// 探测失败/超时才终结。仅对"不在新鲜心跳窗口内"的目标探测，正常拓扑下
-    /// 每次扫描通常零探测。`skip` 是本轮已被第 2 腿判死并处置过的节点：
-    /// fail-fast 重插的直提条目目标仍是死节点，再探测无信息增量且白白消耗
-    /// 一次 2s 超时。
+    /// 盲区成因、探测上界与「探测成功不终结任务」的取舍见
+    /// `docs/architecture/failover.md`「六条处置腿」第 2 腿之二。`skip` 是本轮
+    /// 已被第 2 腿判死并处置的节点：fail-fast 重插的直提条目目标仍是死节点，
+    /// 再探测无信息增量且白白消耗一次 2s 超时。
     async fn probe_outbound_targets(&self, skip: &HashSet<NodeId>) {
         // 去重：同一目标可能承载多个在途任务，只探测一次。
         let mut targets: HashMap<NodeId, Option<String>> = HashMap::new();
@@ -738,7 +737,14 @@ impl FailoverManager {
                 // 直提任务不在此处直接重投：放弃租约后由 origin 的租约检查点
                 // （`expire_standalone_leases`）下一 tick 取走并重投——重投权在
                 // origin 手上，这里只负责把任务交还。
-                entry.task.relinquish_lease();
+                let Some(task) = entry.task.as_mut() else {
+                    tracing::error!(
+                        task_id = %task_id,
+                        "standalone outbound entry has no task snapshot; dropping it"
+                    );
+                    continue;
+                };
+                task.relinquish_lease();
                 entry.probe_exempt = true;
                 self.outbound.insert(task_id, entry);
                 resent += 1;
@@ -775,7 +781,7 @@ impl FailoverManager {
                     ),
                 ),
                 target_node: Some(dead.clone()),
-                attempt: entry.task.attempt,
+                attempt: entry.attempt,
             };
             result_feed.send(TaskLifecycleEvent::TaskFailed(completion));
             failed += 1;
@@ -824,6 +830,7 @@ impl FailoverManager {
     ///
     /// 如果查询本地 workflow 状态、序列化 heartbeat 或网络广播失败，返回错误。
     pub async fn send_heartbeat(&self) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
         if crate::common::epoch_millis() < self.heartbeat_paused_until_ms.load(Ordering::Relaxed) {
             tracing::debug!(
                 node = %self.node_id.0,
@@ -834,29 +841,25 @@ impl FailoverManager {
         // 活跃清单要随心跳上报（对端据此判定失联节点留下了哪些孤儿），但心跳
         // 本身不能因为这次查询失败而停摆：查询失败只降级为"清单缺失"，对端
         // 就看不到本节点名下的工作流，日志里可查。
-        let active_workflows = match self.active_workflow_ids().await {
-            Ok(ids) => {
-                *self.last_active_workflows.write() = ids.clone();
-                ids
-            }
+        let (inventory_version, active_workflows, sent_full) = self.local_inventory().await;
+        let now_ms = crate::common::epoch_millis();
+        // 监听地址查询失败不阻塞心跳：endpoint_addr 缺失只让对端无法直连本节点，
+        // 心跳照常广播，错误显式记录而非静默置空。
+        let endpoint_addr = match self.network.listen_addresses() {
+            Ok(addresses) => Some(addresses.endpoint_addr),
             Err(e) => {
                 tracing::warn!(
                     node = %self.node_id.0,
                     error = %e,
-                    "failed to list active workflows for heartbeat; reusing last known inventory"
+                    "failed to query listen addresses; broadcasting heartbeat without endpoint_addr"
                 );
-                self.last_active_workflows.read().clone()
+                None
             }
         };
-        let now_ms = crate::common::epoch_millis();
-        let endpoint_addr = self
-            .network
-            .listen_addresses()
-            .ok()
-            .map(|a| a.endpoint_addr);
         let hb = NodeHeartbeat {
             node_id: self.node_id.clone(),
             active_workflows,
+            inventory_version,
             timestamp_ms: now_ms,
             available_slots: self.local_available_capacity.load(Ordering::Relaxed),
             max_slots: self.local_max_capacity.load(Ordering::Relaxed),
@@ -873,15 +876,16 @@ impl FailoverManager {
             role: self.role,
             draining: self.draining.load(Ordering::Relaxed),
         };
-        // 节点记录签名：持有身份密钥时对签名域 ed25519 签名。签名失败不阻塞
-        // 心跳（require_signed_records 的接收方将拒绝，问题显式暴露）。
+        // 节点记录签名：持有身份密钥时对签名域 ed25519 签名。签名域序列化失败
+        // 传播为错误而非发出未签名心跳——require_signed_records 的接收方会拒绝
+        // 未签名记录，发送方必须能感知该失败。
         let mut hb = hb;
         if let Some(ref key) = self.signing_key {
-            hb.signature = Some(key.sign(&Self::signing_payload(&hb)).to_bytes().to_vec());
+            let payload = Self::signing_payload(&hb)?;
+            hb.signature = Some(key.sign(&payload).to_bytes().to_vec());
         }
         let msg = WireMessage::NodeHeartbeat(hb);
-        let data = postcard::to_allocvec(&WireEnvelope::wrap(msg)?)
-            .map_err(|e| crate::common::ActantError::Serialization(e.to_string()))?;
+        let data = crate::common::wire::encode_envelope(msg)?;
         tracing::debug!(
             "sending heartbeat from {} to topic {}",
             self.node_id.0,
@@ -892,9 +896,54 @@ impl FailoverManager {
             tracing::warn!("heartbeat broadcast failed: {}", e);
         }
         if result.is_ok() {
+            // 只有成功广播后才推进已发送代际：失败时下一拍会重发全量，
+            // 避免对端漏掉这一代清单后长期沿用旧清单。
+            if sent_full {
+                self.last_sent_inventory_version
+                    .store(inventory_version, Ordering::Relaxed);
+            }
             crate::metrics::inc_heartbeats_sent();
         }
         result
+    }
+
+    /// 计算本拍心跳要携带的活跃清单。
+    ///
+    /// 返回 `(代际, 清单, 是否为全量)`。共享清单可用时，代际未变且未到
+    /// 周期性全量拍则清单为空（对端据此保留缓存）；否则携带完整清单。
+    /// 无共享清单（独立构造的测试/嵌入路径）回退到 actor 查询，每拍全量。
+    async fn local_inventory(&self) -> (u64, Vec<WorkflowId>, bool) {
+        /// 周期性全量重发间隔：吸收丢失的单次更新，让对端在一个周期内自愈。
+        const FULL_INVENTORY_RESYNC_EVERY: u64 = 30;
+
+        if let Some(inventory) = self.active_inventory.as_ref() {
+            let snapshot = inventory.snapshot();
+            let seq = self.heartbeat_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let last_sent = self.last_sent_inventory_version.load(Ordering::Relaxed);
+            let full = snapshot.generation != last_sent || seq % FULL_INVENTORY_RESYNC_EVERY == 1;
+            let ids = if full {
+                snapshot.ids.clone()
+            } else {
+                Vec::new()
+            };
+            return (snapshot.generation, ids, full);
+        }
+
+        let version = self.heartbeat_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        match self.active_workflow_ids().await {
+            Ok(ids) => {
+                *self.last_active_workflows.write() = ids.clone();
+                (version, ids, true)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    node = %self.node_id.0,
+                    error = %e,
+                    "failed to list active workflows for heartbeat; reusing last known inventory"
+                );
+                (version, self.last_active_workflows.read().clone(), true)
+            }
+        }
     }
 
     pub fn get_peer_infos(&self) -> HashMap<NodeId, PeerInfo> {
@@ -974,16 +1023,12 @@ impl FailoverManager {
             .collect()
     }
 
-    pub fn remove_peer(&self, node_id: &NodeId) {
-        self.peers.remove(node_id);
-        self.bump_peers_version();
-    }
-
     /// 故障注入：模拟本节点到 `node_id` 的单向网络分区。
     ///
     /// 立即从 peer 视图移除并忽略其后续心跳（直到 [`Self::unblock_peer`]）。
     /// 与真实断连的差异：本节点仍可向其发起直连请求，但心跳/容量视图不可见，
     /// 足以触发失联判定与副本接管。
+    #[cfg(any(test, feature = "test-support"))]
     pub fn block_peer(&self, node_id: &NodeId) {
         self.blocked_peers.insert(node_id.clone(), ());
         if self.peers.remove(node_id).is_some() {
@@ -994,6 +1039,7 @@ impl FailoverManager {
     }
 
     /// 解除 [`Self::block_peer`] 施加的分区，允许再次接收其心跳。
+    #[cfg(any(test, feature = "test-support"))]
     pub fn unblock_peer(&self, node_id: &NodeId) {
         self.blocked_peers.remove(node_id);
         tracing::info!(node = %node_id.0, "fault injection: peer unblocked");
@@ -1002,17 +1048,12 @@ impl FailoverManager {
     /// 故障注入：在接下来的 `ms` 毫秒内不广播心跳。
     ///
     /// 传 0 立即恢复。用于模拟网络抖动/心跳延迟，观察对端失联判定。
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pause_heartbeat_for_ms(&self, ms: u64) {
         let until = crate::common::epoch_millis().saturating_add(ms);
         self.heartbeat_paused_until_ms
             .store(until, Ordering::Relaxed);
         tracing::info!(ms, "fault injection: heartbeat paused");
-    }
-
-    /// 故障注入：给本节点 HLC 施加时钟偏移（毫秒，可正可负）。
-    pub fn inject_hlc_drift_ms(&self, ms: i64) {
-        self.clock.inject_drift_ms(ms);
-        tracing::info!(ms, "fault injection: HLC drift injected");
     }
 
     /// Remove peers whose last heartbeat exceeds the failure timeout and return their info.
@@ -1032,7 +1073,13 @@ impl FailoverManager {
             .collect();
         let mut removed = Vec::new();
         for node_id in &stale {
-            if let Some((_, state)) = self.peers.remove(node_id) {
+            // remove_if 复检谓词：collect 与 remove 之间 handle_heartbeat
+            // 可能已刷新该 peer，无条件 remove 会把刚复活的健康 peer 瞬时
+            // 移出视图（gauge 同步漂移）。
+            if let Some((_, state)) = self.peers.remove_if(node_id, |_, state| {
+                state.last_heartbeat_ms > 0
+                    && now_ms.saturating_sub(state.last_heartbeat_ms) > timeout_ms
+            }) {
                 crate::metrics::dec_connected_peers();
                 removed.push((node_id.clone(), PeerInfo::from(&state)));
             }
@@ -1043,16 +1090,15 @@ impl FailoverManager {
         removed
     }
 
-    /// 声明本节点接管指定 workflow。
+    /// 声明本节点接管指定 workflow，返回裁决而非 `()`。
     ///
-    /// 返回裁决而非 `()`：退让与接管都是成功，但只有接管才允许调用方重调度
-    /// 任务。把两者压成 `Ok(())` 会让调用方在退让后照旧重调度——它操作的仍是
-    /// 一份没人真正持有的本地状态，而真正的 owner 还在别处推进同一工作流。
+    /// 裁决语义（退让与接管的区别、哪些结局允许重调度）见
+    /// `docs/architecture/failover.md`「退让不是终点」。
     ///
     /// # Errors
     ///
-    /// 如果本地 `WorkflowActor` adopt 失败、租约持久化失败、claim 序列化失败
-    /// 或网络广播失败，返回错误。
+    /// 本地 `WorkflowActor` adopt 失败、租约持久化失败、claim 序列化失败或
+    /// 网络广播失败时返回错误。
     pub async fn claim_workflow(&self, workflow_id: &WorkflowId) -> Result<ClaimOutcome> {
         if !self.role.can_orchestrate() {
             tracing::debug!(
@@ -1065,41 +1111,68 @@ impl FailoverManager {
         let now_ms = crate::common::epoch_millis();
         let now_monotonic = std::time::Instant::now();
         let lease_duration_ms = self.lease_duration_ms;
-        if let Some(existing) = self.leases.get(workflow_id) {
-            if existing.is_valid(now_ms, now_monotonic) {
-                if existing.node_id == self.node_id {
-                    return Ok(ClaimOutcome::AlreadyOwned);
-                }
-                // 租约仍有效且不属于本节点：直接退让，不通过字典序抢占。
-                // 故障转移的仲裁统一由调用方 `should_claim_workflow`（一致性哈希）决定，
-                // 避免两种策略互相矛盾导致脑裂。
-                tracing::info!(
-                    "workflow {} already claimed by {} with valid lease, deferring",
-                    workflow_id.0,
-                    existing.node_id.0
-                );
-                return Ok(ClaimOutcome::Deferred);
-            }
-        }
         let lease = LeaseEntry::new_with_monotonic(
             self.node_id.clone(),
             now_ms,
-            now_ms + lease_duration_ms,
+            now_ms.saturating_add(lease_duration_ms),
             lease_duration_ms,
         );
 
+        // 检查与写入在 DashMap entry 的分片写锁内一次完成（与 handle_claim
+        // 同一纪律）。detect 循环（本方法）与网络事件循环（handle_claim）并发：
+        // check-then-insert 两步分离时，本方法的无条件 insert 会在窗口内覆盖
+        // handle_claim 刚按 (timestamp, node_id) 全序仲裁写入的远端租约——本节点
+        // 输掉仲裁却持租约 adopt，形成瞬时双主（第 5 腿可收敛，副作用已重复）。
+        // 有效的外来租约一律退让：仲裁统一由调用方 `should_claim_workflow`
+        // （一致性哈希）决定，避免两种策略互相矛盾导致脑裂。
+        match self.leases.entry(workflow_id.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(occupied)
+                if occupied.get().is_valid(now_ms, now_monotonic) =>
+            {
+                if occupied.get().node_id == self.node_id {
+                    return Ok(ClaimOutcome::AlreadyOwned);
+                }
+                tracing::info!(
+                    "workflow {} already claimed by {} with valid lease, deferring",
+                    workflow_id.0,
+                    occupied.get().node_id.0
+                );
+                return Ok(ClaimOutcome::Deferred);
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
+                // 租约已过期：以本节点新租约原子替换。
+                occupied.insert(lease.clone());
+            }
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                vacant.insert(lease.clone());
+            }
+        }
+
         // 先落租约再 adopt：adopt 失败时回滚租约，避免“本地已接管但无租约”
         // 的双主窗口。广播失败不回滚——本地租约已有效，peers 可通过后续
-        // 心跳/重试 claim 收敛。
-        self.persist_lease(workflow_id, &lease)?;
-        self.leases.insert(workflow_id.clone(), lease);
+        // 心跳/重试 claim 收敛。持久化失败回滚内存侧写入（比对键匹配，与
+        // handle_claim 的补偿语义一致），使重启恢复面与内存面一致。
+        if let Err(e) = self.persist_lease(workflow_id, &lease).await {
+            self.leases.remove_if(workflow_id, |_, current| {
+                current.node_id == lease.node_id && current.claimed_at_ms == lease.claimed_at_ms
+            });
+            return Err(e);
+        }
 
         if let Err(e) = self.adopt_workflow(workflow_id).await {
-            self.remove_lease(workflow_id);
+            // 只回滚本次写入的租约：adopt 是异步的，期间远端 claim 可能已按
+            // (timestamp, node_id) 仲裁覆盖并持久化。无条件 `remove_lease`
+            // 会把赢家的租约一起删掉，形成租约真空。
+            self.remove_lease_if_owned(workflow_id, &lease).await;
             return Err(e);
         }
 
         crate::metrics::inc_failover_claims();
+        // 本节点已是该工作流的驱动者：副本来源不再指向任何对端。留着会让
+        // 下一轮检测把它当作对端的孤儿重复 claim。
+        if let Some(origins) = self.replica_origins.as_ref() {
+            origins.remove(workflow_id);
+        }
 
         let claim = OrchestratorClaim {
             node_id: self.node_id.clone(),
@@ -1134,9 +1207,59 @@ impl FailoverManager {
             claim: claim.clone(),
             signature,
         });
-        let data = postcard::to_allocvec(&WireEnvelope::wrap(msg)?)
-            .map_err(|e| crate::common::ActantError::Serialization(e.to_string()))?;
+        let data = crate::common::wire::encode_envelope(msg)?;
         self.network.broadcast(TOPIC_FAILOVER, data).await
+    }
+
+    /// 统一收尾 claim 结局：接管成功即重调度该工作流的在途任务，失败记错误日志。
+    ///
+    /// detect 循环、分区仲裁与待接管重试三处共用。「Adopted → 重调度」与
+    /// 「Err → 日志」必须成对出现——漏掉重调度会让接管的工作流停在无人驱动的
+    /// 状态——由本方法单点保证。pending_claims 的增删语义因调用方而异，
+    /// 由调用方在调用前自行处理。
+    ///
+    /// 副本落地（占位符 → Ready）是第二个重调度触发点，由
+    /// [`Self::retry_pending_claims`] 的 `AlreadyOwned` 分支负责：本方法在
+    /// 占位符上调用 reschedule 只会拿到空列表。
+    async fn process_claim_outcome(
+        &self,
+        wf_id: &WorkflowId,
+        outcome: Result<ClaimOutcome>,
+        context: &'static str,
+    ) {
+        match outcome {
+            Ok(ClaimOutcome::Adopted) => {
+                if let Err(e) = self.reschedule_workflow_tasks(wf_id).await {
+                    tracing::error!(
+                        workflow = %wf_id.0,
+                        error = %e,
+                        "failed to reschedule tasks after claim adoption"
+                    );
+                }
+                // adopt 只建立 Loading 占位符；对占位符的 reschedule 静默返回
+                // 空，而状态副本经 gossip 落地后没有任何再触发点——不保留
+                // 重试，孤儿工作流会在接管后永久停摆。占位符期间保留在待
+                // 接管表中逐轮重试（claim → AlreadyOwned → reschedule），
+                // 直到副本落地（is_placeholder 转假）后自然退出。
+                if self
+                    .orchestrator
+                    .as_ref()
+                    .is_some_and(|o| o.is_placeholder(wf_id))
+                {
+                    self.pending_claims
+                        .insert(wf_id.clone(), self.node_id.clone());
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(
+                    context = context,
+                    workflow = %wf_id.0,
+                    error = %e,
+                    "failed to claim workflow"
+                );
+            }
+        }
     }
 
     /// 验签后处理远端 claim。
@@ -1224,12 +1347,8 @@ impl FailoverManager {
             }
         }
 
-        // 未来时间戳上界：claim 时间戳超前本地时钟超过 failure_timeout
-        // （与心跳新鲜度窗口同源的偏移容差）一律拒绝。无上界时，恶意或严重
-        // 时钟偏移节点发出的 `now + 一年` claim 会在无有效租约分支被接受，
-        // 持久化的 `expires_at_ms` 随之巨大；节点重启后走墙钟恢复
-        // （`recover_leases_from_store`，无单调 deadline），该租约"永久有效"，
-        // 任何正常时间戳的 claim 都无法胜出——工作流接管被单条消息锁死。
+        // 时间戳上界校验（第 3 道）：容忍 failure_timeout_ms 的时钟偏移。
+        // 越界的具体后果见 `docs/architecture/failover.md`「入站 claim 的四道校验」。
         if claim.timestamp_ms.saturating_sub(now_ms) > self.failure_timeout_ms {
             tracing::warn!(
                 workflow = %claim.workflow_id.0,
@@ -1241,20 +1360,11 @@ impl FailoverManager {
             return;
         }
 
-        // claim 必须按 (timestamp_ms, node_id) 全序仲裁，不能无条件覆盖。
-        // 否则延迟/重放的旧 claim 会夺走正在驱动的 workflow；并发 claim
-        // 也可能让双方互相让位，最终无人驱动。
-        //
-        // 租约过期/不存在时接受任意时间戳的 claim 是**持久化模型的一部分**
-        // （过期租约可写入、由恢复期 lease_expired_at 清理，见
-        // leases_survive_manager_rebuild_from_store），但这也意味着签名
-        // 关闭的开放部署里，被重放的陈旧 claim 可在过期窗口内写入租约表；
-        // require_signed_records 模式下有 claimant 心跳新鲜度校验兜底。
-        //
         // 仲裁与写入在 DashMap entry 的分片写锁内一次完成：check-then-insert
         // 两步分离时，并发 claim(ts=200/210) 都可能基于旧租约判胜、后写者胜，
         // 旧 claim 覆盖新 claim，仲裁全序被破坏。胜出时在锁内写入租约，锁外
         // 仅补落盘（持久化失败不回滚内存侧租约，与既有语义一致）。
+        // 仲裁规则与四道校验见 `docs/architecture/failover.md`「入站 claim 的四道校验」。
         let lease_to_persist: Option<LeaseEntry> =
             match self.leases.entry(claim.workflow_id.clone()) {
                 dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
@@ -1292,7 +1402,7 @@ impl FailoverManager {
         // 使用 claimant 的时间戳作为基准，使租期时长在所有节点上一致，不受
         // 时钟偏差 / 网络 latency 影响。单调 deadline 以本节点接收时刻为起点，
         // 避免 NTP 跳变误判。
-        if let Err(e) = self.persist_lease(&claim.workflow_id, &lease) {
+        if let Err(e) = self.persist_lease(&claim.workflow_id, &lease).await {
             // 持久化失败：撤销本次内存写入（锁外补偿，比对键匹配），使重启
             // 恢复面与内存面一致——否则旧持久化租约在重启后复活，可能与
             // 已接管的新主形成双主窗口。撤销失败（期间又被并发写入覆盖）
@@ -1311,12 +1421,8 @@ impl FailoverManager {
             if let Err(e) = self.remove_active_workflow(&claim.workflow_id).await {
                 tracing::warn!(error = %e, workflow_id = %claim.workflow_id.as_str(), "failover: failed to remove active workflow");
             }
-            // 编排层让位之后，执行层也必须让位：撤销本地排队任务。只摘 slot 的话，
-            // 已入队但尚未出队的任务仍会被 Worker 取出执行——副作用在新旧两个主上
-            // 各发生一次，而完成回灌时 slot 已删、结果被静默丢弃。
-            //
-            // 已经出队（`inflight`/执行中）的任务无法从队列撤销，由派发前的
-            // `dispatch_permitted` 租约所有权校验拦截。
+            // 编排层让位之后执行层也必须让位（撤销本地排队任务）；已出队部分
+            // 由 `dispatch_permitted` 拦截。见 failover.md「让位」。
             // 先取出句柄再 await：`self.scheduler.lock()` 的临时守卫活到 match
             // 结束，若把 await 放进 match 分支，parking_lot 守卫会跨 await 持有
             // （每个分片都被它锁住，且 future 不再是 Send）。
@@ -1342,16 +1448,16 @@ impl FailoverManager {
         LeaseEntry::new_with_monotonic(
             claim.node_id.clone(),
             claim.timestamp_ms,
-            claim.timestamp_ms + lease_duration_ms,
+            claim.timestamp_ms.saturating_add(lease_duration_ms),
             lease_duration_ms,
         )
     }
 
     pub async fn reschedule_workflow_tasks(&self, workflow_id: &WorkflowId) -> Result<()> {
-        let result = self
-            .call_workflow(workflow_methods::RESCHEDULE_INCOMPLETE_TASKS, workflow_id)
+        let tasks: Vec<crate::common::TaskDefinition> = self
+            .workflow
+            .call_decode(workflow_methods::RESCHEDULE_INCOMPLETE_TASKS, workflow_id)
             .await?;
-        let tasks: Vec<crate::common::TaskDefinition> = messaging::decode(&result.payload)?;
 
         for task_def in &tasks {
             crate::metrics::inc_failover_reschedules();
@@ -1421,10 +1527,6 @@ impl FailoverManager {
         }
     }
 
-    pub fn heartbeat_interval_ms(&self) -> u64 {
-        self.heartbeat_interval_ms
-    }
-
     pub fn failure_timeout_ms(&self) -> u64 {
         self.failure_timeout_ms
     }
@@ -1434,7 +1536,11 @@ impl FailoverManager {
     }
 
     /// 返回所有活跃租约（workflow_id, node_id, claimed_at_ms, expires_at_ms）。
-    pub fn active_leases(&self) -> Vec<(String, String, u64, u64)> {
+    ///
+    /// 测试观测用：租约表的生产出口是 `dispatch_permitted` / detect 循环，
+    /// 快照仅用于断言租约生命周期。
+    #[cfg(test)]
+    pub(crate) fn active_leases(&self) -> Vec<(String, String, u64, u64)> {
         self.leases
             .iter()
             .map(|ref_multi| {
@@ -1464,35 +1570,6 @@ impl FailoverManager {
         self.local_available_capacity
             .store(available, Ordering::Relaxed);
         self.local_max_capacity.store(max, Ordering::Relaxed);
-    }
-
-    /// Update a peer's capacity snapshot.
-    pub fn update_peer_capacity(&self, node_id: NodeId, available: u32, max: u32) {
-        if let Some(mut peer) = self.peers.get_mut(&node_id) {
-            peer.available_slots = available;
-            peer.max_slots = max;
-            drop(peer);
-            self.bump_peers_version();
-        }
-    }
-
-    /// Returns a snapshot of all peer capacities for task routing.
-    pub fn get_peer_capacities(
-        &self,
-    ) -> std::collections::HashMap<NodeId, (u32, u32, Option<String>)> {
-        self.peers
-            .iter()
-            .map(|ref_multi| {
-                (
-                    ref_multi.key().clone(),
-                    (
-                        ref_multi.value().available_slots,
-                        ref_multi.value().max_slots,
-                        ref_multi.value().endpoint_addr.clone(),
-                    ),
-                )
-            })
-            .collect()
     }
 
     /// 启动心跳发送和故障检测循环。
@@ -1549,24 +1626,38 @@ impl FailoverManager {
         cancel_tx
     }
 
-    /// 检测失效 peer 并按一致性哈希接管 orphan workflow。
+    /// 检测失效 peer 并接管孤儿 workflow（一轮六条腿的编排）。
     ///
-    /// 先把失联 peer 清出视图：孤儿 workflow 取自它最后一次心跳声明的活跃集，
-    /// 而接管选举的候选集合只包含存活节点（活跃 peer + 本节点）——否则孤儿
-    /// workflow 可能被哈希给已失联的节点，永远无人接管。
+    /// 每腿的判据、执行顺序与理由见 `docs/architecture/failover.md`「六条处置腿」。
     ///
-    /// 单个 workflow 接管或重调度失败只记录错误并继续处理其他 workflow，避免一个
-    /// 损坏状态阻塞整批故障恢复。
+    /// 本地约束：
+    /// - 先把失联 peer 清出视图，选举候选集只含存活节点，否则孤儿可能被哈希给
+    ///   已失联节点；
+    /// - 视图清理对所有角色执行（纯 Worker 节点的路由候选也依赖 `peers`，
+    ///   失联条目不删会无界累积），接管/选举本身仍按角色门控；
+    /// - 单个 workflow 接管或重调度失败只记日志并继续，避免一个损坏状态阻塞
+    ///   整批恢复。
     pub async fn detect_and_claim_failed_nodes(&self) {
-        if !self.role.can_orchestrate() {
-            return;
-        }
         let stale = self.expire_stale_peers();
         if !stale.is_empty() {
             tracing::info!(
                 removed = stale.len(),
                 "expired stale peers before failure detection"
             );
+        }
+        // 来源表只在副本随工作流一同存在时才有意义：工作流已终态/被淘汰的
+        // 条目必须清掉，否则长跑进程里表会随「见过的副本总数」无界增长。
+        if let (Some(origins), Some(inventory)) = (
+            self.replica_origins.as_ref(),
+            self.active_inventory.as_ref(),
+        ) {
+            if !origins.is_empty() {
+                let snapshot = inventory.snapshot();
+                origins.retain(|workflow_id, _| snapshot.set.contains(workflow_id));
+            }
+        }
+        if !self.role.can_orchestrate() {
+            return;
         }
         let now_ms = crate::common::epoch_millis();
         let timeout_ms = self.failure_timeout_ms();
@@ -1581,6 +1672,7 @@ impl FailoverManager {
                 .map(|e| e.key().0.clone())
                 .collect();
             ids.push(my_id.0.clone());
+            ids.sort();
             ids
         };
 
@@ -1606,8 +1698,9 @@ impl FailoverManager {
             let settled = self.fail_outbound_tasks_to(node_id).await;
             failed_nodes.insert(node_id.clone());
 
-            // 孤儿清单取自 peer 最后一次心跳声明的活跃集：它在失联判定的时刻
-            // 之前一直由对端刷新，因此就是"对端失联时仍在驱动的工作流"。
+            // 孤儿清单取自 peer 最后一次心跳声明的活跃集。心跳清单之外还有一类
+            // 孤儿——工作流在死者两次心跳之间提交，清单里从未出现过它——由
+            // 第 6 腿按「副本来源」独立扫描（见 `adopt_orphaned_replicas`）。
             if info.active_workflows.is_empty() {
                 // 纯执行器失联：没有孤儿 workflow，第 2 腿已处置完毕。
                 if settled > 0 {
@@ -1632,24 +1725,16 @@ impl FailoverManager {
             // 存活节点，而非将所有 workflow 发往
             // ID 最低的单个节点。
             for wf_id in &info.active_workflows {
-                if !should_claim_workflow(&wf_id.0, &my_id.0, candidate_ids.clone()) {
+                if !should_claim_workflow(&wf_id.0, &my_id.0, &candidate_ids) {
                     continue;
                 }
-                match self.claim_workflow(wf_id).await {
-                    Ok(ClaimOutcome::Adopted) => {
-                        self.pending_claims.remove(wf_id);
-                        if let Err(e) = self.reschedule_workflow_tasks(wf_id).await {
-                            tracing::error!(
-                                "failed to reschedule tasks for workflow {}: {}",
-                                wf_id.0,
-                                e
-                            );
-                        }
-                    }
-                    // 本节点原本就持有有效租约：已由本地驱动，不能再重调度，
-                    // 否则会把 Running 任务重置并重复入队。退让同样不是错误，
-                    // 但需要保留在待接管表中逐轮重试。
-                    Ok(ClaimOutcome::AlreadyOwned) => {
+                let outcome = self.claim_workflow(wf_id).await;
+                // 本节点原本就持有有效租约：已由本地驱动，不能再重调度，
+                // 否则会把 Running 任务重置并重复入队。退让同样不是错误，
+                // 但需要保留在待接管表中逐轮重试；claim 失败不进表，
+                // 由 process_claim_outcome 记录，下一轮检测再试。
+                match &outcome {
+                    Ok(ClaimOutcome::Adopted | ClaimOutcome::AlreadyOwned) => {
                         self.pending_claims.remove(wf_id);
                     }
                     Ok(outcome) => {
@@ -1660,10 +1745,10 @@ impl FailoverManager {
                         );
                         self.pending_claims.insert(wf_id.clone(), node_id.clone());
                     }
-                    Err(e) => {
-                        tracing::error!("failed to claim workflow {}: {}", wf_id.0, e);
-                    }
+                    Err(_) => {}
                 }
+                self.process_claim_outcome(wf_id, outcome, "failure detection")
+                    .await;
             }
         }
 
@@ -1675,26 +1760,19 @@ impl FailoverManager {
         // 第 3 腿：重试上一轮被退让的接管。入口是本表而不是 peer 视图，
         // 因为触发退让的 peer 当轮已被移出视图（见 `pending_claims` 的文档）。
         self.retry_pending_claims().await;
+        // 第 6 腿：心跳清单覆盖不到的孤儿——按「副本来源」扫描（见
+        // `adopt_orphaned_replicas`）。它不受"死者是否在视图里"约束。
+        self.adopt_orphaned_replicas().await;
         // 第 5 腿：分区恢复收敛——存活 peer 与本节点的活跃工作流重叠时仲裁。
         self.arbitrate_lease_overlaps().await;
         // 第 4 腿：上一轮 scheduler 拒绝的重调度任务。
         self.retry_pending_reschedules().await;
     }
 
-    /// 分区恢复收敛（第 5 腿）：存活 peer 的活跃工作流与本节点持有的租约重叠时，
-    /// 双方可能都在驱动同一工作流。
+    /// 分区恢复收敛（第 5 腿）：存活 peer 的活跃工作流与本节点租约重叠时仲裁。
     ///
-    /// 经典场景：对称分区超过 `lease_duration` 后恢复——claim 广播在分区内丢失
-    /// （gossip 不重放），`expire_leases` 又对本节点活跃租约无条件续租；恢复后
-    /// 双方心跳互见，但 detect 循环只处理已判死的 peer，`handle_heartbeat` 对
-    /// 存活 peer 的重叠不做处置——双方各自续租、各自派发直到一方重启。
-    ///
-    /// 处置：本节点广播当前租约的 claim（时间戳取 `claimed_at_ms`，**不刷新**——
-    /// 续租式刷新会让两侧比较失去稳定基准），对端收到后按
-    /// `(timestamp_ms, node_id)` 全序与本端租约比较，恰好一方胜出；对端的对称
-    /// 扫描保证双向仲裁。输家经 `handle_claim` 移除 active 集合，停止续租与
-    /// 派发，收敛到单主。周期性检测覆盖广播与续租交错的竞态窗口——未决的
-    /// 下一轮心跳重试。
+    /// 场景、判据与「重播 claim 时不刷新时间戳」的理由见
+    /// `docs/architecture/failover.md`「六条处置腿」第 5 腿。
     async fn arbitrate_lease_overlaps(&self) {
         let now_ms = crate::common::epoch_millis();
         let now_monotonic = std::time::Instant::now();
@@ -1735,25 +1813,9 @@ impl FailoverManager {
             } else {
                 // 租约已失效但工作流仍在驱动（expire_leases 续租窗口内）：走完整
                 // claim 重置租约并广播，让对端参与仲裁。
-                match self.claim_workflow(&wf_id).await {
-                    Ok(ClaimOutcome::Adopted) => {
-                        if let Err(e) = self.reschedule_workflow_tasks(&wf_id).await {
-                            tracing::error!(
-                                "failed to reschedule tasks for workflow {}: {}",
-                                wf_id.0,
-                                e
-                            );
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::error!(
-                            "failed to re-claim lapsed lease for workflow {}: {}",
-                            wf_id.0,
-                            e
-                        );
-                    }
-                }
+                let outcome = self.claim_workflow(&wf_id).await;
+                self.process_claim_outcome(&wf_id, outcome, "partition-heal arbitration")
+                    .await;
             }
         }
     }
@@ -1777,6 +1839,7 @@ impl FailoverManager {
                 .map(|e| e.key().0.clone())
                 .collect();
             ids.push(self.node_id.0.clone());
+            ids.sort();
             ids
         };
         let pending: Vec<(WorkflowId, NodeId)> = self
@@ -1801,47 +1864,89 @@ impl FailoverManager {
                 );
                 continue;
             }
-            if !should_claim_workflow(&wf_id.0, &self.node_id.0, candidate_ids.clone()) {
+            if !should_claim_workflow(&wf_id.0, &self.node_id.0, &candidate_ids) {
                 continue;
             }
-            match self.claim_workflow(&wf_id).await {
+            let outcome = self.claim_workflow(&wf_id).await;
+            match &outcome {
                 Ok(ClaimOutcome::Adopted) => {
                     self.pending_claims.remove(&wf_id);
                     tracing::info!(
                         workflow = %wf_id.0,
                         "deferred claim succeeded on retry"
                     );
+                }
+                // 已持有有效租约。占位符仍在：本轮无任务可派发，但**必须保留**
+                // 条目——副本落地（APPLY_FULL_STATE）本身不触发重调度。
+                Ok(ClaimOutcome::AlreadyOwned) => {
+                    let still_loading = self
+                        .orchestrator
+                        .as_ref()
+                        .is_some_and(|o| o.is_placeholder(&wf_id));
+                    if still_loading {
+                        continue;
+                    }
+                    // 副本刚落地：接管时的 reschedule 打在占位符上返回空，之后
+                    // 没有第二个触发点，这里补一次。restore 已把槽内任务全部
+                    // reset 为 Pending，不会重置并重复执行在途任务。
                     if let Err(e) = self.reschedule_workflow_tasks(&wf_id).await {
                         tracing::error!(
-                            "failed to reschedule tasks for workflow {}: {}",
-                            wf_id.0,
-                            e
+                            workflow = %wf_id.0,
+                            error = %e,
+                            "failed to reschedule tasks after state copy landed"
                         );
                     }
-                }
-                Ok(ClaimOutcome::AlreadyOwned) => {
-                    // 已持有有效租约：工作流已在驱动，不重复重调度。
                     self.pending_claims.remove(&wf_id);
+                    continue;
                 }
                 // 仍退让：租约尚未到期，保留待下轮。
                 Ok(_) => {}
-                Err(e) => {
-                    tracing::error!("failed to claim workflow {} on retry: {}", wf_id.0, e);
-                }
+                Err(_) => {}
             }
+            self.process_claim_outcome(&wf_id, outcome, "pending claim retry")
+                .await;
         }
     }
 
-    /// 入站心跳的身份与信任校验。
+    /// 接管「心跳清单从未包含」的孤儿：判据是状态副本来源（第 6 腿）。
     ///
-    /// `endpoint_addr` 是完整 `EndpointAddr` 编码（hex postcard，或 bootstrap
-    /// 配置使用的 `id@ip:port` 简写），身份取其 endpoint id。依次应用
-    /// （任一失败拒绝并 warn）：
-    /// 1. 成员校验：`allowed_peer_ids` 非空时，心跳的 endpoint id 必须在
-    ///    列表内（gossip 侧旁路的封闭；直连侧另有 ALPN 白名单）；
-    /// 2. 签名校验：`require_signed_records` 开启时，心跳必须携带有效签名，
-    ///    且签名公钥须等于 `endpoint_addr` 中的 endpoint id——节点无法伪造
-    ///    他人身份的节点记录。
+    /// 覆盖的两类缺口、不按一致性哈希筛选的理由与重复执行边界见
+    /// `docs/architecture/failover.md`「六条处置腿」第 6 腿。
+    async fn adopt_orphaned_replicas(&self) {
+        let Some(origins) = self.replica_origins.as_ref() else {
+            return;
+        };
+        if origins.is_empty() {
+            return;
+        }
+        let now_ms = crate::common::epoch_millis();
+        let timeout_ms = self.failure_timeout_ms();
+        let live: HashSet<NodeId> = self
+            .peers
+            .iter()
+            .filter(|entry| {
+                entry.value().role.can_orchestrate()
+                    && now_ms.saturating_sub(entry.value().last_heartbeat_ms) <= timeout_ms
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        let orphaned: Vec<WorkflowId> = origins
+            .iter()
+            .filter(|entry| !live.contains(entry.value()))
+            .map(|entry| entry.key().clone())
+            .collect();
+        for wf_id in orphaned {
+            let outcome = self.claim_workflow(&wf_id).await;
+            self.process_claim_outcome(&wf_id, outcome, "orphaned replica")
+                .await;
+        }
+    }
+
+    /// 入站心跳的身份与信任校验，顺序为成员白名单 → 签名有效性 →
+    /// 时间戳新鲜度，任一失败即拒绝并 warn。
+    ///
+    /// 各项覆盖面、开放模式例外与时间戳双向容差的理由见
+    /// `docs/guide/deployment.md`「信任与生产模式」。
     fn verify_heartbeat(&self, hb: &NodeHeartbeat) -> bool {
         // 开放模式（无白名单、不要求签名）无需解析地址：心跳只用于容量视图。
         if self.allowed_peer_ids.is_empty() && !self.require_signed_records {
@@ -1868,16 +1973,16 @@ impl FailoverManager {
         if !self.require_signed_records {
             return true;
         }
-        // 重放防御：签名覆盖 timestamp_ms，但接收方新鲜度用本地时钟——不校验
-        // 发送方时间戳时，捕获的旧签名心跳可被无限重放，让死亡节点永久占据
-        // peer 视图。容差 = failure_timeout_ms（与失联判定同窗；跨节点时钟
-        // 偏差侵蚀该窗口的既有语义不变）。
+        // 时间戳新鲜度校验：容差取 failure_timeout_ms，且必须双向。
+        // 两侧容差的理由见 `docs/guide/deployment.md`「信任与生产模式」。
         let now_ms = crate::common::epoch_millis();
-        if now_ms.saturating_sub(hb.timestamp_ms) > self.failure_timeout_ms {
+        let skew_ms = now_ms.abs_diff(hb.timestamp_ms);
+        if skew_ms > self.failure_timeout_ms {
             tracing::warn!(
                 node = %hb.node_id.0,
                 ts = hb.timestamp_ms,
-                "heartbeat rejected: sender timestamp older than failure_timeout (replay?)"
+                skew_ms = skew_ms,
+                "heartbeat rejected: sender timestamp outside failure_timeout window (replay?)"
             );
             return false;
         }
@@ -1905,7 +2010,18 @@ impl FailoverManager {
             return false;
         };
         let sig = iroh::Signature::from_bytes(&sig_arr);
-        match pk.verify(&Self::signing_payload(hb), &sig) {
+        let payload = match Self::signing_payload(hb) {
+            Ok(payload) => payload,
+            Err(e) => {
+                tracing::warn!(
+                    node = %hb.node_id.0,
+                    error = %e,
+                    "heartbeat rejected: failed to serialize signing payload"
+                );
+                return false;
+            }
+        };
+        match pk.verify(&payload, &sig) {
             Ok(()) => true,
             Err(_) => {
                 tracing::warn!(node = %hb.node_id.0, "heartbeat rejected: signature verification failed");
@@ -1923,6 +2039,7 @@ impl FailoverManager {
         if hb.node_id != self.node_id && !self.verify_heartbeat(hb) {
             return;
         }
+        #[cfg(any(test, feature = "test-support"))]
         if hb.node_id != self.node_id && self.blocked_peers.contains_key(&hb.node_id) {
             tracing::debug!(
                 node = %hb.node_id.0,
@@ -1942,6 +2059,7 @@ impl FailoverManager {
                 node_id: hb.node_id.clone(),
                 last_heartbeat_ms: 0,
                 active_workflows: HashSet::new(),
+                inventory_version: 0,
                 available_slots: 0,
                 max_slots: 0,
                 endpoint_addr: None,
@@ -1952,7 +2070,13 @@ impl FailoverManager {
                 draining: false,
             });
             peer.last_heartbeat_ms = received_at_ms;
-            peer.active_workflows = hb.active_workflows.iter().cloned().collect();
+            // 增量同步：代际相同说明本拍没带清单（或重发同一代），保留缓存；
+            // 代际不同则本拍携带该代完整清单（空清单 = 对端确实没有活跃
+            // 工作流；代际回退 = 对端重启，首拍必为全量）。
+            if hb.inventory_version != peer.inventory_version {
+                peer.active_workflows = hb.active_workflows.iter().cloned().collect();
+                peer.inventory_version = hb.inventory_version;
+            }
             peer.available_slots = hb.available_slots;
             peer.max_slots = hb.max_slots;
             peer.endpoint_addr = hb.endpoint_addr.clone();
@@ -1988,31 +2112,32 @@ impl FailoverManager {
     pub async fn expire_leases(&self) {
         let now_ms = crate::common::epoch_millis();
         let now_monotonic = std::time::Instant::now();
-        let active = match self.active_workflow_ids().await {
-            Ok(ids) => ids,
-            Err(e) => {
-                tracing::warn!(error = %e, "failover: failed to get active workflow ids");
-                return;
+        // 共享清单快照直接用于成员判断，避免每秒把全量 ID 再复制成 HashSet。
+        let inventory_snapshot: Option<Arc<ActiveInventorySnapshot>> =
+            self.active_inventory.as_ref().map(|inv| inv.snapshot());
+        let fallback_active: Option<HashSet<WorkflowId>> = if inventory_snapshot.is_none() {
+            match self.active_workflow_ids().await {
+                Ok(ids) => Some(ids.into_iter().collect()),
+                Err(e) => {
+                    tracing::warn!(error = %e, "failover: failed to get active workflow ids");
+                    return;
+                }
             }
+        } else {
+            None
         };
-        let active_set: HashSet<WorkflowId> = active.into_iter().collect();
+        let is_active = |workflow_id: &WorkflowId| match (
+            inventory_snapshot.as_ref(),
+            fallback_active.as_ref(),
+        ) {
+            (Some(snapshot), _) => snapshot.set.contains(workflow_id),
+            (_, Some(set)) => set.contains(workflow_id),
+            _ => false,
+        };
 
-        // 租约仲裁语义：本节点活跃 workflow 即续租。
-        //
-        // - 本节点持有、workflow 仍在本节点 active_set：**无条件续租**——本地
-        //   延长到期时间并持久化，不走 claim→adopt→广播→全 peer persist 的
-        //   重选路径，消除每个 lease_duration 周期的写放大；也避免过期后参与
-        //   接管选举、输给新加入 peer 时出现租约无人持有的窗口（分区自愈）。
-        //
-        //   反双主依赖 handle_claim 的时序契约：远端节点 claim 成功后广播
-        //   claim，本节点收到即 remove_active_workflow，workflow 退出
-        //   active_set，下一轮 expire_leases 不再为其续租，旧主让位。claim
-        //   与心跳走同一传输通道；若 claim 通知丢失，claimer 会在后续
-        //   detect_and_claim_failed_nodes 循环中重新 claim，窗口由
-        //   `lease_duration_ms > failure_timeout_ms` 的配置约束兜底。
-        //
-        // - 其余过期租约（非本节点持有，或 workflow 已不活跃）：移除。
-        //   过期失效路径仅对非活跃 workflow 生效。
+        // 两类结局：本节点活跃工作流续租，其余过期条目移除。续租为何不走
+        // 重选路径、为何不刷新 claimed_at_ms，见 `docs/architecture/failover.md`
+        // 「租约续期」。
         let mut lapsed_own_active: Vec<WorkflowId> = Vec::new();
         let mut expired: Vec<WorkflowId> = Vec::new();
         for entry in self.leases.iter() {
@@ -2020,7 +2145,7 @@ impl FailoverManager {
             if lease.is_valid(now_ms, now_monotonic) {
                 continue;
             }
-            if lease.node_id == self.node_id && active_set.contains(wf_id) {
+            if lease.node_id == self.node_id && is_active(wf_id) {
                 lapsed_own_active.push(wf_id.clone());
             } else {
                 expired.push(wf_id.clone());
@@ -2028,19 +2153,41 @@ impl FailoverManager {
         }
 
         for wf_id in &expired {
-            self.remove_lease(wf_id);
+            self.leases.remove(wf_id);
+        }
+        // 过期租约与续租各自合并为一次写事务：逐 key 提交在 `Sync` 模式下是
+        // 每租约一次 fsync，活跃工作流规模上千时这条周期路径会持续占用
+        // LMDB 写锁与磁盘。
+        if let Some(ref store) = self.store {
+            if !expired.is_empty() {
+                let keys: Vec<String> = expired.iter().map(lease_store_key).collect();
+                let store = store.clone();
+                // 周期路径的同步 LMDB 写经 spawn_blocking（理由同 persist_lease）。
+                let delete_result =
+                    match tokio::task::spawn_blocking(move || store.delete_batch(&keys)).await {
+                        Ok(inner) => inner,
+                        Err(e) => Err(crate::common::ActantError::Storage(format!(
+                            "lease expire task panicked: {e}"
+                        ))),
+                    };
+                if let Err(e) = delete_result {
+                    tracing::warn!(
+                        count = expired.len(),
+                        error = %e,
+                        "failed to delete expired leases"
+                    );
+                }
+            }
         }
 
+        let mut renewed_batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(lapsed_own_active.len());
         for wf_id in &lapsed_own_active {
-            let renewed = LeaseEntry::new_with_monotonic(
-                self.node_id.clone(),
-                now_ms,
-                now_ms + self.lease_duration_ms,
-                self.lease_duration_ms,
-            );
             // 续租在 entry 分片写锁内复检「仍为本节点持有」：判陈旧与写入
             // 分离时，并发的远端 claim（handle_claim）可能刚覆盖租约，无条件
             // 续租会把租约改写回本节点——远端新主与本节点双双驱动（双主）。
+            // 续租只延长 expires_at_ms 与单调 deadline，保持 claimed_at_ms
+            // 不变：分区愈合仲裁（handle_claim）按 (claimed_at_ms, node_id)
+            // 全序裁定归属，续租式刷新会让两侧比较失去稳定基准。
             let renewed = match self.leases.entry(wf_id.clone()) {
                 dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                     let current = occupied.get();
@@ -2052,6 +2199,12 @@ impl FailoverManager {
                         );
                         None
                     } else {
+                        let renewed = LeaseEntry::new_with_monotonic(
+                            self.node_id.clone(),
+                            current.claimed_at_ms,
+                            now_ms.saturating_add(self.lease_duration_ms),
+                            self.lease_duration_ms,
+                        );
                         occupied.insert(renewed.clone());
                         Some(renewed)
                     }
@@ -2061,28 +2214,76 @@ impl FailoverManager {
             let Some(renewed) = renewed else {
                 continue;
             };
-            // 持久化失败保留旧租约记录，下一轮 expire_leases 重试续租。
-            if let Err(e) = self.persist_lease(wf_id, &renewed) {
-                tracing::warn!(
+            match encode_lease(&renewed) {
+                Ok(data) => renewed_batch.push((lease_store_key(wf_id), data)),
+                Err(e) => tracing::warn!(
                     workflow = %wf_id.0,
                     error = %e,
-                    "failed to persist renewed lease for active workflow"
-                );
-                continue;
+                    "failed to encode renewed lease"
+                ),
             }
             tracing::debug!(
                 workflow = %wf_id.0,
                 "renewed lapsed lease for active workflow owned by this node"
             );
         }
+        // 持久化失败只让存储中的租约停在旧到期时间：本进程内仍按新 deadline
+        // 有效（不会在本轮后立刻重试续租），崩溃重启后该租约可能被提前接管，
+        // 由 claim 通知（本节点收到即让位）与 lease_duration > failure_timeout
+        // 的配置约束兜底。
+        if let Some(ref store) = self.store {
+            if !renewed_batch.is_empty() {
+                let store = store.clone();
+                let renew_result = match tokio::task::spawn_blocking(move || {
+                    store.put_batch(&renewed_batch)
+                })
+                .await
+                {
+                    Ok(inner) => inner,
+                    Err(e) => Err(crate::common::ActantError::Storage(format!(
+                        "lease renew task panicked: {e}"
+                    ))),
+                };
+                if let Err(e) = renew_result {
+                    tracing::warn!(
+                        count = lapsed_own_active.len(),
+                        error = %e,
+                        "failed to persist renewed leases"
+                    );
+                }
+            }
+        }
     }
 
-    /// 从内存与持久化存储中移除租约。
-    fn remove_lease(&self, wf_id: &WorkflowId) {
-        self.leases.remove(wf_id);
+    /// 仅当内存租约仍属于 `lease` 时删除（内存 + 持久化）。
+    ///
+    /// adopt 失败回滚与持久化失败回滚共用：并发 claim 可能已覆盖条目，
+    /// 比对 owner + claimed_at 后才允许删除。
+    async fn remove_lease_if_owned(&self, wf_id: &WorkflowId, lease: &LeaseEntry) {
+        let removed = self
+            .leases
+            .remove_if(wf_id, |_, current| {
+                current.node_id == lease.node_id && current.claimed_at_ms == lease.claimed_at_ms
+            })
+            .is_some();
+        if removed {
+            self.delete_persisted_lease(wf_id).await;
+        }
+    }
+
+    /// 同步写经 spawn_blocking（理由同 [`Self::persist_lease`]）。
+    async fn delete_persisted_lease(&self, wf_id: &WorkflowId) {
         if let Some(ref store) = self.store {
-            let key = format!("{}{}", STORE_KEY_LEASE, wf_id.0);
-            if let Err(e) = store.delete(&key) {
+            let store = store.clone();
+            let key = lease_store_key(wf_id);
+            let delete_result = match tokio::task::spawn_blocking(move || store.delete(&key)).await
+            {
+                Ok(inner) => inner,
+                Err(e) => Err(crate::common::ActantError::Storage(format!(
+                    "lease delete task panicked: {e}"
+                ))),
+            };
+            if let Err(e) = delete_result {
                 tracing::warn!(
                     "failed to delete expired lease for workflow {}: {}",
                     wf_id.0,
@@ -2092,21 +2293,27 @@ impl FailoverManager {
         }
     }
 
-    fn persist_lease(&self, workflow_id: &WorkflowId, lease: &LeaseEntry) -> Result<()> {
+    /// 同步 LMDB 写经 spawn_blocking：`Sync` 模式下 commit 含 fsync（~3ms），
+    /// 直接在 async 上下文执行会把 tokio worker 整个停在磁盘 IO 上——本节点
+    /// 的 handle_claim 位于网络消息接收路径，阻塞会拖慢心跳/claim 处理。
+    async fn persist_lease(&self, workflow_id: &WorkflowId, lease: &LeaseEntry) -> Result<()> {
         if let Some(ref store) = self.store {
-            let persisted = PersistedLease {
-                node_id: lease.node_id.clone(),
-                claimed_at_ms: lease.claimed_at_ms,
-                expires_at_ms: lease.expires_at_ms,
-            };
-            let data = rkyv::to_bytes::<rkyv::rancor::Error>(&persisted)
-                .map_err(|e| crate::common::ActantError::Serialization(e.to_string()))?;
-            let key = format!("{}{}", STORE_KEY_LEASE, workflow_id.0);
-            store.put(&key, &data)?;
+            let store = store.clone();
+            let key = lease_store_key(workflow_id);
+            let data = encode_lease(lease)?;
+            tokio::task::spawn_blocking(move || store.put(&key, &data))
+                .await
+                .map_err(|e| {
+                    crate::common::ActantError::Storage(format!("lease persist task panicked: {e}"))
+                })??;
         }
         Ok(())
     }
 
+    /// 启动期一次性同步扫描 + 过期清理：在 `with_config`（同步构造）内调用，
+    /// 属已接受的启动路径阻塞（与 identity.key 同口径）；运行期租约写全部
+    /// 走 [`Self::persist_lease`] / [`Self::delete_persisted_lease`] 的
+    /// spawn_blocking 通道。
     fn recover_leases_from_store(&self) {
         if let Some(ref store) = self.store {
             let entries = match store.scan_prefix(STORE_KEY_LEASE) {
@@ -2117,6 +2324,9 @@ impl FailoverManager {
                 }
             };
             let now_ms = crate::common::epoch_millis();
+            // 启动期一次性清理的失效条目合并删除：逐 key 提交在 `Sync` 模式下
+            // 会让重启延迟随历史租约数量线性增长。
+            let mut stale_keys: Vec<String> = Vec::new();
             for (key, data) in entries {
                 let wf_id_str = key.strip_prefix(STORE_KEY_LEASE).unwrap_or(&key);
                 let wf_id = WorkflowId(wf_id_str.to_string());
@@ -2134,13 +2344,7 @@ impl FailoverManager {
                                 now_ms,
                                 "discarding future-dated lease from store beyond drift tolerance"
                             );
-                            if let Err(e) = store.delete(&key) {
-                                tracing::warn!(
-                                    "failed to delete future-dated lease {}: {}",
-                                    wf_id_str,
-                                    e
-                                );
-                            }
+                            stale_keys.push(key);
                         } else if now_ms < persisted.expires_at_ms {
                             // 从持久化恢复的租约无单调基线，回退墙钟比较。
                             self.leases.insert(
@@ -2151,17 +2355,22 @@ impl FailoverManager {
                                     persisted.expires_at_ms,
                                 ),
                             );
-                        } else if let Err(e) = store.delete(&key) {
-                            tracing::warn!("failed to delete expired lease {}: {}", wf_id_str, e);
+                        } else {
+                            stale_keys.push(key);
                         }
                     }
                     Err(e) => {
                         tracing::warn!("corrupt lease entry {}: {:?}", wf_id_str, e);
-                        if let Err(e) = store.delete(&key) {
-                            tracing::warn!("failed to delete corrupt lease {}: {}", wf_id_str, e);
-                        }
+                        stale_keys.push(key);
                     }
                 }
+            }
+            if let Err(e) = store.delete_batch(&stale_keys) {
+                tracing::warn!(
+                    count = stale_keys.len(),
+                    error = %e,
+                    "failed to delete stale leases during recovery"
+                );
             }
         }
     }

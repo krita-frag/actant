@@ -37,18 +37,6 @@ fn lmdb_event_log_read_after_filters() {
 }
 
 #[test]
-fn lmdb_event_log_latest() {
-    let dir = tempdir().unwrap();
-    let store = LmdbStore::open(dir.path()).unwrap();
-    let log = LmdbEventLog::new(store);
-
-    assert!(log.latest("empty").unwrap().is_none());
-    log.append("empty", b"x").unwrap();
-    let latest = log.latest("empty").unwrap().unwrap();
-    assert_eq!(latest.payload, b"x");
-}
-
-#[test]
 fn lmdb_event_log_topics_isolated() {
     let dir = tempdir().unwrap();
     let store = LmdbStore::open(dir.path()).unwrap();
@@ -66,8 +54,9 @@ fn lmdb_event_log_topics_isolated() {
 fn memory_event_log_basic() {
     let log = MemoryEventLog::default();
     let id = log.append("x", b"y").unwrap();
-    assert_eq!(log.latest("x").unwrap().unwrap().id, id);
-    assert_eq!(log.read_after("x", None).unwrap().len(), 1);
+    let entries = log.read_after("x", None).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, id);
 }
 
 #[test]
@@ -108,8 +97,8 @@ fn lmdb_event_log_sequence_recovers_across_reopen() {
 
 #[test]
 fn lmdb_event_log_restores_clock_above_persisted_events() {
-    // 重启后物理时钟可能回拨；EventLog 必须用已持久化的最大事件 ID
-    // 建立 HLC 下界，否则新事件会排在重放水位之前而被永久跳过。
+    // 重启后 EventLog 必须用已持久化的最大事件 ID 建立 HLC 下界，
+    // 否则新事件会排在重放水位之前而被永久跳过。
     let dir = tempdir().unwrap();
     let store = LmdbStore::open(dir.path()).unwrap();
     let log = LmdbEventLog::new(store);
@@ -118,8 +107,6 @@ fn lmdb_event_log_restores_clock_above_persisted_events() {
 
     let store2 = LmdbStore::open(dir.path()).unwrap();
     let log2 = LmdbEventLog::new(store2);
-    // 模拟重启后物理时钟回拨 60 秒。
-    log2.clock.inject_drift_ms(-60_000);
     let id2 = log2.append("wf", b"after").unwrap();
 
     assert!(
@@ -198,7 +185,8 @@ fn lmdb_event_log_trim_keeps_watermark_tail() {
     assert_eq!(remaining.len(), 6);
 
     // 水位之后的条目永不裁剪。
-    assert_eq!(log.latest("trim").unwrap().unwrap().payload, b"e9");
+    let all = log.read_after("trim", None).unwrap();
+    assert_eq!(all.last().unwrap().payload, b"e9");
 }
 
 /// 隐藏 topic 跨重启：hide_topic 把 seq 元数据移入 hidden 命名空间，

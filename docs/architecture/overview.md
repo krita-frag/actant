@@ -17,7 +17,7 @@ Actant 的身份 = **P2P 无中心 fabric + ERH 能力分发 + 进程级隔离 +
 
 | 层级 | 位置 | 职责 | 边界约束 |
 | --- | --- | --- | --- |
-| 第 1 层 Rust 核心 | `crates/actant-common` + `crates/actant-core` | 共享类型 + 框架主体（Actor、DAG、调度、持久化、网络、Capability、事件总线）；载荷为不透明 `Vec<u8>` | 不感知任何 Python 概念 |
+| 第 1 层 Rust 核心 | `crates/actant-common` + `crates/actant-core` | 共享类型 + 框架主体（Actor、DAG、调度、持久化、网络、数据面 `Store`、事件通道）；载荷为不透明 `Vec<u8>` | 不感知任何 Python 概念 |
 | PyO3 边界 | `src/`（`src/py/`） | Rust 与 Python 的唯一通道 | 封装 Rust 原语；maturin 编译入口 |
 | 第 2 层 Python 封装 | `actant/` | `Runtime` / `Layer` / effect 原语 / capability 声明 / `@task` / `@flow` / 异常镜像 | cloudpickle 序列化 payload，Rust 不解析语义 |
 | 第 3 层 用户扩展 | 仓库外 | 业务路由、定时任务、资源管理、监控、DSL 变体 | 由用户自行实现 |
@@ -31,7 +31,7 @@ Actant 的身份 = **P2P 无中心 fabric + ERH 能力分发 + 进程级隔离 +
 | 执行域 | 解析时机 | 典型扩展面 | 运行期成本 |
 | --- | --- | --- | --- |
 | 构造期定稿 | `build_time` | `RuntimeBuilder::with_*` 注入的 trait 缝、`PyRoutePolicy` 桥 | 一次 vtable 调用；无 PyO3 setter，不可热替换 |
-| 运行期解析 | `runtime` | `rt.layer(...).chain(...)` 的 capability handler | handler 链 + 注册表查表 / 编解码 / Actor 邮箱往返 |
+| 运行期解析 | `runtime` | `rt.layer(...).chain(...)` 的 capability handler | Python handler 链；`Store` 无 handler 时直连 Rust 数据面（无注册表 / 编解码 / Actor 往返） |
 
 路由、调度、任务分发、传输广播与事件日志落盘位于每任务 / 每消息路径（`hot_path=true`），一律在构造期定稿；`ask` / `perform` / `emit` 只用于数据面与观测面。具体条目、验收强度与未覆盖方向以清单为准，边界与理由见[框架契约](framework-contract.md)。
 
@@ -52,17 +52,23 @@ Actant 的身份 = **P2P 无中心 fabric + ERH 能力分发 + 进程级隔离 +
 | --- | --- |
 | `runtime::actor` | Actor trait、邮箱、ActorSystem facade |
 | `runtime::state` | LMDB store、HLC 与事件日志 |
-| `runtime::capability` | Capability / Handler / Layer（`runtime` 域；Rust 核心内无生产调用者，由 PyO3 桥发起） |
+| `runtime::dispatcher` | 进程池 worker 调度、帧协议与硬超时/崩溃回收 |
+| `runtime::capability` | 数据面 `Store` 执行器（`runtime` 域）。`RuntimeBuilder::build` 安装本节点 LMDB 句柄；`perform("Store", ...)` 由 PyO3 桥发起，直接读写存储，核心内部无调用者 |
 | `runtime::network` | iroh 传输、gossip topic、直连请求响应 |
+| `runtime::blobs` | 内容寻址 blob 存储（FsStore）与跨节点流式拉取协议 |
 | `runtime::workflow` | DAG、Orchestrator、Worker、调度、故障转移与 gossip |
+| `runtime::quota` / `runtime::batch` | 命名配额计数与 batch 进度 |
+| `runtime::context` / `runtime::events` | Runtime 生命周期编排与观测 tap / 结果通道 |
 | `runtime::builder` | 将上述子系统按依赖顺序装配成 `Runtime` |
 | `metrics` / `observability` | 指标与 tracing 初始化 |
 
-`runtime::workflow` 的子模块：`dag`（DAG 与执行状态）、`orchestrator`（状态机与事件溯源）、`scheduler`（调度策略，见[调度器](scheduler.md)）、`failover`（租约故障转移，见[故障转移](failover.md)）、`gossip`（工作流快照复制）、`actor`（Actor 化封装）、`messaging`（消息编解码）、`runtime`（Worker 执行循环）。
+`runtime::workflow` 的子模块：`dag`（DAG 与执行状态）、`orchestrator`（状态机与事件溯源）、`scheduler`（调度策略，见[调度器](scheduler.md)）、`route`（路由策略）、`failover`（租约故障转移，见[故障转移](failover.md)）、`gossip`（工作流快照复制）、`actor`（Actor 化封装）、`messaging`（消息编解码）、`runtime`（Worker 执行循环）。
 
 ### Actor 运行时
 
-Actor 是统一执行引擎：DAG、状态机、事件溯源都是 Actor 特例。
+Actor 是系统组件专用的本地消息面：`WorkflowActor` / `DagGossipActor` 两个内部
+系统 Actor 经它协作；`FailoverManager` 由后台循环直驱，不经 Actor 消息面。DAG 与
+编排状态机由 `WorkflowActor` 独占持有，事件溯源是独立的 `EventLog`，均不是 Actor。
 
 | 类型 | 职责 |
 | --- | --- |

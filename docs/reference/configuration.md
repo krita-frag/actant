@@ -63,7 +63,6 @@ ALPN，不受此约束）。
 | --- | --- | --- |
 | `preset` | `str \| None` | `None` |
 | `bootstrap_nodes` | `list[str] \| None` | `None` |
-| `hlc_max_drift_ms` | `int` | `500` |
 | `max_pending_direct_requests` | `int` | `1024` |
 | `gossip_bootstrap_peers` | `list[str] \| None` | `None` |
 | `max_message_size` | `int` | `16777216` |
@@ -107,8 +106,8 @@ Gossip 同步配置。所有字段的默认值取自 Rust ``GossipConfig::defaul
 本地持久化配置（LMDB）。
 
 ``map_size`` 是 mmap 虚拟地址上限，不预分配磁盘；``sync_mode`` 取
-``"sync"`` / ``"group_commit"`` / ``"no_sync"``，``flush_interval_ms``
-仅在 ``"group_commit"`` 下生效。
+``"sync"``（提交即 fsync，默认）或 ``"no_sync"``（跳过 fsync，依赖
+OS page cache 刷盘）。
 
 | 参数 | 类型 | 默认值 |
 | --- | --- | --- |
@@ -116,7 +115,6 @@ Gossip 同步配置。所有字段的默认值取自 Rust ``GossipConfig::defaul
 | `map_size` | `int \| None` | `None` |
 | `max_dbs` | `int \| None` | `None` |
 | `sync_mode` | `str \| None` | `None` |
-| `flush_interval_ms` | `int \| None` | `None` |
 
 ## 环境变量
 

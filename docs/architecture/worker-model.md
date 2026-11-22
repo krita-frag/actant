@@ -2,9 +2,9 @@
 
 ## 对等节点
 
-Actant 是 P2P 对等混合架构：每个节点同时是编排器与执行器。启动一个 `Runtime` 即在该节点自动启动一个 Worker（含 `SchedulerActor`，负责并发槽位、任务超时、优雅 drain）。显式指定 `data_dir` 时节点默认使用 `preset="local"`（公网 DNS + relay 发现）；未指定时使用临时目录并默认 `preset="none"`（仅 loopback）。内网部署应显式设置 `preset="none"` 并配置 bootstrap。发现模式见[部署指南](../guide/deployment.md)。
+Actant 是 P2P 对等混合架构：每个节点同时是编排器与执行器。启动一个 `Runtime` 即在该节点自动启动一个 Worker（内含任务队列 `TaskQueue`；并发槽位、任务超时、优雅 drain 由 Worker 负责）。内网部署应显式设置 `preset="none"` 并配置 bootstrap。默认 preset 规则见[部署指南](../guide/deployment.md)。
 
-`rt.serve()` 在 tokio 后台 spawn worker 守护循环（订阅 P2P topic + 任务执行循环），非阻塞。
+`rt.start()` 在 tokio 后台 spawn worker 守护循环（订阅 P2P topic + 任务执行循环），非阻塞；重复调用幂等。
 
 ## 进程级任务隔离
 
@@ -34,13 +34,39 @@ Rust `ProcessTaskDispatcher` 与 worker 子进程通过 stdio 长度前缀二进
 
 主循环：
 
-1. 启动网络事件循环，订阅 task / heartbeat / DAG state / cancel 等 topic。
+1. 启动网络事件循环，订阅 `wf-state-req` / `wf-state-resp` / `cancel` 等 topic
+   （heartbeat / failover / heads 由 FailoverManager 订阅）。
 2. 启动远端结果重试循环与取消 TTL 清理循环。
-3. 获取 `TaskEnqueued` 专用 `Notify` 信号——`SchedulerActor` 在 `enqueue` 后触发 `notify_task_enqueued()` 唤醒 Worker 拉取任务。
+3. 获取 `TaskEnqueued` 专用 `Notify` 信号——入队侧在 `enqueue` 后 `notify_one()` 唤醒 Worker 拉取任务。
 4. 为每个任务获取 semaphore 槽位，注册 cancel flag，执行或转发任务。
 5. 将结果投递回 origin 节点或本地 `WorkflowActor`。
 
 关闭顺序：`Worker::shutdown` 只发送取消信号；真正的 drain、任务线程池关闭与 iroh endpoint 关闭由 `Runtime::shutdown` 编排，保证 Actor、dispatcher、网络按固定顺序退出，避免 Drop 阶段互相等待。
+
+### 批量预取
+
+主循环每轮按当前并发上限重算批量大小，并钳制到 `[prefetch_min, prefetch_max]`
+（`prefetch_max` 构造时已归一化为 ≥ `prefetch_min`）。一次 `dequeue_batch` 最多
+拉取该批量到本地 inflight 队列：队列有积压时 N 次出队调用降为 1 次，且出队与
+派发解耦——prefetch 后即可开始 dispatch，dispatcher 线程池更快填满。
+
+队列空时先 `dequeue_batch` 一次（立即返回空集合），再等待 `TaskEnqueued` 专用
+`Notify` 信号（入队侧 `enqueue` 后 `notify_one()`），无忙轮询。
+`Notify::notify_waiters()` 不存储信号，但正确性不受影响：Worker 每次被唤醒后会
+循环 `dequeue_batch` 直到队列空，处理任务期间错过的 notify 由下一次循环兜底。
+
+批量 `limit` 恒 ≥ 1（`prefetch_min` 构造时已 `.max(1)` 归一化），不存在单任务
+退化分支；`prefetch_tasks` 始终返回非空 Vec（队列为空时阻塞直到有任务）。
+
+## 本地派发的状态迁移
+
+远端任务经 gossip 的 `MARK_TASK_RUNNING` 进入 Running；本地派发路径**也必须**做
+状态迁移，不能只记 `TaskDispatched` 历史。否则任务在整个执行期间仍是 `Pending`，
+本地任务的真实失败与「编排合成的、从未派发的失败」无法区分——`handle_task_failure`
+的迟到守卫据此丢弃前者，重试永不触发、任务永远停在 Pending。
+
+该迁移必须是同步 `call` 而非 fire-and-forget `send`：状态先于结果回灌生效，
+否则极快任务的结果帧可能先于本次迁移到达，被守卫误判。
 
 ## 指标与日志边带
 
@@ -52,27 +78,32 @@ Rust `ProcessTaskDispatcher` 与 worker 子进程通过 stdio 长度前缀二进
 
 ## 取消模型
 
-读 stdin 的线程持续处理 `Cancel` 帧：到达即为当前任务（或下一个待分配任务）设置取消事件。执行线程仅在 `_execute_with_retries` 的尝试间检查点与 `_interruptible_sleep` 段内协作退出。硬超时后的强杀回收由 Rust 负责，子进程只做协作配合。
+读 stdin 的线程持续处理 `Cancel` 帧：到达即为当前任务（或下一个待分配任务）设置取消事件。帧正文携带 `force_after_ms`：`> 0` 时由子进程的 `TaskContext` 启动宽限定时器，到期后强制执行 `on_cancel` 清理钩子（`0` 为立即执行）。宽限只能在执行进程生效——钩子注册在那里，父进程的定时器调不到。执行线程在 `_execute_with_retries` 的尝试间检查点与 `_interruptible_sleep` 段内协作退出；硬超时后的强杀回收由 Rust 负责。
+
+取消请求在 Rust 侧必须**双写**：置任务 `cancel_flag`，并在「派发前取消」注册表
+（`cancelled_tasks`）中登记。只置 flag 时，还在调度器队列里、主循环尚未为其注册
+flag 的任务无 flag 可置，本地取消会被静默丢弃——任务照常执行到完成，
+`propagate=True` 的级联取消形同虚设。远端与本地两条取消路径同此纪律。
 
 ## 崩溃故障转移
 
-worker 进程崩溃（非逻辑失败、非硬超时）属基础设施级失败：任务清空 `target_node` 重新入队，由路由器重选本地或远端节点执行。重路由受 `crash_failover_max_attempts`（默认 3）上限约束，达到上限才降级为正常失败路径。超时与业务失败不参与该上限。
+worker 进程崩溃（非逻辑失败、非硬超时）属基础设施级失败：任务清空 `target_node` 重新入队，由路由器重选本地或远端节点执行。重路由受 `crash_failover_max_attempts` 上限约束（默认值见[配置参考](../reference/configuration.md)），达到上限才降级为正常失败路径。超时与业务失败不参与该上限。
 
 派发前会探测空闲 worker 是否仍存活；若 Dispatch 帧写入失败（worker 恰在领用后退出），dispatcher 换一个 worker 重试一次，只有重试仍失败才把错误交给上层，因此这类基础设施抖动不消耗 `crash_failover_max_attempts`。
 
 ## 可调参数
 
-Worker 行为由 `actant.actant._ActantConfig` 控制。高层 `Runtime` 暴露 `config` 入口与一组便捷参数（`max_concurrent_tasks` / `default_task_timeout_ms` / `drain_timeout_secs` / `remote_fallback_delay_ms` / `scheduler`），二者互斥：提供 `config` 时便捷参数被忽略。
+Worker 行为由 `actant.actant._ActantConfig` 控制。高层 `Runtime` 暴露 `config` 入口与一组便捷参数（`max_concurrent_tasks` / `default_task_timeout_ms` / `drain_timeout_secs` / `remote_fallback_delay_ms` / `scheduler`），二者互斥：同时给出会抛 `InvalidStateError`，避免便捷参数被静默忽略。
 
 常用字段：`max_concurrent_tasks`、`num_worker_processes`、`crash_failover_max_attempts`、`default_task_timeout_ms`、`drain_timeout_secs`、`remote_fallback_delay_ms`、`starvation_timeout_ms`、`node_quotas`、`scheduler`。完整字段、类型与默认值见 [配置项](../reference/configuration.md)。
 
 `num_worker_processes`、`crash_failover_max_attempts`、`starvation_timeout_ms`、`node_quotas` 仅可通过 `_ActantConfig` 配置。
 
-**配置面结论**：`_ActantConfig` / `_NetworkConfig` / `_GossipConfig` / `_FailoverConfig` / `_StoreConfig` 的属性访问器是扁平数据搬运，不引入行为分派；当前规模（约 59 个）不再拆分或抽象，新增配置项必须同时提供默认值、docstring 与 `actant.pyi` 声明，并按 `advanced` 级别进入 API 快照。
+**配置面结论**：`_ActantConfig` / `_NetworkConfig` / `_GossipConfig` / `_FailoverConfig` / `_StoreConfig` 的属性访问器是扁平数据搬运，不引入行为分派；以 `actant.pyi` 为准（数量随配置面增减），不拆分、不抽象；新增配置项必须同时提供默认值、docstring 与 `actant.pyi` 声明，并按 `advanced` 级别进入 API 快照。
 
-任务超时、重试、崩溃故障转移、远程回退由 Worker 与 `FailoverActor`、`SchedulerActor` 协同处理；重试语义由 Rust 侧配置（`retries` / `retry_delay_ms`）驱动。
+任务超时、重试、崩溃故障转移、远程回退由 Worker 与 `FailoverManager`、`TaskQueue` 协同处理；重试语义由 Rust 侧配置（`retries` / `retry_delay_ms`）驱动。
 
-**执行行为不能**通过 Python 层 `Execute` capability 覆盖。`Runtime.layer(...).chain(handler)` 只登记在 Python 侧，不参与 Rust 内部 dispatch；要改执行行为须走 Rust 侧 `RuntimeBuilder`。
+**执行行为不能**通过 Python 层 capability handler 覆盖。`Runtime.layer(...).chain(handler)` 只登记在 Python 侧，不参与 Rust 内部 dispatch；要改执行行为须走 Rust 侧 `RuntimeBuilder`。
 
 ## 相关页面
 

@@ -1,11 +1,12 @@
 """热路径静态护栏：每任务 / 每消息路径不得出现动态分派与 GIL 附加。
 
 性能边界靠结构守，不靠数值阈值：Rust 引擎的热路径文件只允许调用构造期冻结的
-trait 句柄（一次 vtable 调用），不允许经 ``CapabilityRuntime`` 三动词查注册表、
-编解码、走 Actor 邮箱往返，也不允许在 tokio worker 上附加 GIL。
+trait 句柄（一次 vtable 调用），不允许重新引入运行期 capability 动态分派
+（查注册表、编解码、走 Actor 邮箱往返），也不允许在 tokio worker 上附加 GIL。
 
 只禁**调用形态**，不禁类型名与网络帧序列化：``context.rs`` 合法持有
-``CapabilityRuntime``，热路径本来就用 postcard 编码帧。
+``CapabilityRuntime``（构造期已安装的 `perform_store` 直连不在禁止范围内），
+热路径本来就用 postcard 编码帧。
 
 新增热路径文件要同步登记 ``_HOT_PATH_FILES``；白名单本身由
 ``test_hot_path_whitelist_files_exist`` 保证不过期。
@@ -37,9 +38,9 @@ _HOT_PATH_FILES = (
 )
 
 _FORBIDDEN_IN_HOT_PATH: tuple[tuple[str, str], ...] = (
-    (r"CapabilityRuntime::(?:ask|perform|emit)", "CapabilityRuntime 三动词"),
-    (r"\.(?:ask|perform|emit)::<", "capability 三动词 turbofish"),
-    (r"\bcapability\.(?:ask|perform|emit)\(", "capability 三动词方法调用"),
+    (r"CapabilityRuntime::(?:ask|perform|emit)", "运行期 capability 动态分派"),
+    (r"\.(?:ask|perform|emit)::<", "capability turbofish 动态分派"),
+    (r"\bcapability\.(?:ask|perform|emit)\(", "capability 方法动态分派"),
     (r"Python::(?:attach|try_attach|with_gil)", "PyO3 GIL 附加"),
 )
 

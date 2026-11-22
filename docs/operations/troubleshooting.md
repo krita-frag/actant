@@ -63,7 +63,7 @@
 
 **现象**：任务多次重新入队，最终失败。
 
-**原因**：worker 崩溃触发故障转移，受 `crash_failover_max_attempts`（默认 3）约束。
+**原因**：worker 崩溃触发故障转移，受 `crash_failover_max_attempts` 约束（默认值见[配置参考](../reference/configuration.md)）。
 
 **处理**：
 
@@ -77,8 +77,8 @@
 
 **处理**：
 
-- Python `Runtime` 未显式传 `data_dir` 时默认 `none`（临时身份）；显式给 `data_dir` 才是 `local`。
-- CLI 未传 `--data-dir` 时不启动 iroh，只是单进程 worker，不参与 P2P。
+- 默认 preset 由 `data_dir` 是否显式给定决定，规则与 CLI 行为见
+  [部署指南](../guide/deployment.md)。
 - 检查 `ACTANT_DISCOVERY` 是否覆盖了配置。
 - `none` 模式至少要配置 `bootstrap_nodes`（完整 endpoint_addr）；其中的
   endpoint id 会自动用于 gossip 引导。只有仅掌握 endpoint id 时才需要

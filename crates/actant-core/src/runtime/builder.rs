@@ -15,7 +15,7 @@ use crate::runtime::network::Transport;
 use crate::runtime::state::{LmdbStore, Store};
 use crate::runtime::workflow::orchestrator::Orchestrator;
 use crate::runtime::workflow::Worker;
-use crate::runtime::workflow::{ActorScheduler, FailoverManager, SchedulerActor};
+use crate::runtime::workflow::{FailoverManager, TaskQueue};
 
 const FORBIDDEN_SYSTEM_DIRS: &[&str] = &[
     "/",
@@ -36,6 +36,22 @@ const FORBIDDEN_SYSTEM_DIRS: &[&str] = &[
     "C:\\ProgramData",
 ];
 
+/// 解析持久化目录：显式参数优先，其次 `config.store.data_dir`。
+///
+/// builder 与 PyO3 绑定层共用本函数，保证两个入口的优先级不会漂移。
+pub fn resolve_data_dir(
+    explicit: Option<String>,
+    config: &crate::common::ActantConfig,
+) -> Result<String, ActantError> {
+    explicit
+        .or_else(|| config.store.data_dir.clone())
+        .ok_or_else(|| {
+            ActantError::Config(
+                "data_dir is required: pass it explicitly or set config.store.data_dir".into(),
+            )
+        })
+}
+
 /// 校验 operator 提供的 `data_dir` 配置。
 ///
 /// 黑名单语义：黑名单目录是 `data_dir` 的**祖先（或相等）即拒绝**，而非仅
@@ -47,7 +63,7 @@ const FORBIDDEN_SYSTEM_DIRS: &[&str] = &[
 /// 实现为从候选路径逐级向上找到第一个已存在的祖先做 canonicalize（消除
 /// symlink 差异，如 macOS `/var` → `/private/var`），再把其余字面量组件拼回
 /// 后比对；黑名单项同样 canonicalize 后比对。
-pub fn validate_data_dir(data_dir: &str) -> Result<(), ActantError> {
+pub(crate) fn validate_data_dir(data_dir: &str) -> Result<(), ActantError> {
     let trimmed = data_dir.trim();
     if trimmed.is_empty() {
         return Err(ActantError::Config("data_dir must not be empty".into()));
@@ -97,14 +113,18 @@ pub fn validate_data_dir(data_dir: &str) -> Result<(), ActantError> {
 
 /// 初始化 actor 系统（系统 actor 专用本地运行时，无持久化）。
 ///
+/// `config` 来自 [`ActantConfig::actor`]：mailbox 容量与单 Actor stop 超时
+/// 必须在此传入，否则 `ActorSystem::new` 会使用默认值，配置项静默失效。
 /// 工作流恢复由 orchestrator 的统一工作流历史承载；mailbox 与 actor 状态
 /// 均为进程内存活对象，跨重启不保留。
-pub fn init_actor_system(
+pub(crate) fn init_actor_system(
     node_id: &NodeId,
+    config: &crate::common::ActorConfig,
     tap: &EventTap,
 ) -> Result<Arc<ActorSystem>, ActantError> {
     let system = Arc::new(
         ActorSystem::new()
+            .with_config(config.clone())
             .with_node_id(node_id.clone())
             .with_tap(tap.clone()),
     );
@@ -156,7 +176,16 @@ fn load_or_create_identity(data_dir: &Path) -> Result<iroh::SecretKey, ActantErr
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&path, key.to_bytes())
+        // create_new 防两进程并发首启互相覆写身份（unix 分支同语义）。
+        // Windows 无 0600 的直接等价物：ACL 收紧未实现，密钥继承卷默认
+        // 权限——data_dir 应放在受限目录（见 sla-baseline 已知边界）。
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| ActantError::Config(format!("failed to create identity.key: {e}")))?;
+        file.write_all(&key.to_bytes())
             .map_err(|e| ActantError::Config(format!("failed to write identity.key: {e}")))?;
     }
     tracing::info!("generated new node identity key at {}", path.display());
@@ -217,31 +246,38 @@ fn normalize_allowed_peer_ids(peers: &[String]) -> Result<Vec<String>, ActantErr
 ///
 /// `event_log_override` 非 `None` 时以注入实现替换默认 LMDB 事件日志
 ///（无 store 的纯内存场景注入值同样生效）。
-pub async fn init_orchestrator(
+pub(crate) async fn init_orchestrator(
     data_dir: Option<&str>,
     node_id: &NodeId,
     config: &ActantConfig,
     event_log_override: Option<Arc<dyn crate::runtime::state::event_log::EventLog>>,
-) -> Result<Arc<Orchestrator>, ActantError> {
+) -> Result<Orchestrator, ActantError> {
     if let Some(dir) = data_dir {
         let db_path = Path::new(dir).join("orchestrator");
         // orchestrator 子存储与主存储使用同一 StoreConfig（map_size / max_dbs /
-        // sync_mode），保证持久化语义一致。
-        let store = LmdbStore::open_with_config(&db_path, &config.store)
-            .map_err(|e| ActantError::Storage(format!("failed to open store: {}", e)))?;
+        // sync_mode），保证持久化语义一致。LMDB open（mmap + 可能 fsync）是
+        // 阻塞 IO，挪到阻塞线程池，与本文件外 `Store::open_with_config` 的
+        // 口径一致。
+        let store_config = config.store.clone();
+        let store = tokio::task::spawn_blocking(move || {
+            LmdbStore::open_with_config(&db_path, &store_config)
+        })
+        .await
+        .map_err(|e| ActantError::Storage(format!("store open task panicked: {e}")))?
+        .map_err(|e| ActantError::Storage(format!("failed to open store: {}", e)))?;
         let async_store = Store::new(store.clone());
         let event_log = event_log_override.unwrap_or_else(|| {
             Arc::new(crate::runtime::state::event_log::LmdbEventLog::new(
                 store.clone(),
             ))
         });
-        Ok(Arc::new(
+        Ok(
             Orchestrator::recover(async_store, config.clone(), Some(event_log.clone()))
                 .await
                 .map_err(|e| ActantError::Workflow(format!("orchestrator recover failed: {}", e)))?
                 .with_node_id(node_id.clone())
                 .with_event_log(event_log),
-        ))
+        )
     } else {
         let mut orchestrator = Orchestrator::new()
             .with_node_id(node_id.clone())
@@ -249,13 +285,15 @@ pub async fn init_orchestrator(
         if let Some(event_log) = event_log_override {
             orchestrator = orchestrator.with_event_log(event_log);
         }
-        Ok(Arc::new(orchestrator))
+        Ok(orchestrator)
     }
 }
 
 /// [`init_worker`] 的参数。
-pub struct WorkerInitParams<'a> {
+pub(crate) struct WorkerInitParams<'a> {
     pub node_id: &'a NodeId,
+    /// payload 签名密钥（结果回灌验签用；空 = 开发模式禁用）。
+    pub signing_key: &'a [u8],
     pub network: &'a Arc<dyn Transport>,
     /// 观测 tap（Worker 生命周期 / 日志出口）。
     pub tap: EventTap,
@@ -266,7 +304,7 @@ pub struct WorkerInitParams<'a> {
     /// 预构造远端路由策略。`None` 使用内置 `DefaultRoutePolicy`。
     pub route_policy: Option<Arc<dyn crate::runtime::workflow::RoutePolicy>>,
     /// 预构造调度器（注入）。`Some` 时忽略 `scheduler_kind` 字符串——
-    /// 直接以该实现 spawn（包为 SchedulerActor）。
+    /// 该实现被 [`TaskQueue::external`] 包装后作为 Worker 的队列。
     pub scheduler: Option<Arc<dyn crate::runtime::workflow::Scheduler>>,
     /// 本地编排回灌桥开关，透传给 Worker。Python 绑定层保持 false。
     pub orchestrator_ingest: bool,
@@ -284,24 +322,25 @@ pub struct WorkerInitParams<'a> {
 
 /// 初始化 worker runtime。
 ///
-/// 调度器被封装为 [`SchedulerActor`] 并在 `actor_system` 中 spawn；
-/// `Worker` 通过 [`ActorScheduler`] 客户端与 Actor 交互，
-/// 调度状态由 Actor 持有。
-pub async fn init_worker(params: WorkerInitParams<'_>) -> Result<Worker, ActantError> {
-    let scheduler_actor_id = ActorId::scheduler(params.node_id);
-    // 入队唤醒信号由 InnerScheduler 持有：SchedulerActor 与 Worker 共享同一
-    // `Arc<Notify>`——Actor 在 enqueue 后 notify，Worker 在等待新任务时
-    // notified，事件驱动唤醒不经过事件系统。
+/// 调度器是进程内共享的 [`TaskQueue`]——不经过 Actor 消息协议，
+/// 因此出队不受编解码尺寸上限约束。
+pub(crate) async fn init_worker(params: WorkerInitParams<'_>) -> Result<Worker, ActantError> {
+    // 入队唤醒信号由 TaskQueue 持有：队列与 Worker 共享同一 `Arc<Notify>`——
+    // 入队侧在 enqueue 后 notify，Worker 在等待新任务时 notified，
+    // 事件驱动唤醒不经过事件系统。
     // 注入的现成调度器优先；字符串 kind 仅选择内置实现。
     let task_enqueued_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-    let scheduler_actor = if let Some(scheduler) = params.scheduler.clone() {
-        SchedulerActor::with_notify(task_enqueued_notify.clone()).with_scheduler(scheduler)?
+    let queue: Arc<TaskQueue> = if let Some(scheduler) = params.scheduler.clone() {
+        // 注入实现：队列操作转发给它，唤醒信号由包装层补齐。
+        Arc::new(TaskQueue::external(scheduler, task_enqueued_notify.clone()))
     } else {
         match params.scheduler_kind {
-            scheduler_kind::FIFO => SchedulerActor::with_notify(task_enqueued_notify.clone()),
-            scheduler_kind::PRIORITY => {
-                SchedulerActor::with_notify(task_enqueued_notify.clone()).with_priority()?
+            scheduler_kind::FIFO => {
+                Arc::new(TaskQueue::fifo_with_notify(task_enqueued_notify.clone()))
             }
+            scheduler_kind::PRIORITY => Arc::new(TaskQueue::priority_with_notify(
+                task_enqueued_notify.clone(),
+            )),
             other => {
                 return Err(ActantError::Config(format!(
                     "unknown scheduler kind '{}': expected one of: {}, {}",
@@ -312,22 +351,6 @@ pub async fn init_worker(params: WorkerInitParams<'_>) -> Result<Worker, ActantE
             }
         }
     };
-    // 在 spawn 前提取共享内部状态引用，用于 ActorScheduler 的 enqueue 快路径。
-    // shared_inner 返回 Arc<InnerScheduler>，Actor 持有同一 Arc 的克隆。
-    // 此后 ActorScheduler::enqueue 直接调用 InnerScheduler::enqueue（async，
-    // 但不经 actor 往返），
-    // 绕过 Actor 消息往返（postcard 编解码 + 邮箱调度 + 响应通道）。
-    let fast_inner = scheduler_actor.shared_inner();
-    params
-        .actor_system
-        .spawn(scheduler_actor_id.clone(), scheduler_actor)
-        .await?;
-
-    let actor_scheduler = Arc::new(ActorScheduler::with_fast_path(
-        scheduler_actor_id.clone(),
-        params.actor_system.clone(),
-        fast_inner.clone(),
-    ));
 
     let failover_cb = params.failover.clone();
     let worker = Worker::new(
@@ -338,14 +361,13 @@ pub async fn init_worker(params: WorkerInitParams<'_>) -> Result<Worker, ActantE
             result_feed: params.result_feed,
             task_notify: task_enqueued_notify,
         },
-        actor_scheduler,
+        queue,
         params.task_dispatcher,
         params.worker_config,
+        params.signing_key.to_vec(),
         params.tokio_handle,
     )
     .with_actor_system(params.actor_system.clone())
-    .with_fast_scheduler(fast_inner)
-    .with_scheduler_actor_id(scheduler_actor_id)
     .with_orchestrator_ingest(params.orchestrator_ingest)
     .with_capacity_callback(Arc::new(move |available, max| {
         failover_cb.update_local_capacity(available, max);
@@ -370,6 +392,13 @@ pub async fn init_worker(params: WorkerInitParams<'_>) -> Result<Worker, ActantE
 /// 构建 [`crate::runtime::Runtime`] 的 builder。
 ///
 /// 顺序构造：network → store → actor → workflow → capability。
+///
+/// 已知边界：network 建立之后的装配步骤（订阅 / init_worker）若失败，
+/// 返回路径依赖各资源的 Drop 回收——worker 进程由 dispatcher 的
+/// kill-on-drop 保证，但 iroh endpoint 的 Arc drop 不发送关闭帧，会在
+/// 长驻进程中滞留到 QUIC idle timeout（仅产生 "Aborting ungracefully"
+/// 告警噪声，无功能影响）。彻底闭环需把 build 尾部整体收进带清理的
+/// 作用域，借用结构改动不成比例，此处以文档明示。
 pub struct RuntimeBuilder {
     node_id: NodeId,
     config: ActantConfig,
@@ -379,14 +408,11 @@ pub struct RuntimeBuilder {
     route_policy: Option<Arc<dyn crate::runtime::workflow::RoutePolicy>>,
     task_dispatcher: Option<Arc<dyn TaskDispatcher>>,
     transport: Option<Arc<dyn Transport>>,
-    discovery: Option<Arc<dyn crate::runtime::network::Discovery>>,
     event_log: Option<Arc<dyn crate::runtime::state::event_log::EventLog>>,
     /// 本地编排回灌桥：Rust 原生 DAG 提交路径的依赖推进需要它。
     /// **默认关闭**——Python 绑定层由事件泵承担同职责，双重回灌会产生
     /// 重试裁决竞态；仅 Rust 嵌入方（无事件泵）应显式开启。
     orchestrator_ingest: bool,
-    /// 覆盖配置中的拓扑角色。`None` 时用 `config.worker.role`。
-    role: Option<crate::common::NodeRole>,
 }
 
 /// 构建期 wire 密钥租约。
@@ -431,22 +457,15 @@ impl RuntimeBuilder {
             route_policy: None,
             task_dispatcher: None,
             transport: None,
-            discovery: None,
             event_log: None,
             orchestrator_ingest: false,
-            role: None,
         }
     }
 
-    /// 覆盖节点拓扑角色，优先于 `config.worker.role`。
-    pub fn with_role(mut self, role: crate::common::NodeRole) -> Self {
-        self.role = Some(role);
-        self
-    }
-
-    /// 生效的拓扑角色：显式覆盖优先，否则取配置。
+    /// 生效的拓扑角色：节点拓扑角色由 `config.worker.role` 声明（构建期的
+    /// 唯一来源，role 覆盖曾以 `with_role` 提供但因零调用方删除）。
     fn effective_role(&self) -> crate::common::NodeRole {
-        self.role.unwrap_or(self.config.worker.role)
+        self.config.worker.role
     }
 
     /// 启用本地编排回灌桥。
@@ -462,7 +481,7 @@ impl RuntimeBuilder {
 
     /// 注入自定义任务调度器。
     ///
-    /// 替换内置的 priority/fifo [`SchedulerActor`] 装配。注入时
+    /// 替换内置的 priority/fifo [`TaskQueue`] 装配。注入时
     /// `config.worker.scheduler_kind` 字符串被忽略。
     pub fn with_scheduler(
         mut self,
@@ -496,16 +515,6 @@ impl RuntimeBuilder {
         self
     }
 
-    /// 注入自定义节点发现策略。替换 `config.network.discovery_mode`
-    /// 字符串选择的内置实现。
-    pub fn with_discovery(
-        mut self,
-        discovery: Arc<dyn crate::runtime::network::Discovery>,
-    ) -> Self {
-        self.discovery = Some(discovery);
-        self
-    }
-
     /// 注入自定义事件日志。替换按 store 有无选择的 LMDB/Memory 实现。
     pub fn with_event_log(
         mut self,
@@ -521,14 +530,11 @@ impl RuntimeBuilder {
     }
 
     pub async fn build(mut self) -> Result<Arc<crate::runtime::Runtime>, ActantError> {
-        use crate::runtime::capability::register_defaults;
-        use crate::runtime::capability::register_store_handler;
         use crate::runtime::capability::CapabilityRuntime;
         use crate::runtime::context::Runtime as ActantRuntime;
         use crate::runtime::network::NetworkManager;
         use crate::runtime::workflow::DagGossip;
         use crate::runtime::workflow::DagGossipActor;
-        use crate::runtime::workflow::FailoverActor;
         use crate::runtime::workflow::FailoverManager;
 
         let _build_span = tracing::info_span!("runtime.build", node = %self.node_id).entered();
@@ -536,18 +542,6 @@ impl RuntimeBuilder {
         // 启动前校验所有配置约束：未知 discovery/scheduler、Failover 时序、
         // payload 签名硬失败（require_payload_signing=true 且 key 为空时直接报错）。
         self.config.validate()?;
-        // 注入互斥：`discovery` 的唯一消费者是内置 `NetworkManager`（`with_identity`
-        // 的最后一个参数）。注入 `transport` 时 NetworkManager 根本不构造，
-        // discovery 会被静默丢弃——两组注入同时给出说明调用方对装配有误解，
-        // 启动期直接失败，不留「配了却没生效」的静默行为。
-        if self.transport.is_some() && self.discovery.is_some() {
-            return Err(ActantError::Config(
-                "with_transport and with_discovery are mutually exclusive: an injected \
-                 transport replaces NetworkManager, which is the only consumer of the \
-                 discovery strategy"
-                    .into(),
-            ));
-        }
         // 白名单元素必须是 endpoint id；写成完整地址会让成员校验永远失败，
         // 表现为"启动正常但 peers 恒空"，在启动期直接拒绝。
         self.config.network.allowed_peer_ids =
@@ -565,10 +559,7 @@ impl RuntimeBuilder {
             );
         }
 
-        let data_dir = self
-            .data_dir
-            .clone()
-            .ok_or_else(|| ActantError::Config("RuntimeBuilder requires data_dir".into()))?;
+        let data_dir = resolve_data_dir(self.data_dir.clone(), &self.config)?;
         // 拒绝指向系统目录等危险路径，尽早失败（blob 存储也落在此目录下）。
         validate_data_dir(&data_dir)?;
         // blob 原语：FsStore 落盘 data_dir/blobs，随节点持久化。
@@ -576,7 +567,12 @@ impl RuntimeBuilder {
         let blob_store = Arc::new(crate::runtime::blobs::BlobStore::open(&blob_dir).await?);
 
         // 节点身份：endpoint keypair 随 data_dir 持久化，endpoint id 跨重启稳定。
-        let identity = load_or_create_identity(Path::new(&data_dir))?;
+        // 身份密钥的创建/读取是同步 fs IO，挪到阻塞线程池（build 运行在
+        // async 上下文内，直接阻塞会占住 tokio worker）。
+        let identity_path = Path::new(&data_dir).to_path_buf();
+        let identity = tokio::task::spawn_blocking(move || load_or_create_identity(&identity_path))
+            .await
+            .map_err(|e| ActantError::Internal(format!("identity task panicked: {e}")))??;
 
         // 将 payload 签名密钥同时作为 wire message 签名密钥。
         // 设计：单一密钥承担双重职责（payload + wire），简化运维配置。
@@ -598,23 +594,25 @@ impl RuntimeBuilder {
         let network: Arc<dyn Transport> = match self.transport.clone() {
             // 使用方自带传输层（不经 discovery preset 构造）。
             Some(t) => {
-                tracing::info!("build: using injected transport");
+                tracing::debug!("build: using injected transport");
                 t
             }
             None => {
-                tracing::info!("build: NetworkManager::new enter");
+                tracing::debug!("build: NetworkManager::new enter");
+                // 节点发现策略由 `config.network.discovery_mode` 在 NetworkManager
+                // 内部选择内置实现；自定义 Discovery 注入缝（with_discovery）因
+                // 零生产调用方删除，出现真实嵌入需求时再以「缝 + 接线测试」重新引入。
                 let net: Arc<dyn Transport> = Arc::new(
-                    NetworkManager::with_identity(
+                    NetworkManager::connect(
                         self.node_id.clone(),
                         self.config.network.clone(),
-                        blob_store.clone(),
+                        Some(blob_store.clone()),
                         Some(identity.clone()),
-                        self.discovery.clone(),
                     )
                     .await
                     .map_err(|e| ActantError::Network(format!("network init failed: {}", e)))?,
                 );
-                tracing::info!("build: NetworkManager::new done");
+                tracing::info!("build: network ready");
                 net
             }
         };
@@ -639,15 +637,21 @@ impl RuntimeBuilder {
         // 存入 Runtime，由绑定层结果泵经 `take_result_receiver` 取走。
         let (result_feed, result_rx) = crate::runtime::events::TaskResultFeed::new();
 
-        tracing::info!("build: init_actor_system enter");
-        let actor_system = init_actor_system(&self.node_id, &tap)?;
-        tracing::info!("build: init_actor_system done");
+        tracing::debug!("build: init_actor_system enter");
+        let actor_system = init_actor_system(&self.node_id, &self.config.actor, &tap)?;
+        tracing::debug!("build: init_actor_system done");
 
         let store_path = Path::new(&data_dir).join("store");
         // 主存储使用配置中的 StoreConfig（map_size / max_dbs / sync_mode），
-        // 不退回默认配置。open_with_config 内部创建目录。
-        let lmdb_store = LmdbStore::open_with_config(&store_path, &self.config.store)
-            .map_err(|e| ActantError::Storage(format!("failed to open store: {}", e)))?;
+        // 不退回默认配置。open_with_config 内部创建目录并可能 fsync，是阻塞 IO：
+        // 与 init_orchestrator 同口径丢到阻塞线程池，避免占用 tokio worker。
+        let store_config = self.config.store.clone();
+        let lmdb_store = tokio::task::spawn_blocking(move || {
+            LmdbStore::open_with_config(&store_path, &store_config)
+        })
+        .await
+        .map_err(|e| ActantError::Storage(format!("store open task panicked: {e}")))?
+        .map_err(|e| ActantError::Storage(format!("failed to open store: {}", e)))?;
         let store = Store::new(lmdb_store.clone());
         match store.storage_stats().await {
             Ok(stats) => tracing::debug!(
@@ -683,23 +687,18 @@ impl RuntimeBuilder {
         };
 
         // ── Capability 注册 ────────────────────────────────────────────
-        // 关键顺序：先 register_defaults + register_store_handler（chain 追加），
-        // 再 bind_actor_system，确保 CapabilityActor spawn 时持有最新 handlers。
-        tracing::info!("build: capability register enter");
+        // Rust 数据面只承载 `Store`：安装本节点 LMDB 句柄，运行期不再变化。
+        tracing::debug!("build: capability register enter");
         let capability = Arc::new(CapabilityRuntime::new());
-        register_defaults(&capability)?;
-        register_store_handler(&capability, lmdb_store.clone())?;
-        Arc::clone(&capability)
-            .bind_actor_system(actor_system.clone())
-            .await?;
-        tracing::info!("build: capability register done");
+        capability.install_store(lmdb_store.clone());
+        tracing::debug!("build: capability register done");
 
         // ── WorkflowActor ──────────────────────────────────────────────
         // Orchestrator 状态由 WorkflowActor 独占；on_start 启动 timeout/persist 循环。
-        tracing::info!("build: workflow actor spawn enter");
+        tracing::debug!("build: workflow actor spawn enter");
         let workflow_actor_id = crate::common::ActorId::workflow(&self.node_id);
         let orchestrator = init_orchestrator(
-            self.data_dir.as_deref(),
+            Some(data_dir.as_str()),
             &self.node_id,
             &self.config,
             self.event_log.clone(),
@@ -710,15 +709,6 @@ impl RuntimeBuilder {
         // 返回的任务在 init_worker 产出调度器后重新入队（见下方 enqueue_batch）。
         // 若不接线，重启前处于可执行状态的任务会永久滞留。
         let recovered_ready_tasks = orchestrator.recover_ready_tasks();
-        // init_orchestrator 返回的 Arc 仅此一处引用，try_unwrap 必成功。
-        let orchestrator = match Arc::try_unwrap(orchestrator) {
-            Ok(o) => o,
-            Err(_) => {
-                return Err(ActantError::Internal(
-                    "init_orchestrator returned shared Arc".into(),
-                ))
-            }
-        };
         // 注入网络传输层，使工作流级硬超时监控可主动广播 CancelBroadcast。
         let orchestrator = orchestrator.with_network(network.clone());
         // 句柄克隆留给 Runtime（供绑定层在 actor 之外做阻塞式等待点 park）。
@@ -731,15 +721,19 @@ impl RuntimeBuilder {
                 crate::runtime::workflow::WorkflowActor::new(orchestrator),
             )
             .await?;
-        tracing::info!("build: workflow actor spawned");
+        tracing::debug!("build: workflow actor spawned");
 
-        // ── FailoverActor ──────────────────────────────────────────────
-        // 接管心跳、故障检测、租约维护。start_background_loops 启动后台循环。
-        tracing::info!("build: failover actor spawn enter");
+        // ── FailoverManager ────────────────────────────────────────────
+        // 心跳、故障检测、租约维护由 start_background_loops 启动的后台循环驱动。
+        tracing::debug!("build: failover manager assemble enter");
         // 节点元数据：核心自动填充平台三要素，host_runtime 由绑定层经
         // config 提供，labels 为用户自定义。
         let mut platform = crate::common::PlatformInfo::detect();
         platform.host_runtime = self.config.node_host_runtime.clone();
+        // 副本来源表：gossip 写入（每次全量状态落地的提供方），failover 读取
+        // （对端失联时据此识别孤儿）。两者共享同一份，故在此创建。
+        let replica_origins: crate::runtime::workflow::gossip::ReplicaOrigins =
+            std::sync::Arc::new(dashmap::DashMap::new());
         let failover = Arc::new(
             FailoverManager::with_config(
                 self.node_id.clone(),
@@ -751,6 +745,11 @@ impl RuntimeBuilder {
                 // `FailoverManager::new()` 会让这三条路径全部静默失效。
                 Some(lmdb_store.clone()),
             )
+            // 心跳增量同步：共享 orchestrator 的代际缓存，避免每秒经 actor
+            // 拉全量活跃清单。
+            .with_orchestrator(orchestrator_handle.clone())
+            .with_active_inventory(orchestrator_handle.active_inventory_handle())
+            .with_replica_origins(replica_origins.clone())
             .with_role(self.effective_role())
             .with_node_metadata(Some(platform), self.config.node_labels.clone())
             // 身份与信任：心跳签名密钥 = endpoint keypair；require_signed_records
@@ -763,29 +762,23 @@ impl RuntimeBuilder {
             // 失联时终结在途任务的发布出口（与远端结果回灌同一 feed）。
             .with_result_feed(result_feed.clone()),
         );
-        let failover_actor_id = ActorId::failover(&self.node_id);
-        actor_system
-            .spawn(
-                failover_actor_id.clone(),
-                FailoverActor::new(failover.clone()),
-            )
-            .await?;
-        tracing::info!("build: failover actor spawned");
+        tracing::debug!("build: failover manager assembled");
 
         // ── DagGossipActor ─────────────────────────────────────────────
         // 跨节点 DAG 状态反熵同步。
-        tracing::info!("build: dag gossip actor spawn enter");
+        tracing::debug!("build: dag gossip actor spawn enter");
         let gossip = DagGossip::new(
             network.clone(),
             actor_system.clone(),
             workflow_actor_id.clone(),
             self.config.gossip.clone(),
-        );
+        )
+        .with_replica_origins(replica_origins);
         let dag_gossip_actor_id = ActorId::dag_gossip(&self.node_id);
         actor_system
             .spawn(dag_gossip_actor_id.clone(), DagGossipActor::new(gossip))
             .await?;
-        tracing::info!("build: dag gossip actor spawned");
+        tracing::info!("build: actors spawned");
 
         // ── 构造 Runtime 主体 ──────────────────────────────────────────
         let mut runtime = Arc::new(ActantRuntime::new(
@@ -806,12 +799,13 @@ impl RuntimeBuilder {
         runtime.subscribe_cancel().await?;
         failover.subscribe_topics().await?;
 
-        // ── Worker（SchedulerActor + 任务消费循环）─────────────────────
+        // ── Worker（任务队列 + 消费循环）─────────────────────────────
         // 需要 failover 引用以便 capacity callback。tokio handle 取当前运行时。
-        tracing::info!("build: init_worker enter");
+        tracing::debug!("build: init_worker enter");
         let tokio_handle = tokio::runtime::Handle::current();
         let worker = init_worker(WorkerInitParams {
             node_id: &self.node_id,
+            signing_key: &self.config.payload_signing_key,
             network: &network,
             tap: tap.clone(),
             result_feed: result_feed.clone(),
@@ -829,11 +823,14 @@ impl RuntimeBuilder {
             dag_gossip_actor_id: Some(dag_gossip_actor_id.clone()),
         })
         .await?;
-        tracing::info!("build: init_worker done");
+        tracing::debug!("build: init_worker done");
         // with_role 覆盖需同时作用于 Worker（Worker::new 只读配置默认值）。
         let worker = worker.with_role(self.effective_role());
         // Worker 持有 Arc<dyn Scheduler>，让 failover 也能拿到 scheduler 引用。
         let worker = Arc::new(worker.with_failover_manager(failover.clone()));
+        // 订阅本节点全部 topic 并 fail-fast（与 failover.subscribe_topics 同一
+        // 模式）：订阅失败意味着节点失能，构建必须失败而不是静默降级。
+        worker.subscribe_topics().await?;
         // 心跳广播配额剩余容量：FailoverManager 与 Worker 共享同一 QuotaTracker。
         failover.set_quota_tracker(worker.quota_tracker().clone());
         // 注入 worker 到 runtime。此处 runtime 仍是唯一 Arc 引用
@@ -852,8 +849,8 @@ impl RuntimeBuilder {
         rt.set_orchestrator(orchestrator_handle);
         // failover 拿到 scheduler（worker 的 actor_scheduler 句柄）。
         failover.set_scheduler(worker.scheduler_clone());
-        // 把恢复出的 ready 任务重新入队。经 SchedulerActor 的
-        // enqueue 快路径进入调度器，Worker 主循环随后按正常流程执行；
+        // 把恢复出的 ready 任务重新入队。经队列的 enqueue 进入调度器，
+        // Worker 主循环随后按正常流程执行；
         // 终态任务不在此列（recover_ready_tasks 仅返回 Pending 且依赖已满足者）。
         if !recovered_ready_tasks.is_empty() {
             let count = recovered_ready_tasks.len();
@@ -870,13 +867,13 @@ impl RuntimeBuilder {
         }
         // 所有依赖就绪后再启动心跳/故障检测后台循环（消耗 failover Arc）。
         // cancel handle 注册到 Runtime，保证 shutdown 时停止。
-        tracing::info!("build: failover start_background_loops enter");
+        tracing::debug!("build: failover start_background_loops enter");
         runtime.register_background_loop_cancel(failover.start_background_loops());
-        tracing::info!("build: failover start_background_loops done");
+        tracing::debug!("build: failover start_background_loops done");
 
         // 构建成功：注销职责移交 Runtime::shutdown，租约不再兜底。
         wire_key_lease.disarm();
-        tracing::info!("build: returning runtime");
+        tracing::info!("build: runtime ready");
         Ok(runtime)
     }
 }

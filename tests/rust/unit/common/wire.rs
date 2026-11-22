@@ -26,13 +26,6 @@ fn wire_mac(key: &[u8], bytes: &[u8]) -> Option<[u8; crate::common::payload::WIR
 // --- Topic 构造器 ---
 
 #[test]
-fn topic_task_uses_correct_prefix() {
-    let t = Topic::task(&node("worker-1"));
-    assert_eq!(t.as_str(), "actant:task:worker-1");
-    assert!(t.as_str().starts_with(constants::TOPIC_TASK_PREFIX));
-}
-
-#[test]
 fn topic_heartbeat_is_constant() {
     assert_eq!(Topic::heartbeat().as_str(), constants::TOPIC_HEARTBEAT);
 }
@@ -60,14 +53,6 @@ fn topic_workflow_state_req_resp_are_distinct() {
 // --- Topic::classify 路由分发（关键路径） ---
 
 #[test]
-fn classify_task_extracts_node() {
-    assert_eq!(
-        Topic::task(&node("w1")).classify(),
-        TopicRoute::Task("w1".to_string())
-    );
-}
-
-#[test]
 fn classify_workflow_state_req_resp() {
     assert_eq!(
         Topic::workflow_state_req().classify(),
@@ -92,14 +77,6 @@ fn classify_unknown_for_unrecognized_topic() {
     assert_eq!(Topic::from("").classify(), TopicRoute::Unknown);
 }
 
-#[test]
-fn classify_task_prefix_is_exact() {
-    // 关键：prefix 不能互相包含，否则路由错误。
-    // task topic 不应被误分类为其他节点作用域话题。
-    let task_topic = Topic::task(&node("actor"));
-    assert_eq!(task_topic.classify(), TopicRoute::Task("actor".to_string()));
-}
-
 // --- Topic::from 边界保护 ---
 
 #[test]
@@ -113,7 +90,7 @@ fn from_rejects_oversized_topic_as_unknown() {
 
 #[test]
 fn from_preserves_normal_length_topic() {
-    let s = "actant:task:worker-1";
+    let s = constants::TOPIC_HEARTBEAT;
     let t = Topic::from(s);
     assert_eq!(t.as_str(), s);
 }
@@ -140,7 +117,7 @@ fn from_rejection_at_utf8_boundary_should_not_panic() {
 
 #[test]
 fn display_matches_as_str() {
-    let t = Topic::task(&node("worker-1"));
+    let t = Topic::heartbeat();
     assert_eq!(format!("{}", t), t.as_str());
 }
 
@@ -204,6 +181,9 @@ fn test_decode_logs_warning_on_invalid_payload() {
     let dispatch = tracing::dispatcher::Dispatch::new(subscriber);
 
     let result = tracing::dispatcher::with_default(&dispatch, || {
+        // 并行测试可能已把该 callsite 的 interest 缓存为「永不记录」；
+        // 切换 thread-local dispatcher 后强制重算，避免捕获为空导致偶发失败。
+        tracing::callsite::rebuild_interest_cache();
         WireEnvelope::decode(b"definitely-not-valid-postcard")
     });
 
@@ -224,6 +204,7 @@ fn test_decode_logs_warning_on_version_mismatch() {
     let envelope = WireEnvelope {
         version: 255, // 不存在的版本
         message: WireMessage::NodeHeartbeat(NodeHeartbeat {
+            inventory_version: 1,
             signature: None,
             labels: BTreeMap::new(),
             available_quotas: BTreeMap::new(),
@@ -250,7 +231,10 @@ fn test_decode_logs_warning_on_version_mismatch() {
         .finish();
     let dispatch = tracing::dispatcher::Dispatch::new(subscriber);
 
-    let result = tracing::dispatcher::with_default(&dispatch, || WireEnvelope::decode(&payload));
+    let result = tracing::dispatcher::with_default(&dispatch, || {
+        tracing::callsite::rebuild_interest_cache();
+        WireEnvelope::decode(&payload)
+    });
 
     assert!(result.is_none());
     let captured = writer.captured();
@@ -267,6 +251,7 @@ fn test_decode_logs_warning_on_version_mismatch() {
 #[test]
 fn wire_envelope_wrap_injects_w3c_traceparent() {
     let msg = WireMessage::NodeHeartbeat(NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: BTreeMap::new(),
         available_quotas: BTreeMap::new(),
@@ -296,6 +281,7 @@ fn wire_envelope_wrap_injects_w3c_traceparent() {
 #[test]
 fn wire_envelope_roundtrip_preserves_traceparent() {
     let msg = WireMessage::NodeHeartbeat(NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: BTreeMap::new(),
         available_quotas: BTreeMap::new(),
@@ -319,37 +305,38 @@ fn wire_envelope_roundtrip_preserves_traceparent() {
     assert_eq!(decoded_tp.as_deref(), Some(original_tp.as_str()));
 }
 
-/// 集成测试：在 `current_trace_scope` 内调用 wrap() 时，生成的 traceparent
-/// 必须是 child（trace-id 与父一致，span-id 不同）。
+/// 集成测试：在 `scope_inbound_trace_sync` 内调用 wrap() 时，生成的
+/// traceparent 必须是 child（trace-id 与父一致，span-id 不同）。
 #[test]
 fn wire_envelope_wrap_within_scope_produces_child_traceparent() {
     let parent = TraceContext::new_root(true);
-    let _scope = current_trace_scope(parent.clone());
+    scope_inbound_trace_sync(Some(parent.clone()), || {
+        let msg = WireMessage::NodeHeartbeat(NodeHeartbeat {
+            inventory_version: 1,
+            signature: None,
+            labels: BTreeMap::new(),
+            available_quotas: BTreeMap::new(),
+            platform: None,
+            node_id: node("n3"),
+            active_workflows: vec![],
+            timestamp_ms: 0,
+            available_slots: 0,
+            max_slots: 0,
+            endpoint_addr: None,
+            role: crate::common::NodeRole::Both,
+            draining: false,
+        });
+        let envelope = WireEnvelope::wrap(msg).expect("wire envelope wrap");
+        let child_tp = envelope.traceparent.as_ref().unwrap();
+        let child = TraceContext::parse(child_tp).unwrap();
 
-    let msg = WireMessage::NodeHeartbeat(NodeHeartbeat {
-        signature: None,
-        labels: BTreeMap::new(),
-        available_quotas: BTreeMap::new(),
-        platform: None,
-        node_id: node("n3"),
-        active_workflows: vec![],
-        timestamp_ms: 0,
-        available_slots: 0,
-        max_slots: 0,
-        endpoint_addr: None,
-        role: crate::common::NodeRole::Both,
-        draining: false,
+        // trace-id 必须延续父。
+        assert_eq!(child.trace_id, parent.trace_id);
+        // flags 必须延续父。
+        assert_eq!(child.flags, parent.flags);
+        // span-id 必须与父不同（child 生成了新 span-id）。
+        assert_ne!(child.span_id, parent.span_id);
     });
-    let envelope = WireEnvelope::wrap(msg).expect("wire envelope wrap");
-    let child_tp = envelope.traceparent.as_ref().unwrap();
-    let child = TraceContext::parse(child_tp).unwrap();
-
-    // trace-id 必须延续父。
-    assert_eq!(child.trace_id, parent.trace_id);
-    // flags 必须延续父。
-    assert_eq!(child.flags, parent.flags);
-    // span-id 必须与父不同（child 生成了新 span-id）。
-    assert_ne!(child.span_id, parent.span_id);
 }
 
 /// 集成测试：scope 退出（guard drop）后，wrap() 退化为生成 root traceparent。
@@ -359,9 +346,9 @@ fn wire_envelope_wrap_after_scope_drop_returns_to_root() {
     let parent_trace_id = parent.trace_id;
 
     // 在 scope 内调用 wrap，得到 child trace。
-    let child_tp = {
-        let _scope = current_trace_scope(parent);
+    let child_tp = scope_inbound_trace_sync(Some(parent), || {
         let envelope = WireEnvelope::wrap(WireMessage::NodeHeartbeat(NodeHeartbeat {
+            inventory_version: 1,
             signature: None,
             labels: BTreeMap::new(),
             available_quotas: BTreeMap::new(),
@@ -377,10 +364,11 @@ fn wire_envelope_wrap_after_scope_drop_returns_to_root() {
         }))
         .expect("wire envelope wrap");
         envelope.traceparent.unwrap()
-    };
+    });
 
     // scope 退出后，wrap 应生成新的 root trace。
     let envelope = WireEnvelope::wrap(WireMessage::NodeHeartbeat(NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: BTreeMap::new(),
         available_quotas: BTreeMap::new(),
@@ -414,6 +402,7 @@ fn wire_mac_protects_traceparent_field() {
     set_test_signing_key(b"test-key-c3".to_vec());
 
     let envelope = WireEnvelope::wrap(WireMessage::NodeHeartbeat(NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: BTreeMap::new(),
         available_quotas: BTreeMap::new(),
@@ -462,21 +451,6 @@ fn wire_mac_protects_traceparent_field() {
     set_test_signing_key(Vec::new());
 }
 
-// --- WireTaskOutcome 字符串映射 ---
-
-#[test]
-fn wire_task_outcome_as_str_returns_canonical_values() {
-    assert_eq!(
-        WireTaskOutcome::Completed(vec![1]).as_str(),
-        state_str::COMPLETED
-    );
-    assert_eq!(
-        WireTaskOutcome::Failed("e".to_string()).as_str(),
-        state_str::FAILED
-    );
-    assert_eq!(WireTaskOutcome::Cancelled.as_str(), state_str::CANCELLED);
-}
-
 // --- WireEnvelope MAC（节点身份认证 + 共享密钥签名） ---
 
 /// 串行化 MAC 相关测试的全局锁。
@@ -488,6 +462,7 @@ static MAC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn heartbeat_msg(n: &str) -> WireMessage {
     WireMessage::NodeHeartbeat(NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: BTreeMap::new(),
         available_quotas: BTreeMap::new(),
@@ -615,16 +590,16 @@ fn envelope_decode_rejects_tampered_bytes() {
 
 /// 集成测试：嵌套 scope 退出后恢复**进入前的旧值**（LIFO），而非清空为无 trace。
 ///
-/// 回归测试：TraceScopeGuard 历史上 drop 时无条件清空 thread-local，嵌套场景下
-/// 外层 scope 的 trace 上下文会被内层 guard 的退出误删。
+/// task_local 的 scope 可嵌套：内层退出恢复为外层值，全部退出退化为 root。
 #[test]
-fn trace_scope_guard_restore_recovers_previous_scope() {
+fn nested_trace_scope_restores_previous_scope() {
     let outer = TraceContext::new_root(true);
     let inner = TraceContext::new_root(true);
     assert_ne!(outer.trace_id, inner.trace_id);
 
     let wrap_under_outer = || {
         WireEnvelope::wrap(WireMessage::NodeHeartbeat(NodeHeartbeat {
+            inventory_version: 1,
             signature: None,
             labels: BTreeMap::new(),
             available_quotas: BTreeMap::new(),
@@ -643,15 +618,16 @@ fn trace_scope_guard_restore_recovers_previous_scope() {
         .unwrap()
     };
 
-    let outer_scope = current_trace_scope(outer.clone());
-    let tp_within_outer = wrap_under_outer();
+    let (tp_within_outer, tp_within_inner, tp_after_inner) =
+        scope_inbound_trace_sync(Some(outer.clone()), || {
+            let tp_within_outer = wrap_under_outer();
 
-    let inner_scope = current_trace_scope(inner.clone());
-    let tp_within_inner = wrap_under_outer();
-    // 显式 restore 与 drop 两条恢复路径都验证。
-    inner_scope.restore();
-    let tp_after_inner = wrap_under_outer();
-    drop(outer_scope);
+            let tp_within_inner = scope_inbound_trace_sync(Some(inner.clone()), wrap_under_outer);
+            // 内层 scope 已退出：此处 wrap 恢复为 child of outer（LIFO）。
+            let tp_after_inner = wrap_under_outer();
+            (tp_within_outer, tp_within_inner, tp_after_inner)
+        });
+    // 全部退出后：退化为 root（独立 trace）。
     let tp_after_all = wrap_under_outer();
 
     // 内层 scope 内：child of inner。
@@ -669,11 +645,77 @@ fn trace_scope_guard_restore_recovers_previous_scope() {
     assert_ne!(root.trace_id, inner.trace_id);
 }
 
-/// 兼容性红线测试：MAC 覆盖字节的分段组装（`mac_input_bytes`）必须与
-/// 「序列化整个 `mac: None` 的 unsigned envelope」逐字节一致。
-///
-/// postcard 格式演进（字段增删、编码规则变化）若破坏该不变量，此测试先行
-/// 失败，防止跨节点 MAC 校验静默失效。
+/// `encode_envelope`（单次编码 + MAC 原地替换）与 `WireEnvelope` 编解码的
+/// 互锁：输出必须能被 decode 正常验 MAC 并无损还原消息；且布局必须是
+/// 「unsigned 序列化前缀（末字节 0x00 替换为 0x01）+ 32 字节 MAC」。该等价
+/// 依赖两个编码约定：字段序 == 序列化序（上一测试锁定），以及 postcard
+/// `Option<[u8;32]>` 的 None=0x00 / Some=0x01+32 字节。任一约定变化时本
+/// 测试先红。两条路径各自派生 traceparent（span-id 每次随机），故不做
+/// 跨调用字节比对。
+#[test]
+fn encode_envelope_matches_wrap_layout() {
+    let _guard = MAC_TEST_LOCK.lock().unwrap();
+    set_test_signing_key(b"cluster-key".to_vec());
+
+    let msg = heartbeat_msg("mac-single-pass");
+    let bytes = crate::common::encode_envelope(msg.clone()).unwrap();
+
+    // MAC 可验证且消息无损（decode 对 version+message+traceparent 重算期望 MAC）。
+    let (decoded, tp) = WireEnvelope::decode(&bytes)
+        .unwrap_or_else(|| panic!("decode must accept encode_envelope output"));
+    // WireMessage 未派生 PartialEq：节点名唯一标识本测试的 heartbeat 实例。
+    assert!(
+        matches!(decoded, WireMessage::NodeHeartbeat(ref hb) if hb.node_id == node("mac-single-pass")),
+        "decoded message must round-trip"
+    );
+    let tp = tp.expect("encode_envelope always injects a traceparent");
+
+    // 布局互锁：用解码出的同一 traceparent 重建 unsigned 序列化做前缀比对。
+    let unsigned = WireEnvelope {
+        version: constants::WIRE_PROTOCOL_VERSION,
+        message: msg,
+        traceparent: Some(tp),
+        mac: None,
+    };
+    let whole_unsigned = crate::common::encode_postcard(&unsigned).unwrap();
+    assert_eq!(
+        &bytes[..whole_unsigned.len() - 1],
+        &whole_unsigned[..whole_unsigned.len() - 1],
+        "unsigned prefix must match the wrap-serialization of the same traceparent"
+    );
+    assert_eq!(
+        bytes[whole_unsigned.len() - 1],
+        0x01,
+        "mac Some variant byte"
+    );
+    assert_eq!(
+        bytes.len(),
+        whole_unsigned.len() + crate::common::payload::WIRE_MAC_LEN
+    );
+
+    // 无签名路径：输出即 unsigned 序列化本身（wrap 不填 MAC）。两条路径
+    // 各自派生 traceparent，用解码出的同一 traceparent 重建后比对。
+    set_test_signing_key(Vec::new());
+    let msg = heartbeat_msg("mac-single-pass-unsigned");
+    let bytes = crate::common::encode_envelope(msg.clone()).unwrap();
+    let (_, tp) = WireEnvelope::decode(&bytes)
+        .unwrap_or_else(|| panic!("decode must accept unsigned encode_envelope output"));
+    let tp = tp.expect("traceparent always injected");
+    let unsigned = WireEnvelope {
+        version: constants::WIRE_PROTOCOL_VERSION,
+        message: msg,
+        traceparent: Some(tp),
+        mac: None,
+    };
+    let whole = postcard::to_allocvec(&unsigned).unwrap();
+    assert_eq!(bytes, whole);
+
+    set_test_signing_key(Vec::new()); // 清理
+}
+
+/// 兼容性红线测试：MAC 覆盖字节的分段组装必须与「序列化整个 `mac: None`
+/// 的 unsigned envelope」逐字节一致。postcard 格式演进（字段增删、编码
+/// 规则变化）若破坏该不变量，此测试先行失败，防止跨节点 MAC 校验静默失效。
 #[test]
 fn mac_input_segments_match_unsigned_envelope_serialization() {
     let heartbeat = heartbeat_msg("mac-segments");
@@ -864,6 +906,7 @@ fn clearing_primary_owner_falls_back_to_remaining_node() {
             dag: None,
             execution: None,
             pending: None,
+            results: None,
         },
     ))
     .expect("wire envelope wrap");

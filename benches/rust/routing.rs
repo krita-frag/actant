@@ -21,6 +21,7 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 
 fn context(local_slots: u32, required_tags: &[&str]) -> RouteContext {
     RouteContext {
+        local_max_slots: 4,
         local_role: NodeRole::Both,
         local_draining: false,
         local_available_slots: local_slots,

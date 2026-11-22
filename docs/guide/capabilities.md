@@ -20,7 +20,7 @@ ERH 只覆盖 `resolution=runtime` 的扩展域。Rust 热路径上的路由、�
 
 | 名称 | 类型 | 说明 | 默认是否可用 |
 | --- | --- | --- | --- |
-| `Store` | `perform` | 持久化键值存储 | 是：Rust `StoreHandler`，可用 `rt.layer("Store").chain(...)` 覆盖 |
+| `Store` | `perform` | 持久化键值存储 | 是：Rust `perform_store` 直接读写本节点 LMDB，可用 `rt.layer("Store").chain(...)` 覆盖 |
 | `ValueStore` | `perform` | Python → Rust blob 桥 | 是：Python 默认 handler，库内由 `Ref` 使用 |
 | `TaskLifecycle` | `emit` | 任务生命周期事件 | 引擎发射，用户以 handler 订阅 |
 | `WorkflowLifecycle` | `emit` | 工作流生命周期事件 | 引擎发射，用户以 handler 订阅 |
@@ -39,22 +39,24 @@ from actant import Runtime
 def my_value_store_handler(req):
     return None  # 示例占位：实际实现应处理请求
 
-def my_router(ctx):
-    if ctx.tags.get("region") == "cn":
-        return "node-cn"
+def region_gate(ctx):
+    if "cn" in ctx.tags:
+        return "cn-region"  # 决策型返回值，语义由调用方约定
     return None  # 弃权，交给后续 handler
 
 with Runtime() as rt:
     rt.layer("ValueStore").chain(my_value_store_handler)  # 覆盖内置
-    rt.layer("MyRouter", "ask").chain(my_router)          # 新增自定义
+    # 新增自定义 capability。命名刻意避开 Router/Placement 字样：
+    # 放置类策略不是 capability（见本页开头），这里是普通决策型扩展点。
+    rt.layer("RegionGate", "ask").chain(region_gate)
 ```
 
 `with Runtime()` 进入时已启动运行时，不要再调用 `rt.start()`。入口形状、双分发
 边界与回退规则见[框架契约](../architecture/framework-contract.md)；覆盖 Rust 内部
 行为只能经 `RuntimeBuilder` 注入缝，不能靠 `layer().chain()`。
 
-`actant.capabilities.RouteCtx` / `ScheduleCtx` / `RetryCtx` 与对应 Protocol 仅作为
-自定义 capability 的 payload / 签名助手保留，**不会自动生效**。
+自定义 capability 的 payload 形状由调用方自行定义（dataclass / dict 均可），
+核心不预置路由、调度或重试的 payload 类型。
 
 ## 下一步
 

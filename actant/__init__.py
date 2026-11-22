@@ -20,12 +20,14 @@
     # 在 handler 中请求 capability：
     actant.emit("TaskLifecycle", task_event)
 
-顶层只保留最常用的入口。其余 API 按职责放在子命名空间：
+顶层只保留最常用的入口。``ask`` / ``perform`` / ``perform_batch`` / ``gather``
+按当前上下文自适应：同步上下文直接返回结果，async 上下文返回协程。``@flow``
+同时接受 ``def`` 与 ``async def``，无需第二个装饰器。其余 API 按职责放在子命名
+空间：
 
 - ``actant.tasks``：任务对象、上下文与状态；
 - ``actant.workflow``：等待点、续代、版本控制与流程定义注册表；
-- ``actant.aio``：异步面（与同步面同名，如 ``aio.flow`` / ``aio.ask`` / ``aio.gather``）；
-- ``actant.effects``：同步 effect 动词；
+- ``actant.effects``：effect 动词与 ``impossible``；
 - ``actant.capabilities``：能力类型、事件与 handler 协议；
 - ``actant.exceptions``：异常层级。
 
@@ -34,22 +36,34 @@
 
 from __future__ import annotations
 
-from actant import aio, ext, testkit, workflow  # noqa: F401  注册子命名空间属性
+import importlib
+from typing import Any
+
+from actant import workflow  # noqa: F401  注册常用子命名空间属性
 from actant._internal.flow import FlowHandle, flow, host_flows, start_flow
-from actant._internal.runtime import Layer, Runtime, get_current_runtime, use_runtime
+from actant._internal.runtime import Runtime, get_current_runtime, use_runtime
 from actant.actant import get_version as _get_version
 from actant.actant import metrics_text
-from actant.effects import ask, emit, perform
+from actant.effects import ask, emit, perform, perform_batch
 from actant.exceptions import ActantError
 from actant.tasks import AsyncResult, Ref, gather, task
 
 __version__ = _get_version()
 
+
+def __getattr__(name: str) -> Any:
+    """按需加载非核心子命名空间，避免 `import actant` 拉起 socket/测试台。"""
+    if name in {"ext", "testkit"}:
+        module = importlib.import_module(f"actant.{name}")
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "ActantError",
     "AsyncResult",
     "FlowHandle",
-    "Layer",
     "Ref",
     "Runtime",
     "__version__",
@@ -61,6 +75,7 @@ __all__ = [
     "host_flows",
     "metrics_text",
     "perform",
+    "perform_batch",
     "start_flow",
     "task",
     "use_runtime",

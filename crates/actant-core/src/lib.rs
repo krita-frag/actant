@@ -1,6 +1,6 @@
 //! # Actant Core（框架主体）
 //!
-//! Actor 运行时、DAG 编排状态机、ERH 能力分发、iroh 网络与持久化。
+//! Actor 运行时、DAG 编排状态机、数据面 `Store` 执行器、iroh 网络与持久化。
 //! **不含任何 Python 语义**——载荷为不透明字节，PyO3 绑定位于 workspace
 //! 门面 crate `actant` 的 `src/py` 模块。
 //!

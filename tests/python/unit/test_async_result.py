@@ -1,12 +1,13 @@
 """``actant._internal.tasks.async_result`` 单元测试（不依赖 Runtime）。"""
 from __future__ import annotations
 
+import asyncio
 import importlib
 
 import cloudpickle
 import pytest
 
-from actant._internal.tasks.async_result import AsyncResult
+from actant._internal.tasks.async_result import AsyncResult, gather
 from actant._internal.tasks.context import TaskContext
 from actant.exceptions import ActantError, ActantTimeoutError, TaskCancelledError
 
@@ -18,10 +19,12 @@ class _FakeRustCore:
         self.broadcast_cancel_fails = broadcast_cancel_fails
         self.broadcast_cancel_calls: list[tuple[str, str]] = []
         self.cancel_task_calls: list[str] = []
+        self.cancel_force_after_ms: list[int] = []
         self.mark_task_cancelled_calls: list[str] = []
 
-    def cancel_task(self, task_id: str) -> None:
+    def cancel_task(self, task_id: str, force_after_ms: int = 0) -> None:
         self.cancel_task_calls.append(task_id)
+        self.cancel_force_after_ms.append(force_after_ms)
 
     def broadcast_cancel(self, task_id: str, workflow_id: str) -> None:
         self.broadcast_cancel_calls.append((task_id, workflow_id))
@@ -64,6 +67,16 @@ def test_initial_state() -> None:
     assert h.wait(timeout=0) is False
 
 
+def test_done_and_wait_use_state_when_future_not_set() -> None:
+    """终态已写、future 未 set 的窗口内 done()/wait() 仍必须返回 True。"""
+    handle = AsyncResult("task-settled-window")
+    with handle._lock:
+        handle._state = "completed"
+
+    assert handle.done() is True
+    assert handle.wait(timeout=0) is True
+
+
 def test_set_running_transitions_from_pending() -> None:
     h = AsyncResult("t1")
     h._set_running()
@@ -102,6 +115,86 @@ def test_set_error_string() -> None:
         h.result(timeout=0)
 
 
+def test_exception_returns_decoded_error() -> None:
+    h = AsyncResult("t1")
+    h._set_error(cloudpickle.dumps(ValueError("boom")))
+    exc = h.exception(timeout=0)
+    assert isinstance(exc, ValueError)
+    assert str(exc) == "boom"
+
+
+def test_undecodable_error_payload_is_not_success() -> None:
+    """错误载荷不可解码时 result()/exception() 都必须落为可解释的失败。"""
+    h = AsyncResult("t1")
+    h._set_error(b"\x80\x05 truncated")
+    with pytest.raises(ActantError, match="undecodable"):
+        h.result(timeout=0)
+    exc = h.exception(timeout=0)
+    assert isinstance(exc, ActantError)
+    assert "undecodable" in str(exc)
+
+
+def test_error_payload_that_is_not_an_exception_is_reported_as_failure() -> None:
+    h = AsyncResult("t1")
+    h._set_error(cloudpickle.dumps("not-an-exception"))
+    with pytest.raises(ActantError, match="not an exception"):
+        h.result(timeout=0)
+    assert isinstance(h.exception(timeout=0), ActantError)
+
+
+def test_empty_error_payload_is_not_success() -> None:
+    """失败状态 + 空载荷不得被读成成功（result 返回 None / exception 返回 None）。"""
+    h = AsyncResult("t1")
+    h._set_error(b"")
+    assert h.state == "failed"
+    with pytest.raises(ActantError, match="without an error payload"):
+        h.result(timeout=0)
+    exc = h.exception(timeout=0)
+    assert isinstance(exc, ActantError)
+    assert "without an error payload" in str(exc)
+
+
+def test_gather_return_exceptions_includes_undecodable_failure() -> None:
+    """return_exceptions=True 不得因错误载荷不可解码而抛出。"""
+    bad = AsyncResult("bad")
+    bad._set_error(b"\x80\x05 truncated")
+    ok = AsyncResult("ok")
+    ok._set_result(7)
+    results = gather(bad, ok, timeout=0, return_exceptions=True)
+    assert isinstance(results[0], ActantError)
+    assert "undecodable" in str(results[0])
+    assert results[1] == 7
+
+
+def test_gather_timeout_does_not_leak_callbacks() -> None:
+    """轮询 gather(timeout=...) 不得在长期 parked 的 handle 上累积回调。"""
+    slow = AsyncResult("slow")
+    for _ in range(5):
+        with pytest.raises(ActantTimeoutError):
+            gather(slow, timeout=0.001)
+    assert slow._callbacks == []
+
+    slow._set_result("done")
+    assert gather(slow, timeout=0) == ["done"]
+
+
+def test_await_cancel_removes_bridge_callback() -> None:
+    """取消 await（或 gather 超时）后必须注销桥接回调，避免累积闭包。"""
+    loop = asyncio.new_event_loop()
+    try:
+        handle = AsyncResult("t-bridge")
+        future = handle._bridge_to_loop(loop)
+        assert len(handle._callbacks) == 1
+
+        future.cancel()
+        loop.run_until_complete(asyncio.sleep(0))
+
+        assert future.cancelled()
+        assert handle._callbacks == []
+    finally:
+        loop.close()
+
+
 def test_cancel_sets_context() -> None:
     ctx = TaskContext("t1")
     h = AsyncResult("t1", context=ctx)
@@ -127,13 +220,25 @@ def test_cancel_notifies_rust_core(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ("t1", "wf1") in runtime._rust_core.broadcast_cancel_calls
 
 
+def test_cancel_passes_force_after_ms_to_rust_core(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """宽限必须交给执行进程：父进程的定时器调不到子进程注册的清理钩子。"""
+    h = AsyncResult("t1", workflow_id="wf1")
+    runtime = _FakeRuntime()
+    monkeypatch.setattr(_async_result_module, "get_current_runtime", lambda: runtime)
+
+    assert h.cancel(force_after=1.5) is True
+    assert runtime._rust_core.cancel_force_after_ms == [1500]
+
+
 def test_cancel_rust_core_failure_logged_but_continues(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """cancel_task 失败不静默：记录 warning，且本地取消流程继续（尽力而为语义）。"""
 
     class _FailingCancelCore(_FakeRustCore):
-        def cancel_task(self, task_id: str) -> None:
+        def cancel_task(self, task_id: str, force_after_ms: int = 0) -> None:
             raise RuntimeError("rust core gone")
 
     h = AsyncResult("t1", workflow_id="wf1")

@@ -28,6 +28,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # mem_profile 声明 required-features = ["dhat-heap"]，`cargo bench --all`
+      # 不启用该 feature 时 cargo 直接跳过该 target——上面的全量 bench 永远
+      # 编译不到它。此步骤作为编译门禁，防止 TaskDefinition 等结构体加字段
+      # 后该 bench 静默腐烂。
+      - name: cargo bench 编译门禁（含 dhat-heap bench）
+        run: cargo check -p actant-core --features dhat-heap --benches
+
       - name: cargo bench（全部 bench 目标）
         run: cargo bench --all
 
@@ -51,7 +58,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v6
 
       - name: Sync Python 依赖
         run: uv sync

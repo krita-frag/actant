@@ -19,52 +19,52 @@ fn verify_wire_mac(key: &[u8], bytes: &[u8], mac_bytes: &[u8]) -> Result<(), Str
 fn sign_and_verify_roundtrip() {
     let key = b"test-secret-key";
     let payload = b"hello world";
-    let signed_data = sign(key, payload).unwrap();
-    let verified = verify(key, &signed_data).unwrap();
+    let signed_data = sign(key, payload.to_vec());
+    let verified = verify(key, signed_data.clone()).unwrap();
     assert_eq!(&verified, payload);
 }
 
 #[test]
 fn wrong_key_fails() {
-    let signed_data = sign(b"correct", b"data").unwrap();
-    assert!(verify(b"wrong", &signed_data).is_err());
+    let signed_data = sign(b"correct", b"data".to_vec());
+    assert!(verify(b"wrong", signed_data.clone()).is_err());
 }
 
 #[test]
 fn tampered_payload_fails() {
     let key = b"key";
-    let mut signed_data = sign(key, b"original").unwrap();
+    let mut signed_data = sign(key, b"original".to_vec());
     let last = signed_data.len() - 1;
     signed_data[last] ^= 0xFF;
-    assert!(verify(key, &signed_data).is_err());
+    assert!(verify(key, signed_data.clone()).is_err());
 }
 
 #[test]
 fn unsigned_payload_rejected() {
-    assert!(verify(b"key", b"raw payload").is_err());
+    assert!(verify(b"key", b"raw payload".to_vec()).is_err());
 }
 
 #[test]
 fn empty_payload_roundtrip() {
     let key = b"key";
-    let signed_data = sign(key, b"").unwrap();
-    let verified = verify(key, &signed_data).unwrap();
+    let signed_data = sign(key, b"".to_vec());
+    let verified = verify(key, signed_data.clone()).unwrap();
     assert!(verified.is_empty());
 }
 
 #[test]
 fn empty_key_rejects_signed_payload() {
-    let signed = sign(b"non-empty-key", b"payload").unwrap();
-    assert!(verify(b"", &signed).is_err());
+    let signed = sign(b"non-empty-key", b"payload".to_vec());
+    assert!(verify(b"", signed.clone()).is_err());
 }
 
 /// 空 key 禁用签名：sign 直接返回原始 payload，verify 直接返回原始 data。
 #[test]
 fn empty_key_disables_signing() {
     let payload = b"plain payload";
-    let signed = sign(b"", payload).unwrap();
+    let signed = sign(b"", payload.to_vec());
     assert_eq!(&signed, payload);
-    let verified = verify(b"", payload).unwrap();
+    let verified = verify(b"", payload.to_vec()).unwrap();
     assert_eq!(&verified, payload);
 }
 
@@ -153,7 +153,7 @@ fn wire_mac_incremental_matches_single_buffer() {
 #[test]
 fn mac_constant_time_rejects_all_byte_positions() {
     let key = b"constant-time-key";
-    let signed = sign(key, b"verified payload").unwrap();
+    let signed = sign(key, b"verified payload".to_vec());
 
     // 遍历 MAC 的每个 bit，翻转后必须拒绝。
     // MAC 区间为 [MAC_PREFIX.len() .. MAC_PREFIX.len() + MAC_LEN]。
@@ -164,7 +164,7 @@ fn mac_constant_time_rejects_all_byte_positions() {
             let mut tampered = signed.clone();
             tampered[i] ^= 1 << bit;
             assert!(
-                verify(key, &tampered).is_err(),
+                verify(key, tampered.clone()).is_err(),
                 "MAC tamper at byte {i} bit {bit} must be rejected"
             );
         }
@@ -174,10 +174,10 @@ fn mac_constant_time_rejects_all_byte_positions() {
 #[test]
 fn truncated_signed_payload_rejected() {
     let key = b"key";
-    let signed = sign(key, b"payload").unwrap();
+    let signed = sign(key, b"payload".to_vec());
     for len in 0..signed.len() {
         assert!(
-            verify(key, &signed[..len]).is_err(),
+            verify(key, signed[..len].to_vec()).is_err(),
             "truncated length {len} must be rejected"
         );
     }
@@ -186,15 +186,15 @@ fn truncated_signed_payload_rejected() {
 #[test]
 fn wrong_prefix_rejected() {
     let key = b"key";
-    let signed = sign(key, b"payload").unwrap();
+    let signed = sign(key, b"payload".to_vec());
     let mut tampered = signed.clone();
     tampered[0] = b'X';
-    assert!(verify(key, &tampered).is_err());
+    assert!(verify(key, tampered.clone()).is_err());
 }
 
 #[test]
 fn empty_data_rejected_with_key() {
-    assert!(verify(b"key", b"").is_err());
+    assert!(verify(b"key", Vec::new()).is_err());
 }
 
 // ───────────────────────── BlobRef（值引用 wire 编码）─────────────────────────
@@ -377,7 +377,7 @@ const PAYLOAD: &[u8] = b"cloudpickle-envelope-bytes";
 
 #[test]
 fn signed_payload_has_prefix_mac_body_layout() {
-    let signed = sign(KEY, PAYLOAD).unwrap();
+    let signed = sign(KEY, PAYLOAD.to_vec());
     // 布局：MAC_PREFIX | 32B mac | 原始 payload。
     assert_eq!(&signed[..MAC_PREFIX.len()], MAC_PREFIX);
     assert_eq!(signed.len(), MAC_PREFIX.len() + MAC_LEN + PAYLOAD.len());
@@ -386,56 +386,56 @@ fn signed_payload_has_prefix_mac_body_layout() {
 
 #[test]
 fn verify_roundtrip_returns_original_payload() {
-    let signed = sign(KEY, PAYLOAD).unwrap();
-    let recovered = verify(KEY, &signed).unwrap();
+    let signed = sign(KEY, PAYLOAD.to_vec());
+    let recovered = verify(KEY, signed.clone()).unwrap();
     assert_eq!(recovered, PAYLOAD);
 }
 
 #[test]
 fn empty_key_bypasses_signing_both_directions() {
     // 空密钥 = 禁用签名：sign 原样返回；verify 接受未签名数据。
-    let unsigned = sign(b"", PAYLOAD).unwrap();
+    let unsigned = sign(b"", PAYLOAD.to_vec());
     assert_eq!(unsigned, PAYLOAD);
-    assert_eq!(verify(b"", PAYLOAD).unwrap(), PAYLOAD);
+    assert_eq!(verify(b"", PAYLOAD.to_vec()).unwrap(), PAYLOAD);
     // 但禁用签名的节点拒绝"本应签名"的数据（防误处理）。
-    let signed = sign(KEY, PAYLOAD).unwrap();
-    assert!(verify(b"", &signed).is_err());
+    let signed = sign(KEY, PAYLOAD.to_vec());
+    assert!(verify(b"", signed.clone()).is_err());
 }
 
 #[test]
 fn tampered_mac_rejected() {
-    let mut signed = sign(KEY, PAYLOAD).unwrap();
+    let mut signed = sign(KEY, PAYLOAD.to_vec());
     let i = MAC_PREFIX.len(); // 翻转 MAC 首字节
     signed[i] ^= 0xFF;
     assert!(
-        verify(KEY, &signed).is_err(),
+        verify(KEY, signed.clone()).is_err(),
         "tampered MAC must be rejected"
     );
 }
 
 #[test]
 fn tampered_body_rejected() {
-    let mut signed = sign(KEY, PAYLOAD).unwrap();
+    let mut signed = sign(KEY, PAYLOAD.to_vec());
     let last = signed.len() - 1;
     signed[last] ^= 0x01;
     assert!(
-        verify(KEY, &signed).is_err(),
+        verify(KEY, signed.clone()).is_err(),
         "tampered payload body must be rejected"
     );
 }
 
 #[test]
 fn truncated_payload_rejected() {
-    let signed = sign(KEY, PAYLOAD).unwrap();
-    assert!(verify(KEY, &signed[..MAC_PREFIX.len() + MAC_LEN - 1]).is_err());
-    assert!(verify(KEY, &signed[..MAC_PREFIX.len()]).is_err());
+    let signed = sign(KEY, PAYLOAD.to_vec());
+    assert!(verify(KEY, signed[..MAC_PREFIX.len() + MAC_LEN - 1].to_vec()).is_err());
+    assert!(verify(KEY, signed[..MAC_PREFIX.len()].to_vec()).is_err());
 }
 
 #[test]
 fn wrong_key_rejected() {
-    let signed = sign(KEY, PAYLOAD).unwrap();
+    let signed = sign(KEY, PAYLOAD.to_vec());
     assert!(
-        verify(b"another-key", &signed).is_err(),
+        verify(b"another-key", signed.clone()).is_err(),
         "foreign key must be rejected"
     );
 }
@@ -443,7 +443,7 @@ fn wrong_key_rejected() {
 #[test]
 fn unsigned_input_rejected_when_key_set() {
     assert!(
-        verify(KEY, PAYLOAD).is_err(),
+        verify(KEY, PAYLOAD.to_vec()).is_err(),
         "unsigned payload must be rejected under signing key"
     );
 }

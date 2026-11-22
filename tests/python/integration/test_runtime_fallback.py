@@ -4,8 +4,8 @@
 
 - 自定义 capability 没有 Rust 实现：无 handler 时 ``ask`` 返回 ``None``、
   ``perform`` 抛错。
-- ``Store`` 是唯一有 Rust 内置 handler 的 perform capability：Python handler
-  缺失时回退到 ``StoreHandler``，注册后由 Python handler 接管。
+- ``Store`` 是唯一有 Rust 数据面执行器的 perform capability：Python handler
+  缺失时回退到 Rust 直接读写本节点 LMDB，注册后由 Python handler 接管。
 - 放置类策略（路由/调度/重试）由 Rust ``RoutePolicy`` / ``Scheduler`` 或第 3 层
   外部调度器承担，``Runtime()`` 不在 Python 层注册它们。
 """
@@ -71,14 +71,25 @@ class TestPerformFallback:
         assert result == b"python-payload"
 
 
-class TestEmitFallback:
-    def test_task_lifecycle_emit_falls_back_to_rust(self) -> None:
+class TestEmitIsPythonOnly:
+    def test_task_lifecycle_emit_without_handlers_is_noop(self) -> None:
         rt = Runtime()
         with rt:
             actant.emit(
                 "TaskLifecycle",
                 TaskEvent(kind="started", task_id="t", workflow_id="wf"),
             )
+
+    def test_task_lifecycle_emit_calls_python_handler(self) -> None:
+        rt = Runtime()
+        seen: list[TaskEvent] = []
+        rt.layer("TaskLifecycle").chain(seen.append)
+        with rt:
+            actant.emit(
+                "TaskLifecycle",
+                TaskEvent(kind="started", task_id="t", workflow_id="wf"),
+            )
+        assert [event.task_id for event in seen] == ["t"]
 
 
 class TestCustomCapabilityNoFallback:

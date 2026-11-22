@@ -119,3 +119,36 @@ def test_cmd_worker_rejects_resume_with_host_flows(
     )
 
     assert cmd_worker(_worker_namespace(resume=True, host_flows=True)) == 1
+
+
+def test_host_flows_continuous_survives_round_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """常驻 ``host_flows(once=False)`` 单轮异常后必须继续下一轮，而非退出。
+
+    回归测试：重放失败的工作流已由 ``_settle_flow_failure`` 结算为终态，
+    host loop 若因扫描异常退出，其后所有工作流（含新提交）无人驱动，
+    ``--host-flows`` 的核心承诺失效。CLI 已委托本契约（``stop_check``），
+    不再自带外层轮询循环。
+    """
+    import threading
+
+    from actant._internal import flow as _flow
+
+    class _RT:
+        def __init__(self) -> None:
+            self.rounds = 0
+
+        def list_workflows(self) -> list[str]:
+            self.rounds += 1
+            if self.rounds == 1:
+                raise RuntimeError("simulated: 第 1 轮扫描失败")
+            return []
+
+    rt = _RT()
+    monkeypatch.setattr(_flow, "_flow_continuation_ids", lambda runtime, active: set())
+    stop = threading.Event()
+    threading.Timer(1.0, stop.set).start()
+    driven = _flow.host_flows(runtime=rt, once=False, stop_check=stop.is_set)
+    assert rt.rounds >= 3, (
+        f"host loop 必须在单轮失败后继续驱动后续轮次；rounds={rt.rounds}"
+    )
+    assert driven == []

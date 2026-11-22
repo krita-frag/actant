@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import shutil
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -374,7 +373,7 @@ class TestCluster:
         self._record_topology("joined", node=name)
         return self._handle(name)
 
-    def leave(self, name: str, *, timeout_s: float = 30.0) -> None:
+    def leave(self, name: str) -> None:
         """断开并停止节点（保留其 id 供后续断言）。"""
         handle = self._handle(name)
         topology = self._topology
@@ -389,7 +388,7 @@ class TestCluster:
                 [e for e in topology.edges if name not in e],
                 name=topology.name,
             )
-        handle.stop(timeout_s=timeout_s)
+        handle.stop()
         self._report.record("node_left", node=name)
 
     def _cut_pair(self, pair: tuple[str, str]) -> None:
@@ -639,11 +638,6 @@ class TestCluster:
         self._handle(name).delay_heartbeat(ms)
         self._report.record("heartbeat_paused", node=name, ms=ms)
 
-    def drift_clock(self, name: str, ms: int) -> None:
-        """给节点 HLC 注入时钟偏移（毫秒）。"""
-        self._handle(name).inject_hlc_drift(ms)
-        self._report.record("clock_drift", node=name, ms=ms)
-
     def set_max_concurrent_tasks(self, name: str, new_max: int) -> None:
         self._handle(name).set_max_concurrent_tasks(new_max)
         self._report.record("max_concurrent_changed", node=name, new_max=new_max)
@@ -660,7 +654,7 @@ class TestCluster:
             if handle.alive:
                 handle.stop()
 
-    def stop(self, *, timeout_s: float = 30.0) -> None:
+    def stop(self) -> None:
         """逆序停止全部节点并清理沙箱（幂等）。"""
         if self._stopped:
             return
@@ -668,7 +662,7 @@ class TestCluster:
         for name, handle in reversed(list(self._handles.items())):
             try:
                 if handle.alive:
-                    handle.stop(timeout_s=timeout_s)
+                    handle.stop()
             finally:
                 self._report.record("node_stopped", node=name)
         self._report.set_manifest({"sandbox": self._sandbox.manifest()})
@@ -699,7 +693,7 @@ class TestCluster:
 
     @property
     def fabric(self) -> Any | None:
-        """可选的链路级网络 Fabric（``SemanticNetem`` / ``TcNetemFabric`` 等）。"""
+        """可选的链路级网络 Fabric（``SemanticNetem`` / ``DnctlFabric`` 等）。"""
         return self._fabric
 
     def use_fabric(self, fabric: Any) -> None:
@@ -719,7 +713,7 @@ class TestCluster:
         if self._fabric is None:
             raise ClusterError(
                 "no network fabric configured; pass fabric=SemanticNetem(...) "
-                "or fabric=TcNetemFabric(...) to TestCluster"
+                "or fabric=DnctlFabric(...) to TestCluster"
             )
         missing = self._fabric.supports(profile)
         if missing:
@@ -813,8 +807,3 @@ def cluster(namespace: str, **kwargs: Any) -> Iterator[TestCluster]:
         yield c
     finally:
         c.stop()
-
-
-def cleanup_root(path: str | Path) -> None:
-    """显式删除外部提供的 ``data_root``（沙箱不拥有时不自动删除）。"""
-    shutil.rmtree(path, ignore_errors=True)

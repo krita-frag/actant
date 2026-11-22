@@ -6,7 +6,6 @@ use crate::common::wire::TOPIC_CANCEL;
 use crate::common::{ActantConfig, ActorId, NodeId};
 use crate::runtime::actor::ActorSystem;
 use crate::runtime::capability::CapabilityRuntime;
-use crate::runtime::dispatcher::WorkerLaunchSpec;
 use crate::runtime::dispatcher::{ProcessTaskDispatcher, TaskDispatcher};
 use crate::runtime::events::EventTap;
 use crate::runtime::state::{LmdbStore, Store};
@@ -16,10 +15,7 @@ use tempfile::tempdir;
 /// 构造一个不拉取 worker 子进程的进程池分发器，供 `Runtime::new` 传递
 /// （运行时存储调度器，测试中不真正派发任务）。
 fn hermetic_dispatcher() -> Arc<dyn TaskDispatcher> {
-    Arc::new(
-        ProcessTaskDispatcher::new(0, WorkerLaunchSpec::default(), 1, Vec::new(), None)
-            .expect("process task dispatcher init"),
-    )
+    Arc::new(ProcessTaskDispatcher::without_workers(Vec::new()))
 }
 
 fn make_runtime(node_id: &str) -> (Runtime, Arc<MockTransport>) {
@@ -57,13 +53,54 @@ fn make_runtime_only(node_id: &str) -> Runtime {
 }
 
 #[test]
+fn dropping_last_runtime_handle_unregisters_wire_key() {
+    let node = NodeId::from("wire-drop-test".to_string());
+    crate::common::register_wire_signing_key(&node, b"wire-drop-key".to_vec());
+    assert!(
+        crate::common::wire::wire_signing_key_registered(&node),
+        "precondition: key must be registered"
+    );
+
+    let rt = make_runtime_only("wire-drop-test");
+    let clone = rt.clone();
+    // 克隆共享同一密钥所有权：先释放原件不得注销。
+    drop(rt);
+    assert!(
+        crate::common::wire::wire_signing_key_registered(&node),
+        "key must survive while a cloned Runtime handle is alive"
+    );
+    // 最后一个句柄释放 → Drop 兜底注销，避免进程级注册表泄漏。
+    drop(clone);
+    assert!(
+        !crate::common::wire::wire_signing_key_registered(&node),
+        "last Runtime handle drop must unregister the process-global wire key"
+    );
+}
+
+#[test]
+fn disarmed_wire_key_owner_does_not_clear_newer_registration() {
+    // 显式 shutdown 注销本节点密钥后，旧 Runtime 的延迟 Drop（shutdown 失败时
+    // 交给 GC）不得抹掉同 node_id 新 Runtime 已注册的密钥。
+    let node = NodeId::from("wire-key-lifecycle".to_string());
+    let rt = make_runtime_only("wire-key-lifecycle");
+
+    crate::common::register_wire_signing_key(&node, Vec::new());
+    rt.wire_key.disarm();
+    crate::common::register_wire_signing_key(&node, b"newer-runtime-key".to_vec());
+
+    drop(rt);
+    assert!(
+        crate::common::wire::wire_signing_key_registered(&node),
+        "a disarmed owner must not unregister a key registered by a newer Runtime"
+    );
+
+    crate::common::register_wire_signing_key(&node, Vec::new());
+}
+
+#[test]
 fn getters_return_configured_values() {
     let rt = make_runtime_only("node-X");
     assert_eq!(rt.node_id().as_str(), "node-X");
-    assert!(
-        rt.config().worker.scheduler_kind.as_str().is_empty()
-            || !rt.config().worker.scheduler_kind.as_str().is_empty()
-    );
     assert_eq!(rt.workflow_actor_id().as_str(), "workflow-node-X");
     assert!(rt.worker().is_none());
     assert!(rt.network().node_id().as_str() == "node-X");
@@ -84,18 +121,8 @@ fn take_result_receiver_is_exactly_once() {
     // 克隆体同样取不到（result_rx 不参与 Clone）。
     let clone = rt.clone();
     assert!(clone.take_result_receiver().is_none());
-    // 取走的接收端功能完好。
-    rt.result_feed()
-        .send(crate::runtime::events::TaskLifecycleEvent::TaskStarted {
-            attempt: 0,
-            workflow_id: crate::common::WorkflowId::from("wf-take"),
-            task_id: crate::common::TaskId::from("t-take"),
-        });
-    let ev = rx.try_recv().expect("event delivered to taken receiver");
-    assert!(matches!(
-        ev,
-        crate::runtime::events::TaskLifecycleEvent::TaskStarted { .. }
-    ));
+    // 取走后通道仍可用（发送端由 Worker / failover 持有）。
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

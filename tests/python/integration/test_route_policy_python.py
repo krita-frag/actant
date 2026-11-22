@@ -59,6 +59,7 @@ class TestPythonRoutePolicy:
         assert ctx["local_role"] == "both"
         assert ctx["local_draining"] is False
         assert isinstance(ctx["local_available_slots"], int)
+        assert isinstance(ctx["local_max_slots"], int)
         assert isinstance(ctx["heartbeat_ttl_ms"], int)
         assert isinstance(ctx["local_labels"], dict)
         assert isinstance(ctx["required_tags"], list)

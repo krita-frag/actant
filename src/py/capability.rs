@@ -1,41 +1,59 @@
-//! PyO3 桥接：将 Rust `CapabilityRuntime` 暴露给 Python。
+//! PyO3 桥接：将 Rust 数据面 `Store` 执行器暴露给 Python。
 //!
-//! Python 侧通过 `actant._internal.runtime.Runtime` 包装此 `PyCapabilityRuntime`。
+//! Python 侧通过 `actant._internal.runtime.Runtime` 包装此 `PyCapabilityRuntime`：
+//! Python handler 链未覆盖 `Store` 时，`perform("Store", ...)` 落入
+//! [`CapabilityRuntime::perform_store`] 直接读写本节点 LMDB。
 //!
-//! # 设计
-//!
-//! - `PyCapabilityRuntime`：Rust 强类型 `CapabilityRuntime` 的 PyO3 包装，仅处理 Rust 内置 capability
-//! - Python handler 注册：完全在 Python 侧 `actant._internal.runtime.Runtime` 中用 dict 维护
-//! - 调用 `ask/perform/emit` 时，Python Runtime 优先查 Python 注册表，未命中再调用此 Rust Runtime
+//! 其余内置 capability 都是 Python 侧实现：`ValueStore` 由 Python 默认 handler
+//! 提供，`TaskLifecycle` / `WorkflowLifecycle` 由 Python 引擎 `emit`。Rust 桥
+//! 不设 `emit` 入口。
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 use pyo3::Bound;
 
-use actant_core::runtime::capability::{
-    builtin_capabilities, register_defaults, CapabilityRuntime, EffectKind,
-};
-use actant_core::runtime::capability::{Store, TaskLifecycle, WorkflowLifecycle};
+use actant_core::common::ActantError;
+use actant_core::runtime::capability::{CapabilityRuntime, StoreReq};
 
 use super::error::actant_error_to_pyerr;
 use super::gil_thread::GilThread;
+use super::types::{bytes_response, extract_storereq, future_into_py_iter, FutureResultToPy};
+
+const STORE: &str = "Store";
+
+/// 解码 Rust 数据面唯一支持的 capability 请求。
+fn decode_store_request(name: &str, request: &Bound<'_, PyAny>) -> PyResult<StoreReq> {
+    if name != STORE {
+        return Err(PyValueError::new_err(format!(
+            "perform capability {name} not supported by Rust runtime"
+        )));
+    }
+    extract_storereq(request)
+}
+
+/// 编码 `Store` 响应：put/delete → `None`，get → `bytes`。
+fn encode_store_response<'py>(
+    py: Python<'py>,
+    response: Result<Option<Vec<u8>>, ActantError>,
+) -> PyResult<Bound<'py, PyAny>> {
+    match response {
+        Ok(None) => Ok(py.None().into_bound(py)),
+        Ok(Some(data)) => bytes_response(py, data),
+        Err(e) => Err(actant_error_to_pyerr(e)),
+    }
+}
 
 /// Rust `CapabilityRuntime` 的 PyO3 包装。
-///
-/// Python 侧通过 `actant._internal.runtime.Runtime` 持有此对象，用于：
-/// - 查询已注册的 Rust 内置 capability
-/// - 注册 Rust 实现的 handler（内置模块启动时）
-/// - 调用 Rust 内置 capability 的 effect
-///
-/// Python 用户自定义 handler 不经过此对象，而是在 Python 侧的 `Runtime` 中用 dict 维护。
 #[pyclass(name = "_CapabilityRuntime")]
 pub struct PyCapabilityRuntime {
     pub(crate) inner: Arc<CapabilityRuntime>,
     pub(crate) tokio: Arc<tokio::runtime::Runtime>,
-    /// 用于 `perform_async` 的 GIL 线程池，
-    /// 将 tokio 任务结果安全地回调到 Python asyncio loop。
+    /// 用于异步入口的 GIL 线程池，将 tokio 任务结果安全地回调到
+    /// Python asyncio loop。
     gil_thread: GilThread,
 }
 
@@ -57,50 +75,22 @@ impl PyCapabilityRuntime {
 
 #[pymethods]
 impl PyCapabilityRuntime {
-    /// 测试用：创建独立的 capability runtime（不共享统一 Runtime）。
+    /// 测试用：创建独立的 capability runtime（未安装 store，无共享 Runtime）。
     #[new]
     fn new() -> PyResult<Self> {
         let tokio = Arc::new(tokio::runtime::Runtime::new().map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
+            PyRuntimeError::new_err(format!(
                 "failed to create tokio runtime for capability bridge: {e}"
             ))
         })?);
-        let inner = Arc::new(CapabilityRuntime::new());
-        register_defaults(&inner).map_err(actant_error_to_pyerr)?;
         Ok(Self {
-            inner,
+            inner: Arc::new(CapabilityRuntime::new()),
             tokio,
             gil_thread: GilThread::new(),
         })
     }
 
-    /// 返回所有内置 capability 的元数据列表。
-    ///
-    /// 每个元素是 `(name: str, kind: str)` 元组，`kind` 为 `"perform"` / `"emit"`
-    /// （ask 型 capability 无 Rust 内置 handler，不经本桥）。
-    fn builtin_capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let list = PyList::empty(py);
-        for meta in builtin_capabilities() {
-            let kind = match meta.default_kind {
-                EffectKind::Perform => "perform",
-                EffectKind::Emit => "emit",
-            };
-            let tuple = (meta.name, kind).into_pyobject(py)?;
-            list.append(tuple)?;
-        }
-        Ok(list)
-    }
-
-    /// 返回所有已注册 capability 的名称列表。
-    fn registered_capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let list = PyList::empty(py);
-        for meta in self.inner.capabilities() {
-            list.append(meta.name)?;
-        }
-        Ok(list)
-    }
-
-    /// 副作用型 effect 公开入口（Rust 内置 handler）。
+    /// `Store` 同步 perform。
     #[pyo3(signature = (name, request))]
     fn perform<'py>(
         &self,
@@ -108,21 +98,15 @@ impl PyCapabilityRuntime {
         name: &str,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        dispatch_perform(py, name, request, self.inner.clone(), &self.tokio)
+        let req = decode_store_request(name, request)?;
+        let inner = self.inner.clone();
+        let tokio = self.tokio.clone();
+        // 释放 GIL 期间 block_on：避免 tokio worker pyo3_log 回调死锁。
+        let response = py.detach(move || tokio.block_on(inner.perform_store(req)));
+        encode_store_response(py, response)
     }
 
-    /// 副作用型 effect **异步**公开入口。
-    ///
-    /// 与 [`Self::perform`] 不同，此方法不阻塞 Python 主线程
-    /// （不调用 `tokio.block_on`），而是返回 `asyncio.Future`，
-    /// 让 Python 侧 `await` 时真正让出控制权给 event loop。
-    ///
-    /// 与同步 `perform` 的差异：同步实现于 Python 主线程上
-    /// `py.detach(|| block_on(...))` 同步阻塞，无法在 asyncio 上下文中
-    /// 并发执行多个 perform。
-    /// 异步版本通过 `future_into_py_iter` 将 Rust Future 转为
-    /// `asyncio.Future`，在 tokio runtime 上异步执行 `inner.perform().await`，
-    /// 结果通过 `GilThread::send_or_run` 回调到 asyncio loop。
+    /// `Store` 异步 perform：返回 `asyncio.Future`，不阻塞 Python 主线程。
     #[pyo3(signature = (name, request))]
     fn perform_async<'py>(
         &self,
@@ -130,33 +114,28 @@ impl PyCapabilityRuntime {
         name: &str,
         request: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        dispatch_perform_async(
-            py,
-            name,
-            request,
-            self.inner.clone(),
-            self.tokio.handle().clone(),
-            &self.gil_thread,
-        )
+        let req = decode_store_request(name, request)?;
+        let inner = self.inner.clone();
+        let tokio_handle = self.tokio.handle().clone();
+        future_into_py_iter(py, tokio_handle, &self.gil_thread, async move {
+            let _t = Instant::now();
+            let response = inner.perform_store(req).await;
+            tracing::trace!(
+                cap = STORE,
+                ms = _t.elapsed().as_millis() as u64,
+                "dispatch_perform_async"
+            );
+            Python::attach(|py| match encode_store_response(py, response) {
+                Ok(v) => FutureResultToPy::Value(v.unbind()),
+                Err(e) => FutureResultToPy::Err(e),
+            })
+        })
     }
 
-    /// 批量副作用型 effect **异步**公开入口。
+    /// 批量 `Store` 异步 perform：返回 resolve 为结果列表的 `asyncio.Future`。
     ///
-    /// 接收 `(name, request)` 元组列表，返回 `asyncio.Future`，resolve 为
-    /// 结果列表（顺序与输入一致）。相比 Python 侧循环 `await perform_async`：
-    /// 单次边界穿越 + tokio `join_all` 并发执行，总延迟 ≈ max(单次) 而非 sum(单次)。
-    ///
-    /// 单个 perform 失败不中断批量——失败项在结果列表对应位置为 `Exception` 实例。
-    ///
-    /// # 示例
-    ///
-    /// ```python
-    /// results = await rt.perform_batch_async([
-    ///     ("Store", {"op": "put", "key": "k1", "value": b"v1"}),
-    ///     ("Store", {"op": "put", "key": "k2", "value": b"v2"}),
-    ///     ("Store", {"op": "put", "key": "k3", "value": b"v3"}),
-    /// ])
-    /// ```
+    /// 单次 Python→Rust 边界穿越 + tokio `join_all` 并发执行；单个失败不中断
+    /// 批量，失败项在结果列表对应位置为 `Exception` 实例。
     #[pyo3(signature = (items))]
     fn perform_batch_async<'py>(
         &self,
@@ -164,36 +143,66 @@ impl PyCapabilityRuntime {
         items: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let list: Bound<'py, PyList> = items.extract().map_err(|_| {
-            pyo3::exceptions::PyTypeError::new_err(
+            PyTypeError::new_err(
                 "perform_batch_async: items must be a list of (name, request) tuples",
             )
         })?;
-        dispatch_perform_batch_async(
-            py,
-            &list,
-            self.inner.clone(),
-            self.tokio.handle().clone(),
-            &self.gil_thread,
-        )
-    }
+        let mut requests = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            let pair: Bound<'_, pyo3::types::PyTuple> = item.extract().map_err(|_| {
+                PyTypeError::new_err(
+                    "perform_batch_async: each item must be a (name, request) tuple",
+                )
+            })?;
+            if pair.len() != 2 {
+                return Err(PyTypeError::new_err(
+                    "perform_batch_async: each tuple must have exactly 2 elements (name, request)",
+                ));
+            }
+            let name: String = pair.get_item(0)?.extract()?;
+            requests.push(decode_store_request(&name, &pair.get_item(1)?)?);
+        }
 
-    /// 反应型 effect 公开入口（Rust 内置 handler）。
-    #[pyo3(signature = (name, request))]
-    fn emit(&self, py: Python<'_>, name: &str, request: &Bound<'_, PyAny>) -> PyResult<()> {
-        dispatch_emit(py, name, request, self.inner.clone(), &self.tokio)
-    }
-}
-
-// 由 `capability_registry!` 生成 `dispatch_perform` / `dispatch_emit`。
-// ask 型 capability 当前无 Rust 内置 handler，PyO3 层不设分发入口
-// （Python `_ask_chain` 纯 Python handler 链决定结果）。
-crate::capability_registry! {
-    perform: {
-        "Store" => Store => super::types::StoreCodec,
-    }
-    emit: {
-        "TaskLifecycle" => TaskLifecycle => super::types::TaskLifecycleCodec,
-        "WorkflowLifecycle" => WorkflowLifecycle => super::types::WorkflowLifecycleCodec,
+        let inner = self.inner.clone();
+        let tokio_handle = self.tokio.handle().clone();
+        future_into_py_iter(py, tokio_handle, &self.gil_thread, async move {
+            let futures = requests.into_iter().map(|req| {
+                let inner = inner.clone();
+                async move {
+                    let _t = Instant::now();
+                    let response = inner.perform_store(req).await;
+                    tracing::trace!(
+                        cap = STORE,
+                        ms = _t.elapsed().as_millis() as u64,
+                        "dispatch_perform_batch_async item"
+                    );
+                    Python::attach(|py| match encode_store_response(py, response) {
+                        Ok(v) => FutureResultToPy::Value(v.unbind()),
+                        Err(e) => FutureResultToPy::Err(e),
+                    })
+                }
+            });
+            let results: Vec<FutureResultToPy> = futures::future::join_all(futures).await;
+            Python::attach(|py| {
+                let out = PyList::empty(py);
+                for result in results {
+                    match result {
+                        FutureResultToPy::Value(v) => {
+                            if let Err(e) = out.append(v.bind(py)) {
+                                return FutureResultToPy::Err(e);
+                            }
+                        }
+                        FutureResultToPy::Err(e) => {
+                            let exc = e.value(py).clone();
+                            if let Err(e2) = out.append(&exc) {
+                                return FutureResultToPy::Err(e2);
+                            }
+                        }
+                    }
+                }
+                FutureResultToPy::Value(out.into_any().unbind())
+            })
+        })
     }
 }
 

@@ -5,9 +5,8 @@
 //! - `WireEnvelope::decode` — 接收方解码（含版本校验 + postcard 反序列化）
 //!
 //! 这两条路径在每个跨节点消息上都会执行：
-//! - TaskDispatch：任务分发到远端 worker
 //! - NodeHeartbeat：节点心跳广播（failover 检测依据）
-//! - DagStateUpdate：DAG 状态同步
+//! - WorkflowStateRequest / HeadsExchange：工作流状态同步
 //!
 //! 其延迟直接影响跨节点消息的端到端延迟，进而影响 P2P 拓扑下的
 //! 任务分发吞吐量与故障检测响应时间。
@@ -18,35 +17,13 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 
 // wire 模块本身是 pub(crate)，类型通过 common 的 #[doc(hidden)] re-export 暴露
 // 供测试与基准测试使用。
+use actant_core::common::NodeId;
 use actant_core::common::{NodeHeartbeat, WireEnvelope, WireMessage};
-use actant_core::common::{NodeId, TaskDefinition, TaskId, WorkflowId};
-
-/// 构造一个典型大小的 TaskDispatch 消息（payload 256 字节）。
-fn make_task_dispatch() -> WireMessage {
-    WireMessage::TaskDispatch(TaskDefinition {
-        id: TaskId::from("task-bench-0001"),
-        name: "bench_task".into(),
-        payload: vec![0u8; 256],
-        workflow_id: Some(WorkflowId::from("wf-bench-0001")),
-        target_node: Some(NodeId::from("node-bench-target")),
-        origin_node: Some(NodeId::from("node-bench-origin")),
-        retry_policy: None,
-        priority: 0,
-        timeout_ms: Some(30_000),
-        attempt: 0,
-        enqueued_at_ms: 0,
-        target_endpoint_addr: None,
-        origin_endpoint_addr: None,
-        tags: Vec::new(),
-        quota: None,
-        pinned_target: false,
-        lease_deadline_ms: 0,
-    })
-}
 
 /// 构造一个 NodeHeartbeat（规模由容量字段决定）。
 fn make_node_heartbeat() -> WireMessage {
     WireMessage::NodeHeartbeat(NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: std::collections::BTreeMap::new(),
         platform: None,
@@ -64,20 +41,9 @@ fn make_node_heartbeat() -> WireMessage {
 
 /// `WireEnvelope::wrap`：发送方封装（UUID + postcard 序列化）。
 fn bench_wrap(c: &mut Criterion) {
-    let dispatch = make_task_dispatch();
     let heartbeat = make_node_heartbeat();
 
     let mut group = c.benchmark_group("network/wrap");
-    group.bench_with_input(
-        BenchmarkId::new("task_dispatch", "256B"),
-        &dispatch,
-        |b, msg| {
-            b.iter(|| {
-                let env = WireEnvelope::wrap(black_box(msg.clone())).expect("wire envelope wrap");
-                black_box(env);
-            });
-        },
-    );
     group.bench_with_input(
         BenchmarkId::new("node_heartbeat", "10wf"),
         &heartbeat,
@@ -95,24 +61,11 @@ fn bench_wrap(c: &mut Criterion) {
 ///
 /// wrap → decode 是 round-trip 路径，decode 单独测量反序列化开销。
 fn bench_decode(c: &mut Criterion) {
-    let dispatch = make_task_dispatch();
     let heartbeat = make_node_heartbeat();
-    let dispatch_bytes =
-        postcard::to_allocvec(&WireEnvelope::wrap(dispatch).expect("wire envelope wrap")).unwrap();
     let heartbeat_bytes =
         postcard::to_allocvec(&WireEnvelope::wrap(heartbeat).expect("wire envelope wrap")).unwrap();
 
     let mut group = c.benchmark_group("network/decode");
-    group.bench_with_input(
-        BenchmarkId::new("task_dispatch", format!("{}B", dispatch_bytes.len())),
-        &dispatch_bytes,
-        |b, bytes| {
-            b.iter(|| {
-                let decoded = WireEnvelope::decode(black_box(bytes));
-                black_box(decoded);
-            });
-        },
-    );
     group.bench_with_input(
         BenchmarkId::new("node_heartbeat", format!("{}B", heartbeat_bytes.len())),
         &heartbeat_bytes,
@@ -129,12 +82,12 @@ fn bench_decode(c: &mut Criterion) {
 /// wrap → decode round-trip：测量完整跨节点消息处理路径的纯开销
 /// （不含网络 IO，仅协议层）。
 fn bench_round_trip(c: &mut Criterion) {
-    let dispatch = make_task_dispatch();
+    let heartbeat = make_node_heartbeat();
 
     let mut group = c.benchmark_group("network/round_trip");
     group.bench_with_input(
-        BenchmarkId::new("task_dispatch", "256B"),
-        &dispatch,
+        BenchmarkId::new("node_heartbeat", "10wf"),
+        &heartbeat,
         |b, msg| {
             b.iter(|| {
                 let env = WireEnvelope::wrap(black_box(msg.clone())).expect("wire envelope wrap");

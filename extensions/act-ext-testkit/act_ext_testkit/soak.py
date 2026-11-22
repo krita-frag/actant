@@ -269,7 +269,7 @@ def _apply_fault(
     victim = rng.choice(live_workers)
     cluster.report.record_fault({"kind": "kill", "node": victim, "round": round_no})
     cluster.kill(victim)
-    cluster.leave(victim, timeout_s=5.0)
+    cluster.leave(victim)
     live_workers.remove(victim)
     replacement = f"{victim}-r{round_no}"
     handle = cluster.join(
@@ -308,13 +308,18 @@ def _fault_loop(
         if time.monotonic() >= deadline:
             return
         round_no += 1
+        # 两类失败语义不同，分开记账：注入失败（节点已死等）属 fault_errors；
+        # 收敛超时/异常属 convergence_violations。此前同一条消息双写两个列表，
+        # JSON 报告重复且 violations 名不副实。注入失败后本轮无需等收敛。
         try:
             _apply_fault(cluster, config, rng, live_workers, round_no, sampler)
-            cluster.wait_converged(timeout_s=config.convergence_timeout_s)
         except Exception as exc:  # 批量编排：记录后继续，最终由 result.ok 判定
-            message = f"fault round {round_no}: {type(exc).__name__}: {exc}"
-            errors.append(message)
-            violations.append(message)
+            errors.append(f"fault round {round_no}: {type(exc).__name__}: {exc}")
+            continue
+        try:
+            cluster.wait_converged(timeout_s=config.convergence_timeout_s)
+        except Exception as exc:
+            violations.append(f"fault round {round_no}: {type(exc).__name__}: {exc}")
 
 
 def run_soak(config: SoakConfig) -> SoakResult:
@@ -388,9 +393,10 @@ def run_soak(config: SoakConfig) -> SoakResult:
         pacer = _RatePacer(config.rate_limit_per_s)
         failures = 0
         futures: dict[Future[float], int] = {}
-        with ThreadPoolExecutor(
+        pool = ThreadPoolExecutor(
             max_workers=config.concurrency, thread_name_prefix="actant-soak"
-        ) as pool:
+        )
+        try:
             while time.monotonic() < deadline:
                 while len(futures) < config.concurrency and time.monotonic() < deadline:
                     pacer.wait()
@@ -443,6 +449,15 @@ def run_soak(config: SoakConfig) -> SoakResult:
                         sampler.record_latency_ms(latency_ms)
                         sampler.record_completed()
                 result.lost = len(not_done)
+                if not_done:
+                    # 排空超时：剩余任务已在线程池内运行，无法协作取消——
+                    # with-block 的隐式 shutdown(wait=True) 会无限阻塞整个
+                    # soak（drain_timeout_s 名不符实）。显式丢弃队列并放弃
+                    # 等待，超限计入 lost。
+                    pool.shutdown(wait=False, cancel_futures=True)
+
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         result.failed = failures
         result.fault_count = len(cluster.report.snapshot()["faults"])

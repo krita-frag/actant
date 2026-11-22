@@ -3,16 +3,16 @@
 ## 初始化
 
 ```bash
-git clone https://github.com/actant/actant.git
+git clone https://github.com/krita-frag/actant.git
 cd actant
 uv sync
-uv run maturin develop
+uv run maturin develop --features test-support
 ```
 
 ## 常用命令
 
 ```bash
-uv run maturin develop          # 构建 Rust 核心并安装 Python 包
+uv run maturin develop --features test-support  # 构建 Rust 核心并安装 Python 包
 uv run pytest tests/python/ -v  # Python 测试
 
 cargo test --workspace          # Rust 全量测试（含 PyO3 模块）

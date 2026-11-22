@@ -3,7 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{NodeId, PlatformInfo, TaskDefinition, TaskId, WorkflowId};
+use super::model::{NodeId, PlatformInfo, TaskId, WorkflowId};
 
 /// 网络协议常量 — 所有魔法字符串与数值限制的唯一真相来源。
 ///
@@ -14,7 +14,6 @@ pub mod constants {
 
     // --- Gossip 话题前缀与名称 ---
 
-    pub const TOPIC_TASK_PREFIX: &str = "actant:task:";
     pub const TOPIC_HEARTBEAT: &str = "actant:heartbeat";
     pub const TOPIC_FAILOVER: &str = "actant:failover";
     pub const TOPIC_HEADS: &str = "actant:heads";
@@ -36,6 +35,11 @@ pub mod constants {
         pub const EXEC: &str = "orch:exec:";
         pub const PENDING: &str = "orch:pending:";
         pub const RESULT: &str = "orch:result:";
+        /// 每任务结果分槽：`orch:task_result:{workflow_id}:{task_id}`。
+        ///
+        /// 结果不进入执行快照（rkyv 侧跳过），分槽落盘使 dirty flush 只写
+        /// 新增结果、快照体积与结果大小无关。
+        pub const TASK_RESULT: &str = "orch:task_result:";
         /// 等待点快照：与 exec/pending 同批落盘的重放加速缓存，
         /// 事实源仍是 `workflow:{id}` topic 的等待点事件。
         pub const WAIT: &str = "orch:wait:";
@@ -149,8 +153,8 @@ pub mod traceparent {
         pub fn to_header(&self) -> String {
             format!(
                 "00-{}-{}-{:02x}",
-                hex_encode(&self.trace_id),
-                hex_encode(&self.span_id),
+                data_encoding::HEXLOWER.encode(&self.trace_id),
+                data_encoding::HEXLOWER.encode(&self.span_id),
                 self.flags
             )
         }
@@ -177,15 +181,15 @@ pub mod traceparent {
             if parts[0] != "00" {
                 return None;
             }
-            let trace_id = hex_decode_16(parts[1])?;
-            let span_id = hex_decode_8(parts[2])?;
+            let trace_id: [u8; 16] = hex_decode(parts[1])?;
+            let span_id: [u8; 8] = hex_decode(parts[2])?;
             let flags = parts[3];
-            // W3C 只接受两位小写 hex；`from_str_radix` 会把 "+1" 解析成 1、
-            // 把 "0A" 解析成 10，必须先按字符范围收紧。
-            if flags.len() != 2 || !is_lower_hex(flags) {
+            // W3C 只接受两位小写 hex；HEXLOWER 拒绝大写与非法字符，
+            // 带符号数字（如 "+1"）也无法通过解码。
+            if flags.len() != 2 {
                 return None;
             }
-            let flags = u8::from_str_radix(flags, 16).ok()?;
+            let flags = hex_decode::<1>(flags)?[0];
             // W3C 规范：trace-id 与 span-id 全零为非法值。
             if trace_id == [0u8; 16] || span_id == [0u8; 8] {
                 return None;
@@ -198,44 +202,14 @@ pub mod traceparent {
         }
     }
 
-    /// 16 字节数组的 hex 编码（小写，32 字符）。
-    fn hex_encode(bytes: &[u8]) -> String {
-        let mut s = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            s.push_str(&format!("{:02x}", b));
-        }
-        s
-    }
-
-    /// 是否全为小写 ASCII hex 字符（`u8::from_str_radix` 另接受 `+` 与大写）。
-    fn is_lower_hex(s: &str) -> bool {
-        s.as_bytes()
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-    }
-
-    /// 32 hex 字符 → 16 字节。失败返回 `None`（非小写 hex 或长度不符）。
-    fn hex_decode_16(s: &str) -> Option<[u8; 16]> {
-        if s.len() != 32 || !is_lower_hex(s) {
-            return None;
-        }
-        let mut out = [0u8; 16];
-        for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-            out[i] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
-        }
-        Some(out)
-    }
-
-    /// 16 hex 字符 → 8 字节。失败返回 `None`。
-    fn hex_decode_8(s: &str) -> Option<[u8; 8]> {
-        if s.len() != 16 || !is_lower_hex(s) {
-            return None;
-        }
-        let mut out = [0u8; 8];
-        for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-            out[i] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
-        }
-        Some(out)
+    /// 固定长度小写 hex 解码：N 字节数组要求 2N 个小写 hex 字符。
+    ///
+    /// 解码后按目标数组长度校验；含大写或非法字符、长度不符时返回 `None`。
+    /// 统一走 `data_encoding::HEXLOWER`，避免手写字符范围校验与
+    /// `from_str_radix` 的宽松解析（它另接受 `+` 前缀与大写字母）。
+    fn hex_decode<const N: usize>(s: &str) -> Option<[u8; N]> {
+        let bytes = data_encoding::HEXLOWER.decode(s.as_bytes()).ok()?;
+        bytes.try_into().ok()
     }
 
     /// `tracing::field::Display` 包装器，将字节切片以 hex 小写形式输出到 span field。
@@ -383,13 +357,16 @@ pub mod traceparent {
 pub use traceparent::TraceContext;
 
 // 在模块根重新导出常量，供单名导入使用（`crate::common::WIRE_PROTOCOL_VERSION` 等）。
-// 仅重新导出在 `wire.rs` 外部实际使用的常量。话题前缀常量保持内部可见：
-// 所有话题构造必须通过 `Topic::task(...)` 等构造器进行。
+// 仅重新导出在 `wire.rs` 外部实际使用的常量。话题名有两个权威入口：
+// 核心内部直用 `TOPIC_*` 常量（编译期字面量，零构造开销）；Rust 嵌入方
+// 与测试用 `Topic::heartbeat()` 等构造器获得类型安全的话题名。二者产出
+// 同一字符串，禁止第三种手工拼接。
 pub use constants::{
     store_keys::{
         CONTEXT as STORE_KEY_CONTEXT, DAG as STORE_KEY_DAG, EVENT_SEQ as STORE_KEY_EVENT_SEQ,
         EXEC as STORE_KEY_EXEC, LEASE as STORE_KEY_LEASE, PENDING as STORE_KEY_PENDING,
-        RESULT as STORE_KEY_RESULT, SIGNAL_BUF as STORE_KEY_SIGNAL_BUF, WAIT as STORE_KEY_WAIT,
+        RESULT as STORE_KEY_RESULT, SIGNAL_BUF as STORE_KEY_SIGNAL_BUF,
+        TASK_RESULT as STORE_KEY_TASK_RESULT, WAIT as STORE_KEY_WAIT,
     },
     TOPIC_CANCEL, TOPIC_FAILOVER, TOPIC_HEADS, TOPIC_HEARTBEAT, TOPIC_WORKFLOW_STATE_REQ,
     TOPIC_WORKFLOW_STATE_RESP, WIRE_PROTOCOL_VERSION,
@@ -398,17 +375,12 @@ pub use constants::{
 /// Gossip 话题标识符。
 ///
 /// 包装 `String` 的新类型，集中话题构造，避免调用方手工拼接话题字符串。
-/// 使用 `Topic::task(node)` 等构造器，而非 `format!(...)`。
+/// 使用 `Topic::heartbeat()` 等构造器，而非 `format!(...)`。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Topic(pub String);
 
 impl Topic {
-    /// 构造节点作用域的任务话题：`actant:task:<node>`。
-    pub fn task(node: &NodeId) -> Self {
-        Self(format!("{}{}", constants::TOPIC_TASK_PREFIX, node.as_str()))
-    }
-
     /// 构造心跳话题：`actant:heartbeat`。
     pub fn heartbeat() -> Self {
         Self(constants::TOPIC_HEARTBEAT.to_string())
@@ -436,7 +408,6 @@ impl Topic {
         Self(constants::TOPIC_WORKFLOW_STATE_RESP.to_string())
     }
 
-    /// 判断此话题是否以给定前缀开头。
     /// 查看底层字符串。
     pub fn as_str(&self) -> &str {
         &self.0
@@ -447,19 +418,14 @@ impl Topic {
     /// 用单一可穷举匹配的枚举替代路由器中零散的 `starts_with` 链，
     /// 使分发表显式化，确保新话题都能被处理。
     pub fn classify(&self) -> TopicRoute {
-        let s = self.as_str();
-        if let Some(node) = s.strip_prefix(constants::TOPIC_TASK_PREFIX) {
-            TopicRoute::Task(node.to_string())
-        } else {
-            match s {
-                constants::TOPIC_HEARTBEAT => TopicRoute::Heartbeat,
-                constants::TOPIC_FAILOVER => TopicRoute::Failover,
-                constants::TOPIC_HEADS => TopicRoute::Heads,
-                constants::TOPIC_WORKFLOW_STATE_REQ => TopicRoute::WorkflowStateReq,
-                constants::TOPIC_WORKFLOW_STATE_RESP => TopicRoute::WorkflowStateResp,
-                constants::TOPIC_CANCEL => TopicRoute::Cancel,
-                _ => TopicRoute::Unknown,
-            }
+        match self.as_str() {
+            constants::TOPIC_HEARTBEAT => TopicRoute::Heartbeat,
+            constants::TOPIC_FAILOVER => TopicRoute::Failover,
+            constants::TOPIC_HEADS => TopicRoute::Heads,
+            constants::TOPIC_WORKFLOW_STATE_REQ => TopicRoute::WorkflowStateReq,
+            constants::TOPIC_WORKFLOW_STATE_RESP => TopicRoute::WorkflowStateResp,
+            constants::TOPIC_CANCEL => TopicRoute::Cancel,
+            _ => TopicRoute::Unknown,
         }
     }
 }
@@ -503,8 +469,6 @@ impl From<&str> for Topic {
 /// 使分发表显式且可穷举。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TopicRoute {
-    /// 节点作用域的任务分发话题。
-    Task(String),
     /// 工作流状态同步请求（全局话题，目标节点在载荷内）。
     WorkflowStateReq,
     /// 工作流状态同步响应（全局话题，目标节点在载荷内）。
@@ -527,10 +491,11 @@ pub struct WireEnvelope {
     pub message: WireMessage,
     /// 跨节点 trace 上下文（W3C `traceparent` 字符串）。
     ///
-    /// 发送方在 [`WireEnvelope::wrap`] 时从当前 `tracing::Span` 提取
-    /// trace-id/span-id/flags，按 W3C Trace Context 格式序列化为字符串；
-    /// 接收方在 [`WireEnvelope::decode`] 后解析该字符串，创建 `wire.recv`
-    /// 子 span，使跨节点消息流在日志与 OTLP span 树中关联。
+    /// 发送方在 [`WireEnvelope::wrap`] 时由调用方经
+    /// [`scope_inbound_trace`] 设置的入站上下文派生 child trace
+    /// （无入站上下文则生成 root），按 W3C Trace Context 格式序列化为
+    /// 字符串；接收方在 [`WireEnvelope::decode`] 后解析该字符串，创建
+    /// `wire.recv` 子 span，使跨节点消息流在日志与 OTLP span 树中关联。
     ///
     /// 与 MAC 协同：MAC 覆盖本字段，确保 traceparent 不可被中间人篡改
     /// （否则攻击者可注入伪造 trace-id 干扰排查）。
@@ -557,7 +522,7 @@ pub struct WireEnvelope {
     /// 端点认证 + `allowed_peer_ids` 白名单保障，无共享密钥 MAC；开放模式
     /// （白名单为空）下任意可达对端可投递直连帧。
     ///
-    /// MAC 覆盖范围：`version` + `message` + `trace_id` 三字段序列化后的字节，
+    /// MAC 覆盖范围：`version` + `message` + `traceparent` 三字段序列化后的字节，
     /// 不包含本字段自身（避免循环）。这样 MAC 与 wire 协议版本耦合，版本不匹配
     /// 时 MAC 也会失败，提供双保险。
     #[serde(default)]
@@ -574,7 +539,8 @@ pub struct WireEnvelope {
 /// ## 同进程多 Runtime 不同密钥的行为
 ///
 /// 调用链说明：`WireEnvelope::wrap` / `decode` 的全部生产调用点位于
-/// `src/runtime/workflow/`（failover / gossip / network_router），密钥无法
+/// `crates/actant-core/src/runtime/workflow/`（failover / gossip /
+/// network_router），密钥无法
 /// 作为参数穿透到这些冻结中的调用点，故密钥保留进程级注册表并按 node 隔离：
 ///
 /// - **发送侧**：`wrap` 从消息的来源节点字段（heartbeat/claim/heads 的
@@ -585,7 +551,7 @@ pub struct WireEnvelope {
 ///   即接受。单个 Runtime 自身集群的收发不受其他 Runtime 密钥影响。
 ///
 /// **已知局限**（进程级注册表共享的固有折衷）：
-/// - 无来源节点字段的消息（`WorkflowStateResponse`、`TaskDispatch`）以
+/// - 无来源节点字段的消息（`WorkflowStateResponse`、`CancelBroadcast`）以
 ///   `primary`（最近一次注册的密钥）签名——同进程存在多个不同密钥 Runtime
 ///   时，该类消息跨进程投递可能使用错误密钥而被对端拒绝；
 /// - 接收侧尝试全部已注册密钥，意味着同进程多个不同"集群"的入站消息彼此
@@ -594,7 +560,7 @@ struct WireSigningKeys {
     /// node → 该节点 Runtime 的集群共享密钥。
     per_node: Vec<(NodeId, std::sync::Arc<Vec<u8>>)>,
     /// 最近一次注册的密钥。用于无来源节点字段的消息
-    /// （`WorkflowStateResponse`、`TaskDispatch`）的出站签名。
+    /// （`WorkflowStateResponse`、`CancelBroadcast`）的出站签名。
     primary: Option<std::sync::Arc<Vec<u8>>>,
     /// `primary` 对应的来源节点（随 [`register_wire_signing_key`] 一并写入）。
     ///
@@ -610,68 +576,49 @@ static WIRE_SIGNING_KEYS: parking_lot::RwLock<WireSigningKeys> =
         primary_node: None,
     });
 
-// 当前线程的入站 trace 上下文。
+// 当前 task 的入站 trace 上下文。
 //
-// 由 `current_trace_scope` 在 `wire.recv` span 进入时设置，在 span 退出时
-// 通过 guard 清除。当 wrap() 在该 span 内被调用（消息转发场景），会读取此
-// thread-local 并调用 `TraceContext::child` 生成延续 trace-id 的新 span-id。
+// 由 [`scope_inbound_trace`] / [`scope_inbound_trace_sync`] 在消息处理入口
+// 设置。当 wrap() 在该 scope 内被调用（消息转发场景），会读取此值并调用
+// `TraceContext::child` 生成延续 trace-id 的新 span-id。
 //
-// 局限性：thread-local 无法跨 tokio task 边界传播。若 `handle_message` 把
-// 任务 spawn 到独立 tokio task（与原 worker 线程解耦），新 task 内的 wrap()
-// 看不到入站 trace，会退化为 root span。actant 当前 scheduler 路径在原任务
-// 上下文内同步入队，未跨 task 调度，因此实际多跳链路能正确延续。
-thread_local! {
-    static CURRENT_INBOUND_TRACE: std::cell::RefCell<Option<TraceContext>> =
-        const { std::cell::RefCell::new(None) };
+// 用 task-local 而非 thread-local：tokio 多线程 runtime 的 work stealing
+// 会把 await 后的续体迁移线程，thread-local 既可能让续体读不到（child 退化
+// root）、也可能在恢复时覆写其他任务的 scope；task-local 随任务绑定，
+// 两种失效模式都不存在。scope 可嵌套，退出按 LIFO 恢复进入前的旧值。
+tokio::task_local! {
+    static INBOUND_TRACE: Option<TraceContext>;
 }
 
-/// 设置当前线程的入站 trace 上下文，返回 guard 在 drop 时恢复前值。
+/// 在 `fut` 执行期间把入站 trace 上下文挂到当前 task（task-local）。
 ///
-/// 用于 `wire.recv` span 进入时把发送方 traceparent 解析结果压入 thread-local，
-/// 使该 span 内的 outgoing `WireEnvelope::wrap()` 能生成 child traceparent，
-/// 实现"接收 → 处理 → 转发"链路的 trace-id 延续。
+/// `ctx = None` 表示无入站上下文：scope 内的 wrap() 生成 root traceparent。
+/// 用于消息处理入口（如 gossip 事件分发）把发送方 traceparent 解析结果
+/// 注入本 task，实现"接收 → 处理 → 转发"链路的 trace-id 延续。
+pub async fn scope_inbound_trace<F: std::future::Future>(
+    ctx: Option<TraceContext>,
+    fut: F,
+) -> F::Output {
+    INBOUND_TRACE.scope(ctx, fut).await
+}
+
+/// [`scope_inbound_trace`] 的同步版本，用于同步代码块内的 wrap() 测试与
+/// 纯同步生产路径。scope 可嵌套，退出按 LIFO 恢复。
+pub fn scope_inbound_trace_sync<R>(ctx: Option<TraceContext>, f: impl FnOnce() -> R) -> R {
+    INBOUND_TRACE.sync_scope(ctx, f)
+}
+
+/// 查询某节点是否仍有已注册的 wire 签名密钥。
 ///
-/// 嵌套调用会覆盖前值，guard 退出（显式 `restore` 或 drop）时按 LIFO 恢复
-/// 进入前的旧值。
-pub fn current_trace_scope(ctx: TraceContext) -> TraceScopeGuard {
-    let prev = CURRENT_INBOUND_TRACE.with(|c| c.borrow_mut().replace(ctx));
-    TraceScopeGuard {
-        prev,
-        restored: false,
-    }
-}
-
-/// [`current_trace_scope`] 返回的 RAII guard，退出时恢复 thread-local 前值。
-///
-/// 显式 drop 而非依赖 `Drop` trait：在 async 上下文中 guard 跨 await 会失效，
-/// 调用方应在同步代码块内使用。当前 `handle_message` 实现：进入 span → 设置 scope →
-/// 同步处理 → 退出 span 前 guard drop，符合此约束。
-pub struct TraceScopeGuard {
-    /// 进入 scope 前 thread-local 持有的上下文，退出时恢复。
-    prev: Option<TraceContext>,
-    restored: bool,
-}
-
-impl TraceScopeGuard {
-    /// 显式释放 scope，恢复 thread-local 前值。
-    pub fn restore(mut self) {
-        self.restore_prev();
-    }
-
-    /// 恢复 thread-local 前值；幂等（`restored` 防止 drop 重复执行）。
-    fn restore_prev(&mut self) {
-        if !self.restored {
-            let prev = self.prev.take();
-            CURRENT_INBOUND_TRACE.with(|c| *c.borrow_mut() = prev);
-            self.restored = true;
-        }
-    }
-}
-
-impl Drop for TraceScopeGuard {
-    fn drop(&mut self) {
-        self.restore_prev();
-    }
+/// 诊断与测试辅助：`Runtime` 生命周期（显式 shutdown / Drop）需要断言
+/// “进程级密钥未泄漏”。不属于稳定公共 API（`#[doc(hidden)]`）。
+#[doc(hidden)]
+pub fn wire_signing_key_registered(node: &NodeId) -> bool {
+    WIRE_SIGNING_KEYS
+        .read()
+        .per_node
+        .iter()
+        .any(|(registered, _)| registered == node)
 }
 
 /// 注册指定节点的 wire message 签名密钥（`RuntimeBuilder::build` 每次构建调用）。
@@ -725,18 +672,15 @@ fn signing_key_for(msg: &WireMessage) -> Option<std::sync::Arc<Vec<u8>>> {
 
 /// 从消息中推导来源节点（发送侧据此选择签名密钥）。
 ///
-/// `WorkflowStateResponse` 与 `TaskDispatch` 不携带来源节点字段，返回 `None`
+/// `WorkflowStateResponse` 与 `CancelBroadcast` 不携带来源节点字段，返回 `None`
 /// （由调用方退化到 primary 密钥，见 [`WireSigningKeys`] 已知局限）。
 fn message_origin_node(msg: &WireMessage) -> Option<&NodeId> {
     match msg {
         WireMessage::NodeHeartbeat(m) => Some(&m.node_id),
-        WireMessage::OrchestratorClaim(m) => Some(&m.node_id),
         WireMessage::SignedOrchestratorClaim(m) => Some(&m.claim.node_id),
         WireMessage::HeadsExchange(m) => Some(&m.node_id),
         WireMessage::WorkflowStateRequest(m) => Some(&m.requesting_node),
-        WireMessage::WorkflowStateResponse(_)
-        | WireMessage::TaskDispatch(_)
-        | WireMessage::CancelBroadcast(_) => None,
+        WireMessage::WorkflowStateResponse(_) | WireMessage::CancelBroadcast(_) => None,
     }
 }
 
@@ -746,13 +690,9 @@ fn message_origin_node(msg: &WireMessage) -> Option<&NodeId> {
 ///
 /// postcard 结构体序列化为各字段编码的**顺序拼接**（无分隔符、无对齐填充），
 /// 枚举/Option 各自独立编码后再嵌入父结构，因此该分段拼接与「序列化整个
-/// `mac: None` 的 unsigned [`WireEnvelope`]」逐字节一致——MAC 覆盖的字节内容
-/// 与顺序保持不变（跨节点兼容红线）。借引用编码使 decode 校验路径无需为
-/// 验证 MAC 克隆整个 message。
-/// MAC 覆盖字节的分段形态。段序 = `version 字节 | message |
-/// traceparent | mac=None 字节`，与旧单缓冲 `mac_input_bytes` 逐字节一致
-/// （字节序不变红线）。消除了与消息等大的中间 `Vec` 组装；
-/// message 本体的 postcard 编码一次仍必要（postcard 无流式 API）。
+/// `mac: None` 的 unsigned [`WireEnvelope`]」逐字节一致——MAC 覆盖的字节
+/// 即该 unsigned 序列化全文（末字节是 postcard `Option::None` 的单字节
+/// 编码，变体索引 0x00）。
 const MAC_NONE_BYTE: [u8; 1] = [0x00];
 
 fn mac_input_segments<'a>(
@@ -773,6 +713,22 @@ fn mac_input_segments<'a>(
 ///
 /// 序列化失败时返回错误而非降级为未签名：签名集群的接收端会丢弃无 MAC
 /// 消息，发送方必须能感知该失败。
+/// 发送侧 W3C traceparent 派生：当前线程的入站 trace 上下文（由
+/// `wire.recv` span 设置）存在则派生 child（延续 trace-id、新 span-id），
+/// 使"接收 → 处理 → 转发"链路在 OTLP span 树中保持关联；否则生成 root
+/// 上下文（顶层发送方）。
+///
+/// 局限性：入站上下文随 task 绑定（task-local）。actant scheduler 路径在
+/// 原任务上下文内同步入队，未跨 task 调度，因此多跳链路能正确延续；若
+/// 未来引入跨 task 异步调度，需在分发入口显式传递 ctx。
+fn outbound_traceparent() -> String {
+    let parent = INBOUND_TRACE
+        .try_with(|c| c.as_ref().map(|p| p.child()))
+        .unwrap_or(None);
+    let ctx = parent.unwrap_or_else(|| TraceContext::new_root(true));
+    ctx.to_header()
+}
+
 fn compute_wire_mac(
     key: &[u8],
     unsigned: &WireEnvelope,
@@ -791,11 +747,9 @@ fn compute_wire_mac(
 impl WireEnvelope {
     /// 用当前协议版本封装 [`WireMessage`]，并注入跨节点 trace 上下文与 wire MAC。
     ///
-    /// trace 上下文以 W3C `traceparent` 字符串形式注入。若当前线程有活跃
-    /// `tracing::Span`（通过 `tracing::Span::current()`），从中提取 trace-id
-    /// 与 flags，生成新的 span-id（child span），构造 `traceparent` 字符串。
-    /// 若无活跃 span（如未启用 tracing subscriber 或顶层调用），则生成
-    /// root trace 上下文。
+    /// trace 上下文以 W3C `traceparent` 字符串形式注入，派生规则见
+    /// [`outbound_traceparent`]：入站 scope 存在则生成 child，否则 root
+    /// （与活跃 `tracing::Span` 无关）。
     ///
     /// 注入的 `traceparent` 字符串同时通过 `tracing::Span::current().record()`
     /// 记录到发送方当前 span 的 `wire.traceparent` field，便于在发送方日志
@@ -812,23 +766,7 @@ impl WireEnvelope {
     /// [`crate::common::ActantError::Serialization`]。不降级为未签名消息：
     /// 接收端在存在密钥时要求 MAC，静默降级只会让消息被丢弃且发送方无感知。
     pub fn wrap(msg: WireMessage) -> crate::common::Result<Self> {
-        // 生成 W3C traceparent。
-        //
-        // 多跳传播策略：检查当前线程的入站 trace 上下文（由 wire.recv span
-        // 设置）。若存在，调用 `child()` 生成延续 trace-id 的新 span-id，
-        // 使"接收 → 处理 → 转发"链路在 OTLP span 树中保持关联；否则生成
-        // root 上下文（顶层发送方）。
-        //
-        // 局限性：thread-local 无法跨 tokio task 边界传播。actant scheduler
-        // 路径在原任务上下文内同步入队，未跨 task 调度，因此多跳链路能正确延续。
-        // 若未来引入跨 task 异步调度，需替换为 task_local。
-        let ctx = CURRENT_INBOUND_TRACE.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map(|parent| parent.child())
-                .unwrap_or_else(|| TraceContext::new_root(true))
-        });
-        let traceparent = ctx.to_header();
+        let traceparent = outbound_traceparent();
         tracing::Span::current().record("wire.traceparent", &traceparent);
 
         // 先构造不含 MAC 的 envelope（mac = None），序列化后计算 MAC。
@@ -960,9 +898,7 @@ impl WireEnvelope {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireMessage {
-    TaskDispatch(TaskDefinition),
     NodeHeartbeat(NodeHeartbeat),
-    OrchestratorClaim(OrchestratorClaim),
     SignedOrchestratorClaim(SignedOrchestratorClaim),
     HeadsExchange(HeadsExchange),
     WorkflowStateRequest(WorkflowStateRequest),
@@ -982,6 +918,14 @@ pub struct NodeHeartbeat {
     /// owner，但远端副本不会随 owner 的续租更新，`lease_duration` 之后就地过期
     /// 并被清理——按它反查只能看到最近一次 claim 落在窗口内的那部分工作流。
     pub active_workflows: Vec<WorkflowId>,
+    /// 活跃清单代际（本进程内单调递增）。
+    ///
+    /// 心跳是增量同步：`inventory_version` 与接收方缓存一致时
+    /// `active_workflows` 为空（表示未变化）；代际不同时携带该代完整清单
+    /// （空清单 = 本节点已无活跃工作流）。发送方每
+    /// `FULL_INVENTORY_RESYNC_EVERY` 拍重发一次全量自愈。
+    #[serde(default)]
+    pub inventory_version: u64,
     /// UNIX 纪元起的墙钟时间戳（毫秒）。用于故障检测（与 failure_timeout_ms 比较）。
     pub timestamp_ms: u64,
     /// 本节点可用任务槽位。
@@ -1040,14 +984,6 @@ pub struct SignedOrchestratorClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WireTaskResult {
-    pub workflow_id: WorkflowId,
-    pub task_id: TaskId,
-    pub task_name: String,
-    pub outcome: WireTaskOutcome,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireTaskOutcome {
     Completed(Vec<u8>),
     Failed(String),
@@ -1062,28 +998,6 @@ pub enum WireTaskOutcome {
 pub struct CancelBroadcast {
     pub task_id: TaskId,
     pub workflow_id: WorkflowId,
-}
-
-/// 任务终态变体的稳定字符串标识符。
-///
-/// 这是 Rust→Python 状态映射的唯一真相来源：`WireTaskOutcome::as_str` 引用
-/// 这些常量，确保不漂移。
-pub mod state_str {
-    pub const RUNNING: &str = "Running";
-    pub const COMPLETED: &str = "Completed";
-    pub const FAILED: &str = "Failed";
-    pub const CANCELLED: &str = "Cancelled";
-}
-
-impl WireTaskOutcome {
-    /// PyO3 边界使用的稳定字符串表示。
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            WireTaskOutcome::Completed(_) => state_str::COMPLETED,
-            WireTaskOutcome::Failed(_) => state_str::FAILED,
-            WireTaskOutcome::Cancelled => state_str::CANCELLED,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1102,6 +1016,12 @@ pub struct WorkflowStateResponse {
     pub dag: Option<Vec<u8>>,
     pub execution: Option<Vec<u8>>,
     pub pending: Option<Vec<u8>>,
+    /// 任务结果分槽（`HashMap<TaskId, Arc<Vec<u8>>>` 的 postcard 编码）。
+    ///
+    /// 执行快照的 rkyv 布局不携带结果，接管方必须单独收到它们才能对已完成
+    /// 节点给出结果、在终态时聚合出完整返回值。
+    #[serde(default)]
+    pub results: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1121,3 +1041,55 @@ pub struct HeadsExchange {
 #[cfg(test)]
 #[path = "../../../../tests/rust/unit/common/wire.rs"]
 mod tests;
+
+/// 封装并序列化一条 wire 消息：`WireEnvelope::wrap` 语义的单次编码实现。
+///
+/// 全仓广播路径（failover 心跳 / gossip heads / cancel 广播）共用的单点，
+/// 把「trace 注入 → MAC 计算 → postcard 编码 → 错误映射为
+/// [`ActantError::Serialization`]」收口在一处，调用方不再各自维护该序列。
+///
+/// 单次编码：postcard 结构体序列化为各字段编码的顺序拼接（红线测试
+/// `mac_input_segments_match_unsigned_envelope_serialization` 锁定该等价），
+/// 因此先按字段序拼出 unsigned 缓冲、对整段缓冲算 MAC，再把末字节的
+/// `mac: None` 编码（单字节 0x00）替换为 `Some` 编码（0x01 + 32 字节 MAC）
+/// ——`message` 全程只编码一次，控制面高频消息（心跳可携带大活跃清单）
+/// 不再重复序列化。与 [`WireEnvelope::wrap`] 路径的字节等价由
+/// `encode_envelope_matches_wrap_layout` 测试互锁。
+///
+/// # Errors
+///
+/// 配置签名密钥时 MAC 计算的密钥为空串，或 postcard 编码失败。
+pub fn encode_envelope(msg: WireMessage) -> crate::common::Result<Vec<u8>> {
+    let traceparent = outbound_traceparent();
+    // 与 `wrap` 同口径：把注入的 traceparent 记录到发送方当前 span，
+    // 发送方日志可经该字符串检索关联的接收方 span。
+    tracing::Span::current().record("wire.traceparent", &traceparent);
+    let traceparent_bytes = crate::common::encode_postcard(&Some(traceparent))?;
+    let message_bytes = crate::common::encode_postcard(&msg)?;
+
+    // unsigned 缓冲 = version || message || traceparent || mac(None=0x00)。
+    let mut buf = Vec::with_capacity(
+        1 + message_bytes.len()
+            + traceparent_bytes.len()
+            + 1
+            + crate::common::payload::WIRE_MAC_LEN,
+    );
+    buf.push(constants::WIRE_PROTOCOL_VERSION);
+    buf.extend_from_slice(&message_bytes);
+    buf.extend_from_slice(&traceparent_bytes);
+    buf.push(0x00);
+
+    if let Some(key) = signing_key_for(&msg) {
+        let mac_bytes =
+            crate::common::payload::wire_mac_incremental(&key, &[&buf]).ok_or_else(|| {
+                crate::common::ActantError::Serialization(
+                    "wire MAC requested with an empty signing key".to_string(),
+                )
+            })?;
+        let none_pos = buf.len() - 1;
+        debug_assert_eq!(buf[none_pos], 0x00);
+        buf[none_pos] = 0x01; // postcard Option::Some 变体索引
+        buf.extend_from_slice(&mac_bytes);
+    }
+    Ok(buf)
+}

@@ -100,6 +100,37 @@ fn histogram_observe_reflected_in_output() {
 }
 
 #[test]
+fn worker_and_route_policy_counters_reflected_in_output() {
+    let _g = lock();
+    init().expect("init for test");
+    inc_worker_process_lost("hard_timeout");
+    inc_worker_replacement_failed();
+    inc_route_policy_python_decision("gil_unavailable");
+
+    let text = prometheus_text();
+    assert!(
+        text.contains("actant_workers_process_lost"),
+        "prometheus_text should contain worker process loss counter, got: {text}"
+    );
+    assert!(
+        text.contains("reason=\"hard_timeout\""),
+        "worker process loss counter should carry reason label, got: {text}"
+    );
+    assert!(
+        text.contains("actant_workers_replacement_failed"),
+        "prometheus_text should contain worker replacement failure counter, got: {text}"
+    );
+    assert!(
+        text.contains("actant_route_policy_python_decisions"),
+        "prometheus_text should contain python route policy counter, got: {text}"
+    );
+    assert!(
+        text.contains("outcome=\"gil_unavailable\""),
+        "route policy counter should carry outcome label, got: {text}"
+    );
+}
+
+#[test]
 fn all_counter_helpers_do_not_panic() {
     let _g = lock();
     init().expect("init for test");
@@ -121,6 +152,9 @@ fn all_counter_helpers_do_not_panic() {
     inc_actors_spawned();
     inc_actors_stopped();
     inc_actors_failed();
+    inc_worker_process_lost("eof");
+    inc_worker_replacement_failed();
+    inc_route_policy_python_decision("applied");
     inc_task_forward_succeeded();
     inc_task_forward_failed();
     inc_task_forward_fallback_local();
@@ -141,4 +175,21 @@ fn all_up_down_counter_helpers_do_not_panic() {
     inc_connected_peers();
     dec_connected_peers();
     // 若执行到此行，所有 UpDownCounter 辅助函数均未 panic。
+}
+
+#[test]
+fn tap_lagged_exports_single_total_suffix() {
+    let _g = lock();
+    init().expect("init for test");
+    inc_tap_lagged(1);
+
+    let text = prometheus_text();
+    assert!(
+        text.contains("actant_tap_lagged_total"),
+        "lagged counter must export as actant_tap_lagged_total, got: {text}"
+    );
+    assert!(
+        !text.contains("actant_tap_lagged_total_total"),
+        "counter name must not carry a manual _total suffix (double suffix), got: {text}"
+    );
 }

@@ -49,8 +49,6 @@ class FaultTarget(Protocol):
 
     def pause_heartbeat(self, name: str, ms: int) -> None: ...
 
-    def drift_clock(self, name: str, ms: int) -> None: ...
-
     def isolate(self, name: str) -> None: ...
 
 
@@ -157,20 +155,6 @@ class PauseHeartbeat:
 
 
 @dataclass(frozen=True)
-class ClockDrift:
-    """HLC 时钟偏移 ``ms`` 毫秒。"""
-
-    node: str
-    ms: int
-    at_s: float = 0.0
-
-    kind: ClassVar[FaultKind] = FaultKind.CLOCK_DRIFT
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"kind": "clock_drift", "node": self.node, "ms": self.ms, "at_s": self.at_s}
-
-
-@dataclass(frozen=True)
 class Isolate:
     """隔离节点：切断与所有邻居的双向连接。"""
 
@@ -205,7 +189,6 @@ Fault = (
     | Freeze
     | Thaw
     | PauseHeartbeat
-    | ClockDrift
     | Isolate
     | CustomFault
 )
@@ -227,8 +210,6 @@ def apply_fault(cluster: FaultTarget, fault: Fault) -> None:
         _call_optional(cluster, "thaw", fault.node)
     elif isinstance(fault, PauseHeartbeat):
         cluster.pause_heartbeat(fault.node, fault.ms)
-    elif isinstance(fault, ClockDrift):
-        cluster.drift_clock(fault.node, fault.ms)
     elif isinstance(fault, Isolate):
         cluster.isolate(fault.node)
     elif isinstance(fault, CustomFault):
@@ -500,18 +481,16 @@ class ChaosPlan:
     heal_after_s: float = 1.0
     kill_prob: float = 0.02
     pause_prob: float = 0.1
-    drift_prob: float = 0.05
     max_partitions_per_tick: int = 2
     min_alive: int = 1
     pause_ms_range: tuple[int, int] = (500, 2_000)
-    drift_ms_range: tuple[int, int] = (-500, 500)
 
     def __post_init__(self) -> None:
         if not self.nodes:
             raise ValueError("chaos plan requires at least one node")
         if self.tick_s <= 0 or self.duration_s <= 0:
             raise ValueError("tick_s and duration_s must be positive")
-        for name in ("partition_prob", "kill_prob", "pause_prob", "drift_prob"):
+        for name in ("partition_prob", "kill_prob", "pause_prob"):
             value = getattr(self, name)
             if not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1]")
@@ -537,10 +516,6 @@ class ChaosPlan:
                 node = rng.choice(alive)
                 lo, hi = self.pause_ms_range
                 script.add(PauseHeartbeat(node, rng.randint(lo, hi), at_s=at))
-            if rng.random() < self.drift_prob:
-                node = rng.choice(alive)
-                lo, hi = self.drift_ms_range
-                script.add(ClockDrift(node, rng.randint(lo, hi), at_s=at))
             if len(alive) > self.min_alive and rng.random() < self.kill_prob:
                 victim = rng.choice(alive)
                 alive.remove(victim)

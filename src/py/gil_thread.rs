@@ -156,7 +156,10 @@ impl Drop for GilThread {
         // join：把 join 挪到旁路线程，主线程只等一个有界时间。
         let (done_tx, done_rx) = channel::bounded::<()>(1);
         let joiner = thread::spawn(move || {
-            let _ = handle.join();
+            if let Err(e) = handle.join() {
+                // worker 线程 panic 不得无声：记录 panic 载荷供排因。
+                tracing::error!(panic = ?e, "gil_thread worker thread panicked");
+            }
             let _ = done_tx.send(());
         });
         if done_rx.recv_timeout(WORKER_JOIN_TIMEOUT).is_ok() {

@@ -13,7 +13,7 @@ from actant._internal.tasks.async_result import AsyncResult
 from actant.actant import _NetworkConfig
 from actant.capabilities import TaskEvent
 from actant.effects import ask
-from actant.exceptions import ConfigError
+from actant.exceptions import ConfigError, InvalidStateError
 
 
 def _endpoint_id() -> str:
@@ -84,13 +84,12 @@ class TestRuntimeLifecycle:
         assert rt._config.scheduler == "fifo"
 
     def test_runtime_config_param_takes_precedence(self):
-        """提供 config 时便捷参数被忽略。"""
+        """config 与便捷参数互斥：同时给出显式拒绝而非静默忽略。"""
         from actant.actant import _ActantConfig
 
         cfg = _ActantConfig(payload_signing_key="", max_concurrent_tasks=8)
-        rt = Runtime(config=cfg, max_concurrent_tasks=2)
-        assert rt._config is cfg
-        assert rt._config.max_concurrent_tasks == 8
+        with pytest.raises(InvalidStateError, match="mutually exclusive"):
+            Runtime(config=cfg, max_concurrent_tasks=2)
 
     def test_runtime_no_params_uses_test_config(self):
         rt = Runtime()
@@ -234,7 +233,7 @@ class TestRuntimeCleanup:
         rt.start()
 
         class _Boom:
-            def shutdown(self, _timeout_ms: int) -> None:
+            def shutdown(self) -> None:
                 raise RuntimeError("shutdown boom")
 
         rt._rust_core = _Boom()
@@ -255,7 +254,7 @@ class TestRuntimeStartRollback:
         def boom(_self):
             raise RuntimeError("serve boom")
 
-        monkeypatch.setattr(Runtime, "serve", boom)
+        monkeypatch.setattr(Runtime, "_serve", boom)
         with pytest.raises(RuntimeError, match="serve boom"):
             rt.start()
 
@@ -279,16 +278,16 @@ class TestRuntimeProduction:
     """生产级 Runtime 工厂的契约测试。"""
 
     def test_production_rejects_empty_signing_key(self):
-        with pytest.raises(ValueError, match="payload_signing_key"):
+        with pytest.raises(ConfigError, match="payload_signing_key"):
             Runtime.production(payload_signing_key="", data_dir="/tmp/unused")
 
     def test_production_rejects_empty_data_dir(self):
-        with pytest.raises(ValueError, match="data_dir"):
+        with pytest.raises(ConfigError, match="data_dir"):
             Runtime.production(payload_signing_key="secret", data_dir="")
 
     def test_production_rejects_empty_allowlist(self):
         """空 allowlist（开放成员身份）在生产语义下必须拒启。"""
-        with pytest.raises(ValueError, match="allowed_peer_ids"):
+        with pytest.raises(ConfigError, match="allowed_peer_ids"):
             Runtime.production(
                 payload_signing_key="cluster-shared-secret",
                 data_dir=tempfile.mkdtemp(),
@@ -359,21 +358,18 @@ class TestRuntimeProduction:
             rt.stop()
             shutil.rmtree(data_dir, ignore_errors=True)
 
-    def test_production_rejects_custom_name(self):
-        """生产模式要求 node_id == endpoint id：显式 name 启动即失败。"""
-        data_dir = tempfile.mkdtemp()
-        rt = Runtime.production(
-            payload_signing_key="cluster-shared-secret",
-            data_dir=data_dir,
-            name="node-a",
-            network=_NetworkConfig(allowed_peer_ids=[_endpoint_id()]),
-        )
-        try:
-            with pytest.raises(ConfigError, match="require_signed_records"):
-                rt.start()
-        finally:
-            rt.stop()
-            shutil.rmtree(data_dir, ignore_errors=True)
+    def test_production_has_no_name_parameter(self):
+        """生产模式 node_id 取持久身份：name 参数已移除，传入即 TypeError。
+
+        守卫防止重新引入 name——显式 name 会让 node_id 背离 endpoint id，
+        破坏生产安全约束（require_signed_records 要求 node_id == endpoint id）。
+        """
+        with pytest.raises(TypeError, match="name"):
+            Runtime.production(
+                payload_signing_key="cluster-shared-secret",
+                data_dir=tempfile.mkdtemp(),
+                name="node-a",
+            )
 
     def test_production_persists_identity_key(self):
         """节点身份密钥持久化于 data_dir/identity.key，endpoint id 跨重启稳定。"""
@@ -446,7 +442,7 @@ class TestCancelTask:
         import logging
 
         class _BoomCore:
-            def cancel_task(self, task_id: str) -> None:
+            def cancel_task(self, task_id: str, force_after_ms: int = 0) -> None:
                 raise RuntimeError("rust cancel exploded")
 
         rt = Runtime()
@@ -470,7 +466,7 @@ class TestCancelTask:
                 self.cancelled: list[str] = []
                 self.broadcast: list[tuple[str, str]] = []
 
-            def cancel_task(self, task_id: str) -> None:
+            def cancel_task(self, task_id: str, force_after_ms: int = 0) -> None:
                 self.cancelled.append(task_id)
 
             def broadcast_cancel(self, task_id: str, workflow_id: str) -> None:
@@ -517,3 +513,94 @@ def test_stop_waits_for_auto_resume_thread(monkeypatch: pytest.MonkeyPatch) -> N
     assert not thread.is_alive(), (
         "stop() 返回后 auto_resume 线程仍在跑，可能访问已释放的 Rust core"
     )
+
+
+class TestResultFrameClassification:
+    """结果帧分类必须把**任何**解码异常转成失败终态。
+
+    解码失败若逃出结果回调，Rust 结果泵会丢弃该次事件，句柄与编排工作流
+    永久停在 pending。旧实现只捕获 UnpicklingError/ValueError/TypeError，
+    模块缺失抛出的 ModuleNotFoundError 会逃逸。
+    """
+
+    def test_success_frame_is_completed(self) -> None:
+        import cloudpickle
+
+        from actant._internal.runtime import _classify_result_frame
+        from actant._internal.tasks.helpers import RESULT_FLAG_SUCCESS
+
+        kind, value, error_text = _classify_result_frame(
+            "t-1", RESULT_FLAG_SUCCESS + cloudpickle.dumps(42)
+        )
+        # 成功帧不在分类阶段物化载荷（大结果据此避免父进程反序列化）。
+        assert (kind, value, error_text) == ("completed", None, "")
+
+    def test_success_frame_does_not_decode_payload(self) -> None:
+        """成功标志已足够分类；损坏的载荷留给后续按需解码路径报错。"""
+        from actant._internal.runtime import _classify_result_frame
+        from actant._internal.tasks.helpers import RESULT_FLAG_SUCCESS
+
+        raw = RESULT_FLAG_SUCCESS + b"\x80\x04cmodule_does_not_exist\nClass\n."
+        assert _classify_result_frame("t-1", raw) == ("completed", None, "")
+
+    def test_result_ref_frame_is_completed_without_fetch(self) -> None:
+        """引用帧恒为已完成：分类阶段不拉取 blob（控制面只传引用）。"""
+        from actant._internal.runtime import _classify_result_frame
+        from actant._internal.tasks.helpers import _make_result_ref
+
+        ref_frame = _make_result_ref(b"blobref-bytes")
+        assert _classify_result_frame("t-1", ref_frame) == ("completed", None, "")
+
+    def test_result_ref_frame_roundtrip(self) -> None:
+        """引用帧 = 引用标志 + BlobRef wire 字节，可无损取回。"""
+        from actant._internal.tasks.helpers import (
+            RESULT_FLAG_REF,
+            _is_result_ref,
+            _make_result_ref,
+        )
+
+        ref_bytes = b"blobref-bytes"
+        frame = _make_result_ref(ref_bytes)
+        assert frame[:1] == RESULT_FLAG_REF
+        assert _is_result_ref(frame)
+        assert frame[1:] == ref_bytes
+        assert not _is_result_ref(b"blobref-bytes")
+
+    def test_cancelled_frame_is_cancelled(self) -> None:
+        import cloudpickle
+
+        from actant._internal.runtime import _classify_result_frame
+        from actant._internal.tasks.helpers import RESULT_FLAG_FAILURE
+        from actant.exceptions import TaskCancelledError
+
+        kind, value, _ = _classify_result_frame(
+            "t-1", RESULT_FLAG_FAILURE + cloudpickle.dumps(TaskCancelledError("stop"))
+        )
+        assert kind == "cancelled"
+        assert value is None
+
+    def test_business_failure_frame_preserves_exception(self) -> None:
+        import cloudpickle
+
+        from actant._internal.runtime import _classify_result_frame
+        from actant._internal.tasks.helpers import RESULT_FLAG_FAILURE
+
+        exc = ValueError("boom")
+        kind, value, error_text = _classify_result_frame(
+            "t-1", RESULT_FLAG_FAILURE + cloudpickle.dumps(exc)
+        )
+        assert kind == "failed"
+        assert isinstance(value, ValueError)
+        assert error_text == "ValueError: boom"
+
+    def test_decode_failure_outside_legacy_catch_set_becomes_failed(self) -> None:
+        from actant._internal.runtime import _classify_result_frame
+        from actant._internal.tasks.helpers import RESULT_FLAG_FAILURE
+
+        # 引用不存在的模块：cloudpickle.loads 抛 ModuleNotFoundError，
+        # 不在旧实现的捕获集合内。
+        raw = RESULT_FLAG_FAILURE + b"\x80\x04cmodule_does_not_exist\nClass\n."
+        kind, value, error_text = _classify_result_frame("t-1", raw)
+        assert kind == "failed"
+        assert "undecodable result for task 't-1'" in error_text
+        assert value == error_text

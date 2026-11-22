@@ -4,6 +4,8 @@
 //! 便于独立阅读与测试。
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use super::queries::WorkflowStateSummary;
 
@@ -100,13 +102,43 @@ impl WaiterRegistry {
     ///
     /// **必须由调用方在注册后检查条件是否已满足**（"先注册后检查"
     /// 的次序用于关闭竞态窗口）。
+    ///
+    /// 同一 `(workflow, wait_key)` 同时只能有一个**活跃**等待者。
+    ///
+    /// - 已有活跃句柄：后来的注册被拒绝，其 receiver 立即得到 `Err`，调用方
+    ///   走「未唤醒 → 查等待点状态」路径。**不覆盖**活跃句柄——覆盖会让先到
+    ///   的 park 方收到 `Err` 并被当成「未唤醒」提前返回（信号看似丢失）。
+    /// - 已有句柄但 receiver 已 drop（等待超时、调用方放弃）：这是残留条目，
+    ///   直接替换。否则超时一次之后该键永远注册失败，`wait_wait_point` 会
+    ///   立即返回 `None` 并在调用方的重试循环里空转。
     fn register(
         &self,
         workflow_id: WorkflowId,
         wait_key: &str,
     ) -> tokio::sync::oneshot::Receiver<Vec<u8>> {
+        use dashmap::mapref::entry::Entry;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.waiters.insert((workflow_id, wait_key.to_string()), tx);
+        match self
+            .waiters
+            .entry((workflow_id.clone(), wait_key.to_string()))
+        {
+            Entry::Occupied(mut slot) => {
+                if slot.get().is_closed() {
+                    // 残留句柄：receiver 已 drop，无人等待，安全替换。
+                    slot.insert(tx);
+                } else {
+                    tracing::warn!(
+                        workflow = %workflow_id.as_str(),
+                        wait_key,
+                        "duplicate wait-point waiter; rejecting the second registration"
+                    );
+                    // tx 随作用域 drop → rx 立即 Err。
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(tx);
+            }
+        }
         rx
     }
 
@@ -119,6 +151,15 @@ impl WaiterRegistry {
             // send 失败仅当等待者已放弃（receiver drop），通知无人接收。
             let _ = tx.send(payload);
         }
+    }
+
+    /// 注销一个等待中的句柄（丢弃 sender → receiver 立即收到 `Err`）。
+    ///
+    /// 用于"注册后才发现工作流已终态/已移除"的竞态：不能让 park 方无限等待
+    /// 一次永远不会到来的释放。
+    fn cancel(&self, workflow_id: &WorkflowId, wait_key: &str) {
+        self.waiters
+            .remove(&(workflow_id.clone(), wait_key.to_string()));
     }
 
     /// 移除某工作流的全部等待点等待者（工作流被移除时的清理）。
@@ -197,8 +238,92 @@ struct CompletedOrder {
     seen: HashSet<WorkflowId>,
 }
 
+/// 从队首淘汰超额条目，返回被淘汰的工作流 ID。
+///
+/// `seen` 与 `queue` 必须同步收缩：只弹队列不清 `seen` 会让同一 ID 永不
+/// 再次入队（重复结算被静默丢弃）。
+fn evict_overflow(order: &mut CompletedOrder, retention: usize) -> Vec<WorkflowId> {
+    let mut evict = Vec::new();
+    while order.queue.len() > retention {
+        if let Some(old) = order.queue.pop_front() {
+            order.seen.remove(&old);
+            evict.push(old);
+        }
+    }
+    evict
+}
+
+/// 活跃工作流清单快照（心跳与租约的读取面）。
+pub(crate) struct ActiveInventorySnapshot {
+    /// 快照对应的代际。
+    pub generation: u64,
+    pub ids: Vec<WorkflowId>,
+    pub set: HashSet<WorkflowId>,
+}
+
+/// 活跃工作流清单的代际缓存。
+///
+/// 清单 = slots 中非终态工作流。变更点（slot 插入、终态收尾、淘汰/删除）
+/// 递增代际；读取命中缓存只做 `Arc::clone`，只有代际变化后的首次读取才
+/// 扫描 slots。心跳每秒读取，稳态成本因此与活跃工作流数无关。
+pub(crate) struct ActiveInventory {
+    slots: Arc<DashMap<WorkflowId, WorkflowSlot>>,
+    generation: AtomicU64,
+    cached: parking_lot::RwLock<Option<(u64, Arc<ActiveInventorySnapshot>)>>,
+}
+
+impl ActiveInventory {
+    pub(crate) fn new(slots: Arc<DashMap<WorkflowId, WorkflowSlot>>) -> Self {
+        Self {
+            slots,
+            generation: AtomicU64::new(0),
+            cached: parking_lot::RwLock::new(None),
+        }
+    }
+
+    /// 标记清单已变化（调用方在 slot 插入 / 终态收尾 / 淘汰时调用）。
+    pub(crate) fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 返回当前清单快照；代际未变时复用同一 `Arc`。
+    pub(crate) fn snapshot(&self) -> Arc<ActiveInventorySnapshot> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some((cached_generation, snapshot)) = self.cached.read().as_ref() {
+            if *cached_generation == generation {
+                return Arc::clone(snapshot);
+            }
+        }
+        let mut cache = self.cached.write();
+        // 锁内重读代际：并发的 bump 让本次扫描结果属于旧代，缓存仍按旧代
+        // 记录，下一次读取会因代际不匹配而重建。
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some((cached_generation, snapshot)) = cache.as_ref() {
+            if *cached_generation == generation {
+                return Arc::clone(snapshot);
+            }
+        }
+        let ids: Vec<WorkflowId> = self
+            .slots
+            .iter()
+            .filter(|entry| !entry.execution.is_terminal())
+            .map(|entry| entry.key().clone())
+            .collect();
+        let set = ids.iter().cloned().collect();
+        let snapshot = Arc::new(ActiveInventorySnapshot {
+            generation,
+            ids,
+            set,
+        });
+        *cache = Some((generation, Arc::clone(&snapshot)));
+        snapshot
+    }
+}
+
 pub struct OrchestratorState {
-    pub(crate) slots: DashMap<WorkflowId, WorkflowSlot>,
+    pub(crate) slots: Arc<DashMap<WorkflowId, WorkflowSlot>>,
+    /// 活跃工作流清单的代际缓存（心跳与租约每秒读取，见 [`ActiveInventory`]）。
+    pub(crate) active_inventory: Arc<ActiveInventory>,
     /// flush 互斥：定期落盘循环与 `flush_dirty`（actor on_stop）共用。
     ///
     /// 两条路径各自 `drain_dirty` → 捕获水位 → 写快照 → 按该水位裁剪历史。
@@ -220,6 +345,12 @@ pub struct OrchestratorState {
     /// 事件，本表随快照落盘作为重放加速缓存。
     pub(crate) context_values: DashMap<WorkflowId, DashMap<String, ContextEntry>>,
     pub(crate) dirty_tracker: DirtyTracker,
+    /// 结果分槽待写集合：`workflow → 尚未落盘的已完成任务`。
+    ///
+    /// 完成路径先标记、后推进事件水位（journal）；flush 把这些结果与
+    /// exec/pending 写进同一事务，成功后按任务 ID 清除。结果分槽使执行快照
+    /// 不携带结果字节，dirty flush 不再重复编码历史结果。
+    pub(crate) dirty_results: DashMap<WorkflowId, DashSet<TaskId>>,
     pub(crate) event_seqs: DashMap<WorkflowId, crate::runtime::state::event_log::EventId>,
     /// 终态工作流的淘汰顺序（最旧在前）。运行期由 `complete_terminal` 追加，
     /// 重启时由 `recover` 从已加载的终态快照重建（见 `seed_completed_order`）。
@@ -238,14 +369,18 @@ impl Default for OrchestratorState {
 
 impl OrchestratorState {
     pub fn new() -> Self {
+        let slots: Arc<DashMap<WorkflowId, WorkflowSlot>> = Arc::new(DashMap::new());
+        let active_inventory = Arc::new(ActiveInventory::new(Arc::clone(&slots)));
         Self {
-            slots: DashMap::new(),
+            slots,
+            active_inventory,
             flush_lock: tokio::sync::Mutex::new(()),
             wait_waiters: WaiterRegistry::new(),
             waitpoints: DashMap::new(),
             pending_signals: DashMap::new(),
             context_values: DashMap::new(),
             dirty_tracker: DirtyTracker::new(),
+            dirty_results: DashMap::new(),
             event_seqs: DashMap::new(),
             completed_order: parking_lot::Mutex::new(CompletedOrder::default()),
             terminal_summaries: DashMap::new(),
@@ -269,6 +404,7 @@ impl OrchestratorState {
                 state: SlotState::Ready,
             },
         );
+        self.active_inventory.bump();
     }
 
     /// 插入占位符 slot，标记为 [`SlotState::Loading`]。
@@ -288,6 +424,7 @@ impl OrchestratorState {
                 state: SlotState::Loading,
             },
         );
+        self.active_inventory.bump();
     }
 
     /// 返回 slot 是否已就绪（[`SlotState::Ready`]）。
@@ -299,7 +436,9 @@ impl OrchestratorState {
 
     pub(crate) fn remove_workflow(&self, workflow_id: &WorkflowId) {
         self.slots.remove(workflow_id);
+        self.active_inventory.bump();
         self.dirty_tracker.remove(workflow_id);
+        self.dirty_results.remove(workflow_id);
         self.waitpoints.remove(workflow_id);
         // 信号缓冲与等待点同寿命：工作流移除后，未被消费的信号不再有任何
         // 可能的消费者（注册方已随工作流消失），继续保留只会静默累积
@@ -402,6 +541,11 @@ impl OrchestratorState {
         self.wait_waiters.fire(workflow_id, wait_key, payload);
     }
 
+    /// 注销一个等待中的句柄，使 park 方立即返回"未唤醒"。
+    pub(crate) fn cancel_wait_waiter(&self, workflow_id: &WorkflowId, wait_key: &str) {
+        self.wait_waiters.cancel(workflow_id, wait_key);
+    }
+
     /// 释放全部等待点等待者（运行时关停时调用）。
     pub(crate) fn clear_wait_waiters(&self) {
         self.wait_waiters.clear();
@@ -434,6 +578,45 @@ impl OrchestratorState {
         self.dirty_tracker.drain()
     }
 
+    /// 标记某任务的结果需要写入分槽。
+    ///
+    /// 必须在推进事件水位之前调用：flush 可能在此后立即捕获水位并裁剪历史，
+    /// 未进入待写集合的结果将无从恢复。
+    pub(crate) fn mark_result_dirty(&self, workflow_id: &WorkflowId, task_id: &TaskId) {
+        self.dirty_results
+            .entry(workflow_id.clone())
+            .or_default()
+            .insert(task_id.clone());
+    }
+
+    /// 读取待写结果任务 ID（不清除）：写盘成功后由调用方按这些 ID 清除。
+    ///
+    /// 读取与清除分离，使「收集后、清除前」新完成的任务保持待写——它们属于
+    /// 下一轮 flush，不会被误标为已落盘。
+    pub(crate) fn pending_result_ids(&self, workflow_id: &WorkflowId) -> Vec<TaskId> {
+        self.dirty_results
+            .get(workflow_id)
+            .map(|set| set.iter().map(|entry| entry.key().clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// 清除已成功落盘的结果标记。
+    pub(crate) fn clear_result_dirty(&self, workflow_id: &WorkflowId, ids: &[TaskId]) {
+        if let Some(set) = self.dirty_results.get(workflow_id) {
+            for id in ids {
+                set.remove(id);
+            }
+        }
+    }
+
+    /// 清除某工作流的全部结果待写标记。
+    ///
+    /// 终态打包结果已覆盖所有任务，分槽不再需要；下次 flush 不应再把它们
+    /// 重新写出来。
+    pub(crate) fn clear_all_result_dirty(&self, workflow_id: &WorkflowId) {
+        self.dirty_results.remove(workflow_id);
+    }
+
     /// 登记一次终态结算，返回因超出保留数而需要淘汰的工作流 ID。
     ///
     /// `retention == 0` 由调用方走立即淘汰分支，本方法只在 `retention > 0`
@@ -448,14 +631,7 @@ impl OrchestratorState {
             return Vec::new();
         }
         order.queue.push_back(workflow_id);
-        let mut evict = Vec::new();
-        while order.queue.len() > retention {
-            if let Some(old) = order.queue.pop_front() {
-                order.seen.remove(&old);
-                evict.push(old);
-            }
-        }
-        evict
+        evict_overflow(&mut order, retention)
     }
 
     /// 重启后用从快照加载的终态工作流重建淘汰顺序，返回立即超出保留数的 ID。
@@ -479,14 +655,7 @@ impl OrchestratorState {
         if retention == 0 {
             return Vec::new();
         }
-        let mut evict = Vec::new();
-        while order.queue.len() > retention {
-            if let Some(old) = order.queue.pop_front() {
-                order.seen.remove(&old);
-                evict.push(old);
-            }
-        }
-        evict
+        evict_overflow(&mut order, retention)
     }
 
     /// 淘汰前留存终态摘要，使 `state_summary` 在 slot 消失后仍能返回终态。
@@ -514,11 +683,12 @@ impl OrchestratorState {
     }
 
     pub(crate) fn active_workflow_ids(&self) -> Vec<WorkflowId> {
-        self.slots
-            .iter()
-            .filter(|entry| !entry.execution.is_terminal())
-            .map(|entry| entry.key().clone())
-            .collect()
+        self.active_inventory.snapshot().ids.clone()
+    }
+
+    /// 标记活跃清单已变化（终态收尾等直接改 execution 状态的路径调用）。
+    pub(crate) fn bump_active_inventory(&self) {
+        self.active_inventory.bump();
     }
 
     pub(crate) fn expired_workflow_ids(&self) -> Vec<WorkflowId> {

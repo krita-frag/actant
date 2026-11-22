@@ -14,7 +14,7 @@ P2P 系统或衍生运行时可通过后端注册表接入同一套编排与断�
 - **确定性模拟**：``Topology``、``FaultScript``/``ChaosPlan``（seed 可复现）；
 - **混沌故障注入**：分区、崩溃、冻结、心跳静默、时钟漂移，按后端能力协商；
 - **弱网 / NAT**：``SemanticNetem``（控制面语义）+ ``CommandFabric`` /
-  ``TcNetemFabric``（代理/内核级）；``nat`` 模块提供真实 NAT/relay 门禁；
+  ``DnctlFabric``（代理/内核级）；``nat`` 模块提供真实 NAT/relay 门禁；
 - **追踪驱动断言**：``TraceRecorder`` + ``invariants`` + ``TracePolicy``，
   覆盖一致性（唯一终态、无重复执行）与收敛；
 - **P2P 特化**：拓扑动态变更（join/leave/split/heal）、信任域与对抗行为；
@@ -42,7 +42,6 @@ from .adversary import (
 from .assertions import (
     assert_all_terminal,
     assert_converged,
-    assert_eventually,
     assert_lifecycle_valid,
     assert_no_duplicate_execution,
     assert_trace_order,
@@ -51,7 +50,6 @@ from .backends import get_backend, list_backends, register_backend, reset_backen
 from .cluster import (
     ClusterError,
     TestCluster,
-    cleanup_root,
     cluster,
     wait_until,
 )
@@ -77,10 +75,9 @@ from .contract import (
     TestkitError,
     resolve_profile,
 )
-from .fabric import CommandFabric, DnctlFabric, FabricError, TcNetemFabric
+from .fabric import CommandFabric, DnctlFabric, FabricError
 from .faults import (
     ChaosPlan,
-    ClockDrift,
     Crash,
     CustomFault,
     Fault,
@@ -161,7 +158,6 @@ __all__ = [
     "BackendUnavailable",
     "CapabilityError",
     "ChaosPlan",
-    "ClockDrift",
     "ClockMode",
     "ClusterError",
     "ClusterReport",
@@ -214,7 +210,6 @@ __all__ = [
     "SoakConfig",
     "SoakError",
     "SoakResult",
-    "TcNetemFabric",
     "TestCluster",
     "TestkitError",
     "Thaw",
@@ -228,7 +223,6 @@ __all__ = [
     "apply_fault",
     "assert_all_terminal",
     "assert_converged",
-    "assert_eventually",
     "assert_invariants",
     "assert_lifecycle_valid",
     "assert_no_duplicate_execution",
@@ -241,7 +235,6 @@ __all__ = [
     "check_cross_node_duplicates",
     "check_duplicate_execution",
     "check_trace",
-    "cleanup_root",
     "cluster",
     "diff_topology",
     "direct",

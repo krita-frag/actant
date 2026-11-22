@@ -13,7 +13,7 @@ Actant 的身份定义见[架构总览](overview.md)。框架化不改变身份�
 | crate               | 内容                                    | 受众        |
 | ------------------- | ------------------------------------- | --------- |
 | `actant-common`     | 协议、ID、配置、wire message、错误              | 两侧共用      |
-| `actant-core`       | Actor 运行时、DAG 编排、ERH、iroh 网络、LMDB 持久化 | Rust 嵌入方  |
+| `actant-core`       | Actor 运行时、DAG 编排、数据面 `Store` 执行器、iroh 网络、LMDB 持久化 | Rust 嵌入方  |
 | `src/`（`actant` 门面） | PyO3 绑定（`py` 模块）                      | Python 用户 |
 
 依赖方向单向：`common ← core ← 门面`。CI 门禁强制 `core`/`common` 零  
@@ -32,28 +32,38 @@ Rust / Python 侧拼装。因此「有哪些缝」直接看 `RuntimeBuilder::wit
 | `RoutePolicy` | `RuntimeBuilder::with_route_policy`（或 `Runtime(route_policy=...)`） | 是 | 否 |
 | `TaskDispatcher` | `RuntimeBuilder::with_task_dispatcher` | 是 | 否 |
 | `Transport` | `RuntimeBuilder::with_transport` | 是 | 否 |
-| `Discovery` | `RuntimeBuilder::with_discovery` | 是 | 否 |
 | `EventLog` | `RuntimeBuilder::with_event_log` | 是 | 否 |
+| `FlowDriver` | `host_flows(driver=...)` / `Runtime.host_flows` | 否 | 是 |
 | 内置 capability handler | `rt.layer(name).chain(handler)` | 否 | 是 |
 
 「跨节点可用」只对 Rust 缝成立：实现随引擎部署，workflow failover 后仍在本节点
-可用；Python handler 是进程内对象，不随工作流迁移。
+可用；Python handler 与 `FlowDriver` 是进程内对象，不随工作流迁移。
 
-`Transport` 与 `Discovery` **互斥**：`Discovery` 的唯一消费者是内置 `NetworkManager`
-（`with_identity` 的最后一个参数）。注入 `Transport` 后 `NetworkManager` 不再构造，
-`Discovery` 无任何作用点，因此二者同时注入会在 `build()` 启动期返回 `Config` 错误，
-而不是静默丢弃后者。
+调度器的队列形态同样可注入：`Scheduler` 的内置实现（`TaskQueue`）支持
+`TaskQueue::external` 外部队列适配，随 `with_scheduler` 一并注入；它是 `Scheduler`
+缝的注入点形态之一，不另设登记表。
+
+节点发现策略没有 Rust 注入缝：由 `config.network.discovery_mode` 在内置
+`NetworkManager` 内部选择实现。注入自定义 `Transport` 时 `NetworkManager`
+不构造，发现策略由传输实现自行承担。需要新的发现缝时，按「注入入口 + 接线
+测试」引入。
 
 **统一的是词汇，不是调用路径**。所有扩展共用 capability / handler / effect 词汇，
 但按解析时机分两个执行域：
 
 - **构造期定稿**：`Arc<dyn Trait>` 句柄在 `Runtime::new` / `RuntimeBuilder::build`
-  二选一并冻结，运行期只有一次 vtable 调用、不查注册表、没有 setter。6 条 Rust 缝
+  二选一并冻结，运行期只有一次 vtable 调用、不查注册表、没有 setter。5 条 Rust 缝
   属于此域；`route_policy` 的实现可以是 Python callable，但仍由
   `resolve_route_policy` 在构造期决定并注入，运行期不存在「是否安装」的分支。
 - **运行期解析**：`rt.layer(...).chain(...)` 可增删覆盖，用于数据面与观测面。
-  `CapabilityRuntime` 的 `ask` / `perform` / `emit` 需经注册表查表、编解码与 Actor
-  邮箱往返，只服务 Python 侧发起的 effect，不进入每任务 / 每消息路径。
+  Rust 侧只承载 `Store` 一个运行期 capability：Python handler 缺失时
+  `perform("Store")` 经 PyO3 落入 `CapabilityRuntime::perform_store`，直接读写
+  本节点 LMDB。lifecycle 能力（`TaskLifecycle` / `WorkflowLifecycle`）是纯 Python
+  `emit`，Rust 不持有 handler 或事件总线。
+  **两条写路径是有意的契约差异，不是待消除的冗余**：`perform_store` 持裸
+  `LmdbStore` 逐写提交，保证 Python 用户面「写后立即可读」；引擎内部持久化走
+  `Store` 的异步包装（`put_batch` 单事务提交），消费方只在恢复期读回。
+  二者语义不同层：数据面强一致、内部面批量吞吐。
 
 Rust 侧自行拼装：
 
@@ -73,18 +83,26 @@ rt = Runtime(route_policy=my_callable)   # 构造期注入，运行期不可换
 rt.layer("Store").chain(my_store_handler)  # 运行期可增删覆盖
 ```
 
-冻结是单向的：构造期定稿后运行期不可替换、不可热更新，换实现必须重建 Runtime；
-这与 `crates/actant-core/src/runtime/capability.rs::bind_actor_system` 在 spawn 时
-快照 handler、绑定后禁止 `chain` 的语义一致。放置类策略（路由 / 调度 / 重试）不是
-capability：它们由 Rust 层的 `RoutePolicy` / `Scheduler` 承担，避免进程内闭包在
-failover 后失效。
+Rust 缝在构造期定稿后不可替换、不可热更新，换实现必须重建 Runtime；
+`RuntimeBuilder::build` 安装的 `Store` 句柄同样在构建期固定。Python 的
+`rt.layer(...).chain(...)` 属于运行期解析，只影响 Python 侧分发链。放置类策略
+（路由 / 调度 / 重试）不是 capability：它们由 Rust 层的 `RoutePolicy` /
+`Scheduler` 承担，避免进程内闭包在 failover 后失效。
 
 **性能边界用结构守，不用数值阈值**：`tests/python/unit/test_hot_path_guard.py`
 静态扫描热路径白名单文件（路由、调度、任务分发、传输广播、事件日志落盘、上下文），
-禁止 `CapabilityRuntime` 三动词调用与 `Python::attach` / `with_gil` 出现在每任务 /
-每消息路径。只禁调用形态，不禁类型名与 postcard 序列化——`context.rs` 合法持有
-`CapabilityRuntime`。`.github/workflows/bench.yml` 只产出 criterion artifact 供人工
-跨 run 对比，不做阈值断言：共享 runner 的 CPU 噪声大于真实回归幅度，不能当门禁。
+禁止重新引入运行期 capability 动态分派（`CapabilityRuntime::ask/perform/emit` 三种
+调用形态）与 `Python::attach` / `with_gil` 出现在每任务 / 每消息路径。只禁调用形态，
+不禁类型名与 postcard 序列化——`context.rs` 合法持有 `CapabilityRuntime`。
+`perform_store` 这类构造期安装的直连调用不在禁止范围内。
+
+**显式豁免**：WorkflowActor 的 `mark_task_running` / `task_dispatched` 消息是每任务
+一次的 Actor 往返（`runtime.rs`），且必须同步——状态先于结果回灌生效，否则极快任务
+的结果帧会被迟到守卫误判。这是编排状态独占设计（Orchestrator 状态由 WorkflowActor
+独占持有）的固有成本，不在 guard 禁令内；调度器 / 路由 / 分发路径仍不得引入新的
+Actor 往返。`.github/workflows/bench.yml` 只产出 criterion
+artifact 供人工跨 run 对比，不做阈值断言：共享 runner 的 CPU 噪声大于真实回归幅度，
+不能当门禁。
 
 ### Rust 嵌入最小清单
 
@@ -92,7 +110,11 @@ failover 后失效。
 2. `with_task_dispatcher(你的实现)`——进程内闭包、shell、任意语言 worker；
 3. `with_orchestrator_ingest(true)`——**仅 Rust 嵌入需要**：没有 Python 事件泵时，  
    任务完成后的依赖推进（后继入队）与重试裁决由 core 内回灌桥承担；  
-   Python 绑定层不得开启（双重回灌会产生重试裁决竞态）；
+   Python 绑定层不得开启（双重回灌会产生重试裁决竞态）。  
+   **能力缺口**：payload 是不透明字节，Rust 回灌桥无法区分「任务成功」与
+   「任务业务失败」——成败语义由 Python 结果回调单方判定（这是双实现并存的
+   原因，不是待消除的冗余）。Rust 嵌入方的 dispatcher 需自行约定业务失败
+   如何编码进结果帧；
 4. `build().await` 后的驱动序列：`orchestrator.submit(wf, dag)` →  
    `orchestrator.start(&wf)` 返回 roots → **先 spawn `worker.run()`**  
    （就绪门 `worker.is_ready()`）→ `scheduler.enqueue_batch(roots)`；
@@ -130,12 +152,12 @@ Python 层有两条扩展路径，均经 `rt.layer(...)` 登记 handler，**只�
 | 覆盖内置 capability  | `rt.layer(name).chain(handler)` 或 `rt.chain(name, handler)` | 替换/追加数据面 handler（如 `Store` 换自建 KV、`ValueStore` 换 S3 后端）；只影响 Python 侧发起的 effect |
 | 新增自定义 capability | `rt.layer(name, kind).chain(handler)`                       | 声明新的 `ask`/`perform`/`emit` 扩展点，供自建的第 3 层代码组合                         |
 
-**双分发规则（关键契约）**：Python handler 与 Rust 内部 handler 是两条独立分发路径。
+**双分发规则（关键契约）**：Python handler 与 Rust 数据面是两条独立分发路径。
 
 - Python 侧：`_dispatch_ask/perform/emit` 先走 Python handler 链；Python handler  
-  缺失或弃权时，**仅** `RUST_BACKED_CAPABILITIES`（`Store` / `TaskLifecycle` /  
-  `WorkflowLifecycle`）回退到 Rust capability runtime；其中只有 `Store` 有
-  Rust handler，两个 lifecycle 在 Rust 侧是空 layer。
+  缺失时，**仅** `RUST_BACKED_CAPABILITIES`（当前只有 `Store`）回退到 Rust
+  capability runtime。`TaskLifecycle` / `WorkflowLifecycle` 与 `ValueStore` 都是
+  Python-only，Rust 无 fallback。
 - Rust 内部：Worker 执行、orchestrator 持久化等 Rust 内部分发路径**不咨询**  
   Python `_layers`——Python handler 永不进入 Rust 内部 dispatch。
 - `ValueStore` 无 Rust 内部分发参与，只有 Python 这一条路径。
@@ -143,7 +165,7 @@ Python 层有两条扩展路径，均经 `rt.layer(...)` 登记 handler，**只�
   `RoutePolicy` / `Scheduler` 或第 3 层外部调度器承担，避免进程内闭包在
   workflow failover 后失效。
 
-要覆盖 **Rust 内部行为**（任务执行、存储、传输等），只能用 rust 层的
+要覆盖 **Rust 内部行为**（任务执行、存储、传输等），只能用 Rust 层的
 `RuntimeBuilder` 注入缝（见本节表格），不能靠 `layer().chain()`。
 
 `rt.layer("Store").chain(handler)` 是公开的数据面扩展点，边界由
@@ -165,7 +187,7 @@ Python `_layers`。两条路径共用 capability 名字，但不共用分发链�
    `tests/python/integration/test_route_policy_python.py`：断言 callable 的真实
    调用与任务最终结果，不直接构造 Rust 侧桥类型。
 
-不要桥接的缝及理由：`Scheduler`（8 个 async 在热路径）、`Transport`（返回
+不要桥接的缝及理由：`Scheduler`（多个 async 方法在热路径）、`Transport`（返回
 `&NodeId` / 独占流）、`Discovery`（入参是 iroh `Builder`）、`EventLog`（需
 `LogEntry` codec）、`TaskDispatcher`（与 worker 帧协议语义重复）。
 
@@ -189,7 +211,7 @@ struct PyMySeam { callback: Py<PyAny> }
 // 2. 构造期解析：字符串 → 内置实现；callable → 桥；其余 → TypeError。
 fn resolve_my_seam(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<...> { ... }
 
-// 3. 热路径回调必须 try_attach：拿不到 GIL 时回退，绝不阻塞等待。
+// 3. 热路径回调必须 try_attach：拿不到 GIL 时按策略选择降级（如 Defer），绝不阻塞等待。
 // 4. 回调抛异常 / 返回非法值时记 warning，回退内置策略。
 // 5. 回归只经公共入口驱动，见 tests/python/integration/test_route_policy_python.py。
 ```
@@ -212,9 +234,14 @@ flow 内走 `_flow_submit`（节点持久化 + orchestrator 派发），否则�
 worker 子进程（或任意语言的自定义 worker）与父进程经 **stdio** 通信：
 
 - 帧 = `[4 字节小端长度][1 字节类型][正文]`，长度含类型字节；
-- 类型：`Dispatch` = 0x01（Rust→worker），`Cancel` = 0x02，`Shutdown` = 0x03  
-  （Rust→worker；协议保留。当前 Rust 关闭时直接强杀空闲 worker，不发送该帧，  
-  Python worker 已实现其处理），`Result` = 0x02（worker→Rust）；
+- 类型：`Dispatch` = 0x01（Rust→worker），`Cancel` = 0x02（Rust→worker），
+  `Result` = 0x04（worker→Rust）。Rust 关闭时直接结束空闲 worker，不发送优雅
+  关闭帧；worker 退出由 EOF 或父进程结束连接驱动；
+- Cancel 正文 = `u32`（小端）`force_after_ms` + `u16 len(task_id)` + `task_id`
+  （utf-8），`force_after_ms` 为 `0` 表示立即执行清理。`task_id` 供 worker 把
+  迟到取消与目标任务关联：任务边界上收到上一任务的 Cancel 时按 id 匹配决定
+  记 pending 还是忽略，不误杀下一个任务。宽限必须随帧下发：`on_cancel` 钩子
+  注册在执行进程，父进程的定时器无法调用它们；
 - Dispatch 正文 = v2 载荷：`u8 version=0x02 | u32 retries | u32 retry_delay_ms |
   u16 len(task_id) | task_id | u16 len(workflow_id) | workflow_id | payload`  
   （`task_id`/`workflow_id` 为 utf-8）；payload 语义由宿主语言定义  
@@ -245,7 +272,7 @@ def parent_step(x):
 
 - **不加"子工作流节点类型"**：编排组合已可表达，加类型违反减法；
 - DAG 不显示嵌套——子工作流是独立工作流，有自己的 id 与历史；  
-  关联只能靠任务元数据（`metadata` 字段）自行约定；
+  关联由业务层在 payload/工作流命名中自行约定（核心不额外承载元数据字段）；
 - 失败传播：子工作流失败经 `AsyncResult.result()` 重抛，父任务按普通任务失败  
   进入父工作流的失败策略；父工作流取消**不会**自动取消子工作流  
   （需业务层自行监听 `on_worker_state` / 生命周期事件）；
@@ -265,7 +292,7 @@ def parent_step(x):
    `test-support` feature 导出（`actant-core = { features = ["test-support"] }`），  
    仅用于测试，不参与生产语义。
 
-## 六、语义中性通用原语（M1 / M4）
+## 六、语义中性通用原语
 
 以下原语只在核心出现 `label / quota / batch / log / node-lifecycle` 词汇，领域语义
 （镜头/帧/license/matrix/pipeline）全部留在第 3 层。

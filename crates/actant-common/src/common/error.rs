@@ -29,10 +29,6 @@ pub enum ActantError {
     #[error("serialization error: {0}")]
     Serialization(String),
 
-    /// 包装 `postcard::Error` 并保留错误链。
-    #[error("postcard serialization error: {0}")]
-    Postcard(#[from] postcard::Error),
-
     #[error("actor error: {0}")]
     Actor(String),
 
@@ -67,6 +63,13 @@ pub enum ActantError {
     #[error("invalid state: {0}")]
     InvalidState(String),
 
+    /// 载荷未通过身份认证（MAC 校验失败 / 应为签名的载荷未签名）。
+    ///
+    /// 与 `Internal` 区分：这是外部可触发的事实（伪造、集群密钥不一致），
+    /// 报成内部错误会把它伪装成本节点的 bug。
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
     /// flow 重放冲突：重放体的第 n 次提交与工作流历史中同序位的节点
     /// 指纹不一致——提交序列确定性契约被破坏，显式失败而非静默错位。
     #[error("flow replay conflict: {0}")]
@@ -77,21 +80,6 @@ pub enum ActantError {
 }
 
 pub type Result<T> = std::result::Result<T, ActantError>;
-
-impl ActantError {
-    /// 返回该错误的稳定 kind 字符串（snake_case）。
-    ///
-    /// kind 映射以 `ActorErrorEnvelope::from(&ActantError)` 为单一真相来源
-    /// （编译器强制穷尽），与 Python `actant.exceptions` 的 kind 表对齐。
-    /// 用于 emit 聚合错误等需要跨语言保真 kind 的场景：调用方将 kind 编码进
-    /// 错误消息前缀（见 [`format_error_kind`]），Python 侧
-    /// `decode_error_kind` 解析前缀重建对应异常子类。
-    pub fn kind_str(&self) -> &'static str {
-        crate::common::model::ActorErrorEnvelope::from(self)
-            .kind
-            .as_str()
-    }
-}
 
 impl From<Arc<std::io::Error>> for ActantError {
     fn from(e: Arc<std::io::Error>) -> Self {
@@ -104,7 +92,7 @@ impl From<Arc<std::io::Error>> for ActantError {
 
 /// 跨语言错误类型保留协议：在 error 字符串前缀编码 kind。
 ///
-/// Python 侧 ``actant.exceptions.decode_error_kind`` 解析此前缀重建对应
+/// Python 侧 ``actant.exceptions._decode_error_kind`` 解析此前缀重建对应
 /// Python 异常子类（如 ``timeout`` → ``ActantTimeoutError``）。
 ///
 /// 格式：``[actant:KIND] message``

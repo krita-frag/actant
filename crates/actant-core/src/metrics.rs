@@ -17,7 +17,7 @@
 //!
 //! 指标完全在 Rust 内流转，无 FFI 回调到 Python。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use opentelemetry::metrics::{Counter, Gauge, Histogram, UpDownCounter};
 use opentelemetry::KeyValue;
@@ -63,10 +63,22 @@ struct Instruments {
     actors_stopped: Counter<u64>,
     actors_failed: Counter<u64>,
 
+    // -- Worker 进程池计数器 --
+    /// worker 进程因崩溃 / 探活失败 / 超时 / 取消被回收的次数，带 `reason` 标签。
+    worker_process_lost: Counter<u64>,
+    /// worker 替补 spawn 失败次数（进程池收缩）。
+    worker_replacement_failed: Counter<u64>,
+
+    // -- Python 路由策略计数器 --
+    /// Python `route_policy` 回调的决策结果，带 `outcome` 标签。
+    route_policy_python_decisions: Counter<u64>,
+
     // -- 网络 / 事件总线计数器 --
-    /// 各 topic 订阅者通道当前积压深度（取该 topic 所有订阅者的最大 len）。
-    /// 每次 publish 后采样，带 `topic` 标签。用于预警队列堆积。
-    tap_lagged_total: Counter<u64>,
+    /// Tap 订阅者被跳过的累计事件数（订阅者通道满时丢弃计数的总和）。
+    /// 无标签（全 topic 汇总）。名称不带 `_total` 后缀——OTel→Prometheus
+    /// exporter 会对单调计数器统一追加 `_total`，自带后缀会导出成
+    /// `..._total_total`。用于预警订阅者消费停滞。
+    tap_lagged: Counter<u64>,
 
     // -- 存储 gauges --
     store_map_size_bytes: Gauge<u64>,
@@ -217,9 +229,27 @@ impl Instruments {
                 .with_description("Total actors failed")
                 .build(),
 
+            // -- Worker 进程池计数器 --
+            worker_process_lost: meter
+                .u64_counter("actant.workers.process_lost")
+                .with_description("Worker processes lost or recycled, by reason")
+                .build(),
+            worker_replacement_failed: meter
+                .u64_counter("actant.workers.replacement_failed")
+                .with_description("Worker replacement spawn failures")
+                .build(),
+
+            // -- Python 路由策略计数器 --
+            route_policy_python_decisions: meter
+                .u64_counter("actant.route_policy.python_decisions")
+                .with_description(
+                    "Python route policy outcomes (applied/abstain/error/gil_unavailable)",
+                )
+                .build(),
+
             // -- 网络 / 事件总线计数器 --
-            tap_lagged_total: meter
-                .u64_counter("actant.tap.lagged_total")
+            tap_lagged: meter
+                .u64_counter("actant.tap.lagged")
                 .with_description("Tap events skipped by lagged subscribers")
                 .build(),
 
@@ -354,23 +384,26 @@ impl Instruments {
 /// OTel instrument 句柄克隆开销很小。
 static INSTRUMENTS: parking_lot::RwLock<Option<Arc<Instruments>>> = parking_lot::RwLock::new(None);
 static REGISTRY: Mutex<Option<Arc<Registry>>> = Mutex::new(None);
+/// `init()` 的互斥：并发调用只允许一个构建 provider，其余等待后直接复用。
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+static NOOP_INSTRUMENTS: OnceLock<Arc<Instruments>> = OnceLock::new();
 
 fn instruments() -> Arc<Instruments> {
     // 读快路径无锁：任务结算热路径（每任务 ≥2 次指标调用）不再过全局互斥。
     if let Some(inst) = INSTRUMENTS.read().clone() {
         return inst;
     }
-    // 兜底：从全局 meter 创建（若未调用 init() 则为 no-op）。
-    let meter = opentelemetry::global::meter("actant");
-    let inst = Arc::new(Instruments::from_meter(&meter));
-    // 写路径仍互斥；双检防并发兜底重复构造（重复构造也无观测差异，
-    // 因两者都来自同一全局 meter）。
-    let mut guard = INSTRUMENTS.write();
-    if guard.is_none() {
-        *guard = Some(inst.clone());
-    }
-    drop(guard);
-    inst
+    // 未初始化：返回共享的 no-op 缓存，绝不写入全局槽位——写槽位会让后续
+    // `init()` 误判“已初始化”提前返回，Prometheus registry 永远为空。
+    // no-op 缓存避免未 init 的嵌入方在任务结算热路径上每次调用重建
+    // ~30 个 OTel instrument；no-op instrument 的调用是无害计数。
+    NOOP_INSTRUMENTS
+        .get_or_init(|| {
+            let meter = opentelemetry::global::meter("actant");
+            Arc::new(Instruments::from_meter(&meter))
+        })
+        .clone()
 }
 
 /// 初始化带 Prometheus exporter 的 OpenTelemetry 指标管道，可选启用 OTLP gRPC exporter。
@@ -379,10 +412,14 @@ fn instruments() -> Arc<Instruments> {
 ///
 /// 当环境变量 `OTEL_EXPORTER_OTLP_ENDPOINT` 非空时，自动挂载 OTLP gRPC
 /// exporter，将周期性 metric export 到指定 OTel Collector
-/// （例如 `http://localhost:4317` 或 `https://otel-collector:4317`）。
+/// （例如 `http://localhost:4317`。当前 feature 集未启用 TLS，
+/// `https://` endpoint 会在启动时报错——需要 TLS 时为 opentelemetry-otlp
+/// 追加 `tls-ring` feature）。
 /// 遵循 OTel 规范的环境变量约定，便于在 K8s 中通过 Sidecar 注入 Collector 地址。
 ///
-/// 另支持 `OTEL_EXPORTER_OTLP_HEADERS`（`key=value,key=value` 格式）传递认证头。
+/// 认证头遵循 OTel 规范的 `OTEL_EXPORTER_OTLP_HEADERS`
+/// （`key=value,key=value`）与 signal 专属变量约定，由 opentelemetry-otlp
+/// 内建解析（支持 URL 解码）——本模块不做二次解析，避免两种语义并存。
 ///
 /// 若环境变量未设置或为空，仅使用 Prometheus exporter（未配置 OTLP 时的默认形态）。
 ///
@@ -391,12 +428,20 @@ fn instruments() -> Arc<Instruments> {
 /// `SdkMeterProvider` 支持同时挂载多个 reader：Prometheus exporter（pull 模型）
 /// 与 OTLP exporter（push 模型）共存，所有 instrument 都会同时报告到两端。
 ///
-/// 由 `PyRuntimeCore::start()` 调用。可多次调用 — 每次调用替换之前的管道
-/// （用于在一个进程中创建多个 `_Node` 实例的测试）。
+/// 由 `PyRuntimeCore::start()` 调用。幂等：同一进程内首次成功初始化生效，
+/// 后续调用直接返回。指标管道是进程级资源（全局 provider + OTLP 周期导出
+/// 线程）；重复调用会全局替换 provider 且旧 provider 永不 shutdown，逐次
+/// 泄漏一个后台线程与 exporter。
 ///
 /// 返回 `Err` 而非 panic，使调用方能在指标管道无法构建时以适当的错误类型
-/// 上报（映射为 `ActantError::Metrics` → `MetricsError`）。
+/// 上报（映射为 `ActantError::Metrics` → `MetricsError`）。初始化失败时
+/// `INSTRUMENTS` 保持 `None`，后续调用可重试。
 pub fn init() -> Result<(), crate::common::ActantError> {
+    let _init_guard = INIT_LOCK.lock();
+    if REGISTRY.lock().is_some() {
+        tracing::debug!("metrics pipeline already initialized; skipping re-init");
+        return Ok(());
+    }
     let registry = Registry::new();
     let prom_exporter = opentelemetry_prometheus::exporter()
         .with_registry(registry.clone())
@@ -410,34 +455,12 @@ pub fn init() -> Result<(), crate::common::ActantError> {
     // 条件启用 OTLP gRPC exporter：环境变量非空时挂载。
     if let Ok(endpoint) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
         if !endpoint.trim().is_empty() {
-            use opentelemetry_otlp::{MetricExporter, WithExportConfig, WithTonicConfig};
+            use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 
             let mut builder = MetricExporter::builder().with_tonic();
 
             // 设置 endpoint（HasExportConfig trait 提供）。
             builder = builder.with_endpoint(endpoint.clone());
-
-            // 解析可选 headers：`key=value,key=value` 格式。
-            if let Ok(headers_str) = std::env::var("OTEL_EXPORTER_OTLP_HEADERS") {
-                use tonic::metadata::{Ascii, MetadataKey, MetadataMap as MdMap, MetadataValue};
-                let mut metadata = MdMap::new();
-                for pair in headers_str.split(',') {
-                    let pair = pair.trim();
-                    if let Some((k, v)) = pair.split_once('=') {
-                        // MetadataKey<Ascii> 和 MetadataValue<Ascii> 通过 str::parse 构造。
-                        // 无效的 header name/value 会被静默跳过——此时 Collector
-                        // 收不到该 header，不影响 exporter 启动。
-                        let name_res: Result<MetadataKey<Ascii>, _> = k.trim().parse();
-                        let val_res: Result<MetadataValue<Ascii>, _> = v.trim().parse();
-                        if let (Ok(name), Ok(val)) = (name_res, val_res) {
-                            metadata.insert(name, val);
-                        }
-                    }
-                }
-                if !metadata.is_empty() {
-                    builder = builder.with_metadata(metadata);
-                }
-            }
 
             // 仅导出 metrics（traces 通过 tracing pipeline 单独处理）。
             let exporter = builder.build().map_err(|e| {
@@ -552,9 +575,9 @@ pub fn inc_retry_scheduled() {
 /// 记录一次 capability effect 调用。
 ///
 /// `effect` 为 `ask` / `perform` / `emit`；标签基数由用户注册的 capability
-/// 数量决定。该计数覆盖 Python 侧 `actant.ask/perform/emit` 与
-/// `actant.aio.*` 公共入口；Rust 内部分派（如 Worker 执行任务）以及框架内部
-/// 的 Store / ValueStore 读写都不经此处。
+/// 数量决定。该计数覆盖 Python 侧 `actant.ask/perform/perform_batch/emit`
+/// 公共入口；Rust 内部分派（如 Worker 执行任务）以及框架内部的
+/// Store / ValueStore 读写都不经此处。
 pub fn inc_capability_invocation(capability: &str, effect: &str) {
     let labels = [
         KeyValue::new("capability", capability.to_string()),
@@ -601,8 +624,34 @@ pub fn inc_actors_failed() {
     instruments().actors_failed.add(1, &[]);
 }
 
+/// 记录一次 worker 进程回收。
+///
+/// `reason` 是固定枚举（`exited` / `probe_failed` / `dispatch_write_failed` /
+/// `result_read_error` / `cancel_race` / `cancel_grace_exceeded` /
+/// `hard_timeout`），保证标签基数有界。
+pub fn inc_worker_process_lost(reason: &'static str) {
+    instruments()
+        .worker_process_lost
+        .add(1, &[KeyValue::new("reason", reason)]);
+}
+
+/// 记录一次 worker 替补 spawn 失败（进程池收缩）。
+pub fn inc_worker_replacement_failed() {
+    instruments().worker_replacement_failed.add(1, &[]);
+}
+
+/// 记录一次 Python `route_policy` 回调结果。
+///
+/// `outcome` 是固定枚举（`applied` / `abstain` / `error` /
+/// `gil_unavailable`），用于区分策略生效、弃权、异常回退与 GIL 不可用降级。
+pub fn inc_route_policy_python_decision(outcome: &'static str) {
+    instruments()
+        .route_policy_python_decisions
+        .add(1, &[KeyValue::new("outcome", outcome)]);
+}
+
 pub fn inc_tap_lagged(n: u64) {
-    instruments().tap_lagged_total.add(n, &[]);
+    instruments().tap_lagged.add(n, &[]);
 }
 
 /// 记录一次存储容量快照。
@@ -652,7 +701,7 @@ pub fn inc_task_forward_reroute() {
     instruments().task_forward_reroute.add(1, &[]);
 }
 
-/// 记录一次任务因无匹配节点被延后（`Defer`）。
+/// 记录一次因工作流让位（对端 claim 胜出）而丢弃的已出队任务。
 pub fn inc_task_relinquished() {
     instruments().task_relinquished.add(1, &[]);
 }

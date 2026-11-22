@@ -79,8 +79,7 @@ def test_flow_large_value_chain_no_deserialization_in_submitter(
         )
         return result
 
-    with Runtime() as rt:
-        rt.serve()
+    with Runtime():
         result = pipeline(_SIZE)
 
     assert result == expected

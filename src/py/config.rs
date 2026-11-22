@@ -7,21 +7,11 @@ use actant_core::common::{
     ActantConfig, DiscoveryMode, FailoverConfig, GossipConfig, NetworkConfig, NodeRole,
     RetryPolicy, StoreConfig,
 };
-/// 将用户提供的网络 preset 字符串解析为内部 `DiscoveryMode`。
+/// 将用户提供的网络 preset 字符串解析为内部 `DiscoveryMode`：此处接受任何非空
+/// 字符串，启动时由 `DiscoveryMode::validate` 以 `Config` 错误拒绝未知名称。
 ///
-/// 此处接受任何非空字符串；启动时由
-/// [`actant_core::common::DiscoveryMode::validate`] 验证，未知名称以
-/// `Config` 错误拒绝（无静默回退）。可选名称是 `none` / `local` / `dns`
-/// 的封闭白名单——自定义发现策略只能经 Rust `Discovery` trait 注入
-/// （`RuntimeBuilder::with_discovery`），Python 侧没有注册入口。
-///
-/// # 环境变量覆盖
-///
-/// `ACTANT_DISCOVERY` 环境变量设置时优先于配置的 preset。
-/// 用于无互联网访问、需避开 iroh 公共 relay（preset）的
-/// 测试/CI 环境 — 设置 `ACTANT_DISCOVERY=none` 强制离线
-/// `Minimal` preset，使 runtime 无需联系任何外部服务即可立即启动。
-/// 该值与任何 preset 一样通过 discovery 注册表验证。
+/// preset 白名单、`ACTANT_DISCOVERY` 覆盖规则与「发现策略没有注入缝」见
+/// `docs/guide/deployment.md`「发现 preset」。
 fn discovery_mode_from_preset(preset: &str) -> PyResult<DiscoveryMode> {
     if let Ok(env_override) = std::env::var("ACTANT_DISCOVERY") {
         if !env_override.is_empty() {
@@ -60,16 +50,6 @@ impl PyRetryPolicy {
             backoff_multiplier,
             max_delay_ms,
         }
-    }
-
-    fn to_bytes(&self) -> PyResult<Vec<u8>> {
-        let policy = RetryPolicy::from(self.clone());
-        postcard::to_allocvec(&policy).map_err(|e| {
-            actant_error_to_pyerr(actant_core::common::ActantError::Serialization(format!(
-                "RetryPolicy serialization failed: {}",
-                e
-            )))
-        })
     }
 }
 
@@ -111,8 +91,6 @@ pub struct PyNetworkConfig {
     #[pyo3(get)]
     pub bootstrap_nodes: Vec<String>,
     #[pyo3(get)]
-    pub hlc_max_drift_ms: u64,
-    #[pyo3(get)]
     pub max_pending_direct_requests: usize,
     #[pyo3(get)]
     pub gossip_bootstrap_peers: Vec<String>,
@@ -129,14 +107,16 @@ pub struct PyNetworkConfig {
     #[pyo3(get)]
     pub event_channel_capacity: usize,
     /// 自定义 DNS 起源域，仅当 `preset = "dns"` 时生效。
-    /// 空字符串表示使用 n0 默认 `iroh.link`。
+    ///
+    /// 空字符串表示使用 n0 默认 `iroh.link`。非空时发布端不再写 n0 Pkarr，
+    /// 自建 DNS 的 TXT 记录须由运维侧维护。
     #[pyo3(get)]
     pub dns_origin_domain: String,
     /// 自定义 relay 集群 URL 列表。非空时覆盖 preset 自带的 relay 配置。
     #[pyo3(get)]
     pub relay_endpoints: Vec<String>,
     /// 强制校验心跳节点记录签名。`Runtime.production()` 默认开启。
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     pub require_signed_records: bool,
 }
 
@@ -144,11 +124,10 @@ pub struct PyNetworkConfig {
 impl PyNetworkConfig {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (preset=None, bootstrap_nodes=None, hlc_max_drift_ms=actant_core::common::NetworkConfig::DEFAULT_HLC_MAX_DRIFT_MS, max_pending_direct_requests=actant_core::common::NetworkConfig::DEFAULT_MAX_PENDING_DIRECT_REQUESTS, gossip_bootstrap_peers=None, max_message_size=actant_core::common::NetworkConfig::DEFAULT_MAX_MESSAGE_SIZE, allowed_peer_ids=None, direct_request_timeout_ms=actant_core::common::NetworkConfig::DEFAULT_DIRECT_REQUEST_TIMEOUT_MS, listen_port=0, listen_ip="", event_channel_capacity=actant_core::common::NetworkConfig::DEFAULT_EVENT_CHANNEL_CAPACITY, dns_origin_domain="", relay_endpoints=None, require_signed_records=false))]
+    #[pyo3(signature = (preset=None, bootstrap_nodes=None, max_pending_direct_requests=actant_core::common::NetworkConfig::DEFAULT_MAX_PENDING_DIRECT_REQUESTS, gossip_bootstrap_peers=None, max_message_size=actant_core::common::NetworkConfig::DEFAULT_MAX_MESSAGE_SIZE, allowed_peer_ids=None, direct_request_timeout_ms=actant_core::common::NetworkConfig::DEFAULT_DIRECT_REQUEST_TIMEOUT_MS, listen_port=0, listen_ip="", event_channel_capacity=actant_core::common::NetworkConfig::DEFAULT_EVENT_CHANNEL_CAPACITY, dns_origin_domain="", relay_endpoints=None, require_signed_records=false))]
     fn new(
         preset: Option<String>,
         bootstrap_nodes: Option<Vec<String>>,
-        hlc_max_drift_ms: u64,
         max_pending_direct_requests: usize,
         gossip_bootstrap_peers: Option<Vec<String>>,
         max_message_size: usize,
@@ -162,9 +141,9 @@ impl PyNetworkConfig {
         require_signed_records: bool,
     ) -> Self {
         Self {
-            preset: preset.unwrap_or_else(|| "local".to_string()),
+            preset: preset
+                .unwrap_or_else(|| actant_core::common::discovery_mode::LOCAL.to_string()),
             bootstrap_nodes: bootstrap_nodes.unwrap_or_default(),
-            hlc_max_drift_ms,
             max_pending_direct_requests,
             gossip_bootstrap_peers: gossip_bootstrap_peers.unwrap_or_default(),
             max_message_size,
@@ -194,26 +173,24 @@ impl PyNetworkConfig {
 }
 
 impl Default for PyNetworkConfig {
+    // 委托 `new`：默认值只在 `#[new]` 签名一处维护，避免第二份默认表漂移
+    // （同文件 `PyStoreConfig` 同一做法）。
     fn default() -> Self {
-        Self {
-            preset: "local".to_string(),
-            bootstrap_nodes: Vec::new(),
-            hlc_max_drift_ms: actant_core::common::NetworkConfig::DEFAULT_HLC_MAX_DRIFT_MS,
-            max_pending_direct_requests:
-                actant_core::common::NetworkConfig::DEFAULT_MAX_PENDING_DIRECT_REQUESTS,
-            gossip_bootstrap_peers: Vec::new(),
-            max_message_size: actant_core::common::NetworkConfig::DEFAULT_MAX_MESSAGE_SIZE,
-            allowed_peer_ids: Vec::new(),
-            direct_request_timeout_ms:
-                actant_core::common::NetworkConfig::DEFAULT_DIRECT_REQUEST_TIMEOUT_MS,
-            listen_port: 0,
-            listen_ip: String::new(),
-            event_channel_capacity:
-                actant_core::common::NetworkConfig::DEFAULT_EVENT_CHANNEL_CAPACITY,
-            dns_origin_domain: String::new(),
-            relay_endpoints: Vec::new(),
-            require_signed_records: false,
-        }
+        Self::new(
+            None,
+            None,
+            actant_core::common::NetworkConfig::DEFAULT_MAX_PENDING_DIRECT_REQUESTS,
+            None,
+            actant_core::common::NetworkConfig::DEFAULT_MAX_MESSAGE_SIZE,
+            None,
+            actant_core::common::NetworkConfig::DEFAULT_DIRECT_REQUEST_TIMEOUT_MS,
+            0,
+            "",
+            actant_core::common::NetworkConfig::DEFAULT_EVENT_CHANNEL_CAPACITY,
+            "",
+            None,
+            false,
+        )
     }
 }
 
@@ -224,7 +201,6 @@ impl TryFrom<&PyNetworkConfig> for NetworkConfig {
         Ok(Self {
             discovery_mode: discovery_mode_from_preset(&c.preset)?,
             bootstrap_nodes: c.bootstrap_nodes.clone(),
-            hlc_max_drift_ms: c.hlc_max_drift_ms,
             max_pending_direct_requests: c.max_pending_direct_requests,
             gossip_bootstrap_peers: c.gossip_bootstrap_peers.clone(),
             max_message_size: c.max_message_size,
@@ -352,24 +328,20 @@ pub struct PyStoreConfig {
     /// LMDB 最大子数据库数。
     #[pyo3(get)]
     pub max_dbs: u32,
-    /// 落盘同步策略：``"sync"`` / ``"group_commit"`` / ``"no_sync"``。
+    /// 落盘同步策略：``"sync"`` / ``"no_sync"``。
     #[pyo3(get)]
     pub sync_mode: String,
-    /// `group_commit` 模式的合并提交间隔（毫秒）。
-    #[pyo3(get)]
-    pub flush_interval_ms: u64,
 }
 
 #[pymethods]
 impl PyStoreConfig {
     #[new]
-    #[pyo3(signature = (data_dir=None, map_size=None, max_dbs=None, sync_mode=None, flush_interval_ms=None))]
+    #[pyo3(signature = (data_dir=None, map_size=None, max_dbs=None, sync_mode=None))]
     fn new(
         data_dir: Option<String>,
         map_size: Option<usize>,
         max_dbs: Option<u32>,
         sync_mode: Option<String>,
-        flush_interval_ms: Option<u64>,
     ) -> Self {
         let default = StoreConfig::default();
         Self {
@@ -377,22 +349,20 @@ impl PyStoreConfig {
             map_size: map_size.unwrap_or(default.map_size),
             max_dbs: max_dbs.unwrap_or(default.max_dbs),
             sync_mode: sync_mode.unwrap_or_else(|| default_sync_mode_name().to_string()),
-            flush_interval_ms: flush_interval_ms.unwrap_or_else(default_group_commit_ms),
         }
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "_StoreConfig(data_dir={:?}, map_size={}, max_dbs={}, sync_mode={:?}, \
-             flush_interval_ms={})",
-            self.data_dir, self.map_size, self.max_dbs, self.sync_mode, self.flush_interval_ms
+            "_StoreConfig(data_dir={:?}, map_size={}, max_dbs={}, sync_mode={:?})",
+            self.data_dir, self.map_size, self.max_dbs, self.sync_mode
         )
     }
 }
 
 impl Default for PyStoreConfig {
     fn default() -> Self {
-        Self::new(None, None, None, None, None)
+        Self::new(None, None, None, None)
     }
 }
 
@@ -403,7 +373,7 @@ impl PyStoreConfig {
             data_dir: self.data_dir.clone(),
             map_size: self.map_size,
             max_dbs: self.max_dbs,
-            sync_mode: sync_mode_from_str(&self.sync_mode, self.flush_interval_ms)?,
+            sync_mode: sync_mode_from_str(&self.sync_mode)?,
         })
     }
 }
@@ -510,20 +480,73 @@ pub struct PyActantConfig {
 
 #[pymethods]
 impl PyActantConfig {
-    /// 构造 `_ActantConfig`。
-    ///
-    /// Worker 相关参数：
-    /// - `num_worker_processes`：worker 子进程数（进程池大小，仅经 `_ActantConfig`
-    ///   可配置）。`None`（默认）= 跟随 `max_concurrent_tasks`，保证信号量背压与
-    ///   进程池容量一致；显式指定时二者解耦，需自行保证语义一致。
-    /// - `crash_failover_max_attempts`：worker 崩溃后任务重路由的最大执行次数
-    ///   （含首次）。`None`（默认）= Rust `WorkerConfig::default` 的 3。
-    /// - `store`：本地持久化配置（目录 / mmap 上限 / 同步策略）。`None`（默认）
-    ///   = Rust `StoreConfig::default`。
+    /// 构造 `_ActantConfig`；字段默认值与类型见 `actant/actant.pyi`，字段含义与
+    /// 运行时行为见 `docs/reference/configuration.md`。
     #[new]
     #[pyo3(signature = (payload_signing_key, network=None, failover=None, gossip=None, max_concurrent_tasks=None, default_task_timeout_ms=None, drain_timeout_secs=None, remote_fallback_delay_ms=None, scheduler=None, require_payload_signing=false, num_worker_processes=None, crash_failover_max_attempts=None, node_labels=None, *, store=None, prefetch_min=None, prefetch_max=None, worker_cancel_grace_ms=None, pending_result_channel_capacity=None, completed_retention_count=None, max_history_events=None, persist_flush_interval_ms=None, state_poll_interval_ms=None, starvation_timeout_ms=None, node_quotas=None, role=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        payload_signing_key: String,
+        network: Option<PyNetworkConfig>,
+        failover: Option<PyFailoverConfig>,
+        gossip: Option<PyGossipConfig>,
+        max_concurrent_tasks: Option<usize>,
+        default_task_timeout_ms: Option<u64>,
+        drain_timeout_secs: Option<u64>,
+        remote_fallback_delay_ms: Option<u64>,
+        scheduler: Option<String>,
+        require_payload_signing: bool,
+        num_worker_processes: Option<usize>,
+        crash_failover_max_attempts: Option<u32>,
+        node_labels: Option<BTreeMap<String, String>>,
+        store: Option<PyStoreConfig>,
+        prefetch_min: Option<usize>,
+        prefetch_max: Option<usize>,
+        worker_cancel_grace_ms: Option<u64>,
+        pending_result_channel_capacity: Option<usize>,
+        completed_retention_count: Option<usize>,
+        max_history_events: Option<usize>,
+        persist_flush_interval_ms: Option<u64>,
+        state_poll_interval_ms: Option<u64>,
+        starvation_timeout_ms: Option<u64>,
+        node_quotas: Option<BTreeMap<String, u32>>,
+        role: Option<String>,
+    ) -> Self {
+        Self::from_args(
+            payload_signing_key,
+            network,
+            failover,
+            gossip,
+            max_concurrent_tasks,
+            default_task_timeout_ms,
+            drain_timeout_secs,
+            remote_fallback_delay_ms,
+            scheduler,
+            require_payload_signing,
+            num_worker_processes,
+            crash_failover_max_attempts,
+            node_labels,
+            store,
+            prefetch_min,
+            prefetch_max,
+            worker_cancel_grace_ms,
+            pending_result_channel_capacity,
+            completed_retention_count,
+            max_history_events,
+            persist_flush_interval_ms,
+            state_poll_interval_ms,
+            starvation_timeout_ms,
+            node_quotas,
+            role,
+        )
+    }
+}
+
+impl PyActantConfig {
+    /// `#[new]` 与 `Default` 共用的构造逻辑：`None` 参数回退到 Rust 侧默认值，
+    /// 两处不再各自复写一份默认值表。
+    #[allow(clippy::too_many_arguments)]
+    fn from_args(
         payload_signing_key: String,
         network: Option<PyNetworkConfig>,
         failover: Option<PyFailoverConfig>,
@@ -568,7 +591,8 @@ impl PyActantConfig {
                 .unwrap_or(default_worker.remote_fallback_delay_ms),
             starvation_timeout_ms: starvation_timeout_ms
                 .unwrap_or(default_worker.starvation_timeout_ms),
-            scheduler: scheduler.unwrap_or_else(|| "priority".to_string()),
+            scheduler: scheduler
+                .unwrap_or_else(|| default_worker.scheduler_kind.as_str().to_string()),
             require_payload_signing,
             // 默认跟随 max_concurrent_tasks：进程池模型中并发信号量须与
             // 进程池容量一致（见 TryFrom<&PyActantConfig>）。
@@ -599,21 +623,43 @@ impl PyActantConfig {
     }
 }
 
+impl Default for PyActantConfig {
+    fn default() -> Self {
+        Self::from_args(
+            String::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+}
+
 /// [`SyncMode`] 默认值的字符串名（单一来源：Rust `SyncMode::default`）。
 fn default_sync_mode_name() -> &'static str {
     match actant_core::common::SyncMode::default() {
         actant_core::common::SyncMode::Sync => "sync",
-        actant_core::common::SyncMode::GroupCommit(_) => "group_commit",
         actant_core::common::SyncMode::NoSync => "no_sync",
-    }
-}
-
-/// `GroupCommit` 默认合并间隔；当前默认策略为 `Sync`，该值仅在用户显式
-/// 选择 `group_commit` 时生效。
-fn default_group_commit_ms() -> u64 {
-    match actant_core::common::SyncMode::default() {
-        actant_core::common::SyncMode::GroupCommit(ms) => ms,
-        _ => 2,
     }
 }
 
@@ -624,44 +670,6 @@ fn default_group_commit_ms() -> u64 {
 /// 场景均可用；如需更高并发可显式传 ``max_concurrent_tasks``，对应拉起更多进程。
 fn default_max_concurrent_tasks() -> usize {
     num_cpus::get().max(1)
-}
-
-impl Default for PyActantConfig {
-    fn default() -> Self {
-        let default_worker = actant_core::common::WorkerConfig::default();
-        let max_concurrent = default_max_concurrent_tasks();
-        Self {
-            payload_signing_key: String::new(),
-            network: PyNetworkConfig::default(),
-            failover: PyFailoverConfig::default(),
-            gossip: PyGossipConfig::default(),
-            max_concurrent_tasks: max_concurrent,
-            default_task_timeout_ms: default_worker.default_task_timeout_ms,
-            drain_timeout_secs: default_worker.drain_timeout_secs,
-            remote_fallback_delay_ms: default_worker.remote_fallback_delay_ms,
-            starvation_timeout_ms: default_worker.starvation_timeout_ms,
-            scheduler: "priority".to_string(),
-            require_payload_signing: false,
-            num_worker_processes: max_concurrent,
-            crash_failover_max_attempts: default_worker.crash_failover_max_attempts,
-            node_labels: BTreeMap::new(),
-            role: NodeRole::default().as_str().to_string(),
-            node_quotas: BTreeMap::new(),
-            store: PyStoreConfig::default(),
-            prefetch_min: default_worker.prefetch_min,
-            prefetch_max: default_worker.prefetch_max,
-            worker_cancel_grace_ms: default_worker.worker_cancel_grace_ms,
-            pending_result_channel_capacity: default_worker.pending_result_channel_capacity,
-            completed_retention_count: actant_core::common::WorkflowConfig::default()
-                .completed_retention_count,
-            max_history_events: actant_core::common::WorkflowConfig::default()
-                .event_log_max_events_per_workflow,
-            persist_flush_interval_ms: actant_core::common::WorkflowConfig::default()
-                .persist_flush_interval_ms,
-            state_poll_interval_ms: actant_core::common::WorkflowConfig::default()
-                .state_poll_interval_ms,
-        }
-    }
 }
 
 impl TryFrom<&PyActantConfig> for ActantConfig {
@@ -750,7 +758,12 @@ fn python_executable() -> String {
 
 /// 构造 worker 子进程的环境变量表。
 ///
-/// 当前仅注入 `PYTHONPATH` = 父解释器 `sys.path`（平台路径分隔符拼接）：
+/// 注入 `PYTHONUTF8=1`：Windows 非 UTF-8 代码页（如 cp936）下管道 stderr
+/// 默认按 ANSI 编码——非 ASCII 日志字节经严格 UTF-8 校验的 Rust `lines()`
+/// 读取失败会让日志边带截断，stderr 无人读而任务持续写会阻塞 worker。
+/// UTF-8 模式使 stderr 字节恒为 UTF-8，整条边带契约成立。
+///
+/// 另注入 `PYTHONPATH` = 父解释器 `sys.path`（平台路径分隔符拼接）：
 /// 进程隔离下模块级任务函数需要 by-reference 再导入。提取 `sys.path` 失败时
 /// 返回空表并记录 `error` 日志——worker 将完全继承父进程环境，模块级任务
 /// 函数可能以 `ModuleNotFoundError` 失败。
@@ -778,6 +791,7 @@ fn worker_python_env() -> std::collections::BTreeMap<String, String> {
             );
         }
     }
+    env.insert("PYTHONUTF8".to_string(), "1".to_string());
     env
 }
 
@@ -803,18 +817,12 @@ fn python_sys_path() -> Vec<String> {
 }
 
 /// 解析用户提供的落盘同步策略字符串为 [`SyncMode`]。
-fn sync_mode_from_str(
-    name: &str,
-    flush_interval_ms: u64,
-) -> PyResult<actant_core::common::SyncMode> {
+fn sync_mode_from_str(name: &str) -> PyResult<actant_core::common::SyncMode> {
     match name {
         "sync" => Ok(actant_core::common::SyncMode::Sync),
-        "group_commit" => Ok(actant_core::common::SyncMode::GroupCommit(
-            flush_interval_ms,
-        )),
         "no_sync" => Ok(actant_core::common::SyncMode::NoSync),
         other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "invalid store sync_mode '{}': expected \"sync\", \"group_commit\" or \"no_sync\"",
+            "invalid store sync_mode '{}': expected \"sync\" or \"no_sync\"",
             other
         ))),
     }

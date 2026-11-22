@@ -36,17 +36,7 @@ impl Orchestrator {
         if kind.is_empty() {
             return Err(ActantError::Config("context kind must not be empty".into()));
         }
-        {
-            let slot = self.state.slots.get(workflow_id).ok_or_else(|| {
-                ActantError::NotFound(format!("workflow {} not found", workflow_id.as_str()))
-            })?;
-            if slot.state != SlotState::Ready {
-                return Err(ActantError::InvalidState(format!(
-                    "workflow {} is still loading (placeholder), cannot resolve context value",
-                    workflow_id.as_str()
-                )));
-            }
-        }
+        self.ready_slot(workflow_id, "resolve context value")?;
 
         let table = self
             .state
@@ -76,6 +66,18 @@ impl Orchestrator {
         // 释放分片锁后再写事件/脏标记：二者会触碰其他 DashMap，避免不必要的
         // 跨表持锁。
         drop(table);
+        // evict 复活窗口：`ready_slot` 通过后工作流可能已被并发淘汰。已淘汰时
+        // 刚写入的表项会残留（evict 已清理过该表），随后的 `log_event` 还会把
+        // 事件水位插回——撤销本次写入并显式失败。
+        if !self.state.contains_workflow(workflow_id) {
+            if let Some(table) = self.state.context_values.get_mut(workflow_id) {
+                table.remove(key);
+            }
+            return Err(ActantError::NotFound(format!(
+                "workflow {} not found",
+                workflow_id.as_str()
+            )));
+        }
 
         self.log_event(JournalEvent::ContextValue {
             workflow_id: workflow_id.clone(),
@@ -97,17 +99,7 @@ impl Orchestrator {
         workflow_id: &WorkflowId,
         key: &str,
     ) -> Result<Option<Vec<u8>>> {
-        {
-            let slot = self.state.slots.get(workflow_id).ok_or_else(|| {
-                ActantError::NotFound(format!("workflow {} not found", workflow_id.as_str()))
-            })?;
-            if slot.state != SlotState::Ready {
-                return Err(ActantError::InvalidState(format!(
-                    "workflow {} is still loading (placeholder), cannot read context value",
-                    workflow_id.as_str()
-                )));
-            }
-        }
+        self.ready_slot(workflow_id, "read context value")?;
         Ok(self
             .state
             .context_values

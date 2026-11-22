@@ -70,7 +70,7 @@
 ## 常用命令
 
 ```bash
-uv run maturin develop
+uv run maturin develop --features test-support
 uv run pytest tests/python/ -v
 cargo test --workspace
 cargo test -p actant-core -p actant-common --no-default-features
@@ -83,7 +83,8 @@ uv run mkdocs build --strict
 
 ## 文档维护
 
-- **一个事实只有一个权威源**：API 在 docstring / `.pyi` / `///`，架构在 `docs/architecture/`，行为承诺在测试与 `docs/operations/sla-baseline.md`。
+- **一个事实只有一个权威源**：架构语义在 `docs/architecture/`，Python 公共 API 在 docstring，PyO3 方法在 `actant/actant.pyi`，Rust 公共 API 在 `///`。
+- **设计语义写文档，注释只留本地说法**：注释写锁纪律、内存上界、调用方契约，以及 `` `docs/<path>.md` 「小节名」 `` 指针；不要复述文档里的动机与流程。分工细则见 [文档地图](docs/contributing/doc-map.md) 的「注释与文档的分工」。
 - 改 API 只改 docstring / `.pyi`，参考页由生成器更新，不手写签名。
-- 同一事实不要在两处复述；第二处只放链接。
+- 同一事实不要在两处复述；第二处只放链接。源码注释里指向 `docs/` 页面的指针由测试校验可达，架构页里的代码符号也由测试校验仍存在。
 - 内部计划与一次性分析留在 `plans/` 或 `.trae/`，不进入发布站点。

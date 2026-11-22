@@ -10,7 +10,6 @@ from typing import Any, cast
 
 import pytest
 from act_ext_testkit import (
-    ClockDrift,
     FaultScript,
     PauseHeartbeat,
     TestCluster,
@@ -104,12 +103,11 @@ def test_fault_script_applies_and_is_reported(cluster_factory: Any) -> None:
     script = FaultScript(seed=11)
     script.flap("a", "c", at_s=0.1, times=1, period_s=0.1, down_s=0.05)
     script.add(PauseHeartbeat("b", 200, at_s=0.1))
-    script.add(ClockDrift("a", 100, at_s=0.15))
     run = script.run(cluster, speed=10.0)
     applied = run.wait(timeout_s=10.0)
     assert run.errors == []
-    assert len(applied) == 4
-    assert len(cluster.report.snapshot()["faults"]) == 4
+    assert len(applied) == 3
+    assert len(cluster.report.snapshot()["faults"]) == 3
     cluster.wait_peer_visible("a", "c", timeout_s=20)
 
 
@@ -187,14 +185,14 @@ def test_process_node_executes_freezes_and_crashes(cluster_factory: Any) -> None
 
 
 def test_eventually_and_metrics_helpers(cluster_factory: Any) -> None:
-    from act_ext_testkit import PerformanceSampler, assert_eventually
+    from act_ext_testkit import PerformanceSampler, wait_until
 
     cluster = _make(cluster_factory, "metrics", ["a", "b"])
     sampler = PerformanceSampler(interval_s=0.05).start()
     try:
         with sampler.measure():
             time.sleep(0.01)
-        assert_eventually(
+        wait_until(
             lambda: len(cluster.handle("a").peers()) >= 1,
             timeout_s=5,
             description="a sees at least one peer",

@@ -8,28 +8,17 @@
     from actant.ext import PlacementDecision, NodeView, runtime_config
 
     cfg = runtime_config().role("worker").labels({"pool": "a"}).build()
-
 """
 
 from __future__ import annotations
 
-from actant.ext.cluster import ClusterChange, ClusterView
 from actant.ext.config import RuntimeConfigBuilder, runtime_config
 from actant.ext.discovery import Dialer, PeerBeacon
-from actant.ext.events import EventAdapter, EventEnvelope, EventSubscription
-from actant.ext.lifecycle import Component, Composition, compose
 from actant.ext.placement import PlacementPolicy, bind_placement_policy
 from actant.ext.types import NodeView, PlacementContext, PlacementDecision
 
 __all__ = [
-    "ClusterChange",
-    "ClusterView",
-    "Component",
-    "Composition",
     "Dialer",
-    "EventAdapter",
-    "EventEnvelope",
-    "EventSubscription",
     "NodeView",
     "PeerBeacon",
     "PlacementContext",
@@ -37,6 +26,5 @@ __all__ = [
     "PlacementPolicy",
     "RuntimeConfigBuilder",
     "bind_placement_policy",
-    "compose",
     "runtime_config",
 ]

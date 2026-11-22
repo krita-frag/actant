@@ -15,6 +15,11 @@ import actant
 from actant import metrics_text
 
 
+@actant.task
+def _identity(value: int) -> int:
+    return value
+
+
 @pytest.mark.integration
 class TestMetricsText:
     """``metrics_text()`` 返回 Prometheus 文本。"""
@@ -63,3 +68,30 @@ class TestMetricsText:
             assert "actant_capability_invocations_total" in text
             assert 'capability="Probe"' in text
             assert 'effect="perform"' in text
+
+
+@pytest.mark.integration
+class TestRoutePolicyMetrics:
+    """Python ``route_policy`` 的回调结果必须进入指标，便于观测降级。"""
+
+    def test_applied_outcome(self) -> None:
+        with actant.Runtime(route_policy=lambda ctx, candidates: "local"):
+            assert _identity.submit(1).result(timeout=10) == 1
+            text = metrics_text()
+        assert "actant_route_policy_python_decisions_total" in text
+        assert 'outcome="applied"' in text
+
+    def test_abstain_outcome(self) -> None:
+        with actant.Runtime(route_policy=lambda ctx, candidates: None):
+            assert _identity.submit(2).result(timeout=10) == 2
+            text = metrics_text()
+        assert 'outcome="abstain"' in text
+
+    def test_error_outcome_falls_back_and_is_counted(self) -> None:
+        def boom(ctx, candidates):
+            raise RuntimeError("policy boom")
+
+        with actant.Runtime(route_policy=boom):
+            assert _identity.submit(3).result(timeout=10) == 3
+            text = metrics_text()
+        assert 'outcome="error"' in text

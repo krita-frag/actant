@@ -154,14 +154,28 @@ class TraceRecorder:
                 return
             self._attached.add(name)
 
+        # 订阅失败必须回滚幂等标记：标记先于订阅落位时，一次瞬时失败（节点
+        # 尚未 ready 等）会让后续 attach 静默早退，该节点事件永久丢失。
+        def _rollback() -> None:
+            with self._lock:
+                self._attached.discard(name)
+
         subscribe = getattr(handle, "subscribe", None)
         if callable(subscribe):
-            subscribe(lambda event: self._on_external(name, event))
+            try:
+                subscribe(lambda event: self._on_external(name, event))
+            except Exception:
+                _rollback()
+                raise
             return
 
         add_sink = getattr(handle, "add_trace_sink", None)
         if callable(add_sink):
-            add_sink(lambda event: self._on_external(name, event))
+            try:
+                add_sink(lambda event: self._on_external(name, event))
+            except Exception:
+                _rollback()
+                raise
             return
 
         runtime = getattr(handle, "runtime", None)
@@ -326,19 +340,7 @@ class TraceRecorder:
 
 
 def _event_fields(event: Any) -> dict[str, Any]:
-    """把 ``TaskEvent`` 数据类或 dict 归一为普通字段。"""
-    if isinstance(event, dict):
-        data = dict(event)
-        result_payload = data.get("result_payload", b"")
-    else:
-        data = {
-            "kind": getattr(event, "kind", ""),
-            "task_id": getattr(event, "task_id", ""),
-            "workflow_id": getattr(event, "workflow_id", ""),
-            "attempt": getattr(event, "attempt", 0),
-            "next_attempt": getattr(event, "next_attempt", 0),
-            "error": getattr(event, "error", ""),
-        }
-        result_payload = getattr(event, "result_payload", b"")
-    data["payload_size"] = len(result_payload) if isinstance(result_payload, (bytes, bytearray)) else 0
-    return data
+    """把 ``TaskEvent`` 数据类或 dict 归一为普通字段（委托单源实现）。"""
+    from .contract import task_event_fields
+
+    return task_event_fields(event)

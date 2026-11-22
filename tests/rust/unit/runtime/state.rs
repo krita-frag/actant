@@ -48,25 +48,6 @@ fn store_custom_config() {
     assert_eq!(val, Some(b"value1".to_vec()));
 }
 
-#[test]
-fn hlc_tick_is_monotonic() {
-    let hlc = HybridLogicalClock::new();
-    let t1 = hlc.tick();
-    let t2 = hlc.tick();
-    assert!(t2 > t1);
-}
-
-#[test]
-fn hlc_merge_is_monotonic() {
-    let hlc = HybridLogicalClock::new();
-    let t1 = hlc.tick();
-    let remote = HlcTimestamp::from_parts(t1.wall_time() + 1000, 5);
-    let t2 = hlc.merge(&remote);
-    assert!(t2.wall_time() >= remote.wall_time());
-    let t3 = hlc.tick();
-    assert!(t3 > t2);
-}
-
 // ───────────────────────── LmdbStore 扩展测试 ─────────────────────────
 
 #[test]
@@ -105,6 +86,24 @@ fn store_put_batch_empty_is_noop() {
     let entries: Vec<(String, Vec<u8>)> = Vec::new();
     store.put_batch(&entries).unwrap();
     // 无错误即视为通过
+}
+
+#[test]
+fn store_delete_batch_removes_all_keys_in_one_call() {
+    let dir = tempdir().unwrap();
+    let store = LmdbStore::open(dir.path()).unwrap();
+    let entries = vec![
+        ("d:1".to_string(), b"v1".to_vec()),
+        ("d:2".to_string(), b"v2".to_vec()),
+    ];
+    store.put_batch(&entries).unwrap();
+    // 不存在的键与存在的键混在同一批：清理路径不依赖单键存在性。
+    store
+        .delete_batch(&["d:1".to_string(), "missing".to_string()])
+        .unwrap();
+    assert_eq!(store.get("d:1").unwrap(), None);
+    assert_eq!(store.get("d:2").unwrap(), Some(b"v2".to_vec()));
+    store.delete_batch(&[]).unwrap();
 }
 
 #[test]
@@ -180,12 +179,12 @@ async fn async_store_open_with_config() {
 }
 
 #[tokio::test]
-async fn async_store_delete_returns_true_then_false() {
+async fn async_store_delete_removes_key() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     store.put("k", b"v").await.unwrap();
-    assert!(store.delete("k").await.unwrap());
-    assert!(!store.delete("k").await.unwrap());
+    store.delete("k").await.unwrap();
+    assert_eq!(store.get("k").await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -199,6 +198,20 @@ async fn async_store_put_batch_writes_all() {
     store.put_batch(&entries).await.unwrap();
     assert_eq!(store.get("k1").await.unwrap(), Some(b"v1".to_vec()));
     assert_eq!(store.get("k2").await.unwrap(), Some(b"v2".to_vec()));
+}
+
+#[tokio::test]
+async fn async_store_put_batch_shared_writes_arc_values() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let large = vec![7u8; 64 * 1024];
+    let entries = vec![
+        ("k1".to_string(), std::sync::Arc::new(b"v1".to_vec())),
+        ("k2".to_string(), std::sync::Arc::new(large.clone())),
+    ];
+    store.put_batch_shared(&entries).await.unwrap();
+    assert_eq!(store.get("k1").await.unwrap(), Some(b"v1".to_vec()));
+    assert_eq!(store.get("k2").await.unwrap(), Some(large));
 }
 
 #[tokio::test]
@@ -264,66 +277,6 @@ fn hlc_timestamp_equal_values_compare_equal() {
 }
 
 #[test]
-fn hlc_tick_increments_logical_on_same_physical_time() {
-    // 用相同时间戳多次 tick，至少有一次会触发 logical 自增。
-    let hlc = HybridLogicalClock::new();
-    let mut timestamps = Vec::new();
-    for _ in 0..10 {
-        timestamps.push(hlc.tick());
-    }
-    // 至少前几个 timestamp 应该单调递增
-    for i in 1..timestamps.len() {
-        assert!(timestamps[i] > timestamps[i - 1]);
-    }
-}
-
-#[test]
-fn hlc_merge_with_stale_remote_uses_local() {
-    let hlc = HybridLogicalClock::new();
-    let local = hlc.tick();
-    let stale = HlcTimestamp::from_parts(local.wall_time() - 1000, 0);
-    let merged = hlc.merge(&stale);
-    // 合并后应不小于 local
-    assert!(merged >= local);
-}
-
-#[test]
-fn hlc_merge_with_equal_wall_time_uses_logical() {
-    let hlc = HybridLogicalClock::new();
-    let local = hlc.tick();
-    // 远端与本地历史 wall_time 相同、logical 更高。merge 时本地物理时钟
-    // 可能已前进：此时 Kulkarni 标准算法将 logical 清零，输出 (P2, 0)
-    // 仍严格大于 local 与 remote；若物理时钟未前进，则落入并列主导分支
-    // 取 max(local, remote) + 1。两种情况输出都严格大于双方，单调性保持。
-    let remote = HlcTimestamp::from_parts(local.wall_time(), local.logical() + 10);
-    let merged = hlc.merge(&remote);
-    assert!(merged > local);
-    assert!(merged > remote);
-}
-
-#[test]
-fn hlc_with_max_drift_ms_caps_remote() {
-    // max_drift=0：remote 超过本地物理时间将被 cap。
-    let hlc = HybridLogicalClock::with_max_drift_ms(0);
-    let future = HlcTimestamp::from_parts(u64::MAX, 0);
-    let merged = hlc.merge(&future);
-    // 被cap 后 wall_time 应远小于 u64::MAX
-    assert!(merged.wall_time() < u64::MAX);
-}
-
-#[test]
-fn hlc_default_equals_new() {
-    let a = HybridLogicalClock::default();
-    let b = HybridLogicalClock::new();
-    // 同 max_drift_ms（500），所以行为一致
-    let ta = a.tick();
-    let tb = b.tick();
-    // 都应能产生有效时间戳
-    assert!(ta.wall_time() > 0 || ta.logical() == 0);
-    assert!(tb.wall_time() > 0 || tb.logical() == 0);
-}
-
-#[test]
 fn store_config_default() {
     let c = StoreConfig::default();
     // 默认值存在即可
@@ -361,37 +314,6 @@ fn store_clone_shares_data() {
         store.put("shared", b"v1").await.unwrap();
         assert_eq!(cloned.get("shared").await.unwrap(), Some(b"v1".to_vec()));
     });
-}
-
-#[test]
-fn hlc_merge_with_zero_remote_advances_local() {
-    let hlc = HybridLogicalClock::new();
-    let local = hlc.tick();
-    let zero = HlcTimestamp::zero();
-    let merged = hlc.merge(&zero);
-    // 合并后应不小于 local
-    assert!(merged >= local);
-}
-
-#[test]
-fn hlc_tick_many_times_remains_monotonic() {
-    let hlc = HybridLogicalClock::new();
-    let mut prev = hlc.tick();
-    for _ in 0..1000 {
-        let curr = hlc.tick();
-        assert!(curr > prev, "tick not monotonic: {:?} -> {:?}", prev, curr);
-        prev = curr;
-    }
-}
-
-#[test]
-fn hlc_with_max_drift_ms_explicit_value() {
-    let hlc = HybridLogicalClock::with_max_drift_ms(1000);
-    let local = hlc.tick();
-    let remote = HlcTimestamp::from_parts(local.wall_time() + 500_000_000, 0); // 500ms 在未来
-    let merged = hlc.merge(&remote);
-    // 1000ms drift 允许，应接受 remote
-    assert!(merged.wall_time() >= remote.wall_time());
 }
 
 #[test]

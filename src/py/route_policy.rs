@@ -13,7 +13,8 @@
 //!
 //! 回调抛异常、返回非法值、或目标节点没有 endpoint 地址，一律降级而非 panic：
 //! `select_target` 运行在 Actor 的 workflow 执行循环内，一次 panic 会毒化同一
-//! Actor 上的全部工作流。
+//! Actor 上的全部工作流。唯一的非降级路径是 GIL 不可用：用户放置的意图不能
+//! 被静默替换，此时返回 `Defer` 让任务等待下一次路由机会并在 reason 中说明根因。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -53,12 +54,17 @@ impl RoutePolicy for PyRoutePolicy {
         });
 
         match outcome {
-            Some(Ok(Some(decision))) => decision,
+            Some(Ok(Some(decision))) => {
+                actant_core::metrics::inc_route_policy_python_decision("applied");
+                decision
+            }
             Some(Ok(None)) => {
+                actant_core::metrics::inc_route_policy_python_decision("abstain");
                 tracing::debug!("python route_policy returned None; using builtin policy");
                 self.fallback.select_target(ctx, candidates)
             }
             Some(Err(error)) => {
+                actant_core::metrics::inc_route_policy_python_decision("error");
                 tracing::warn!(
                     error = %error,
                     "python route_policy failed; falling back to builtin policy"
@@ -66,11 +72,14 @@ impl RoutePolicy for PyRoutePolicy {
                 self.fallback.select_target(ctx, candidates)
             }
             None => {
+                actant_core::metrics::inc_route_policy_python_decision("gil_unavailable");
                 tracing::warn!(
                     "python route_policy skipped: GIL unavailable on routing thread; \
-                     falling back to builtin policy"
+                     deferring instead of silently substituting builtin policy"
                 );
-                self.fallback.select_target(ctx, candidates)
+                RouteDecision::Defer {
+                    reason: "python route policy skipped: GIL unavailable".to_string(),
+                }
             }
         }
     }
@@ -82,6 +91,7 @@ fn context_to_py<'py>(py: Python<'py>, ctx: &RouteContext) -> PyResult<Bound<'py
     dict.set_item("local_role", ctx.local_role.as_str())?;
     dict.set_item("local_draining", ctx.local_draining)?;
     dict.set_item("local_available_slots", ctx.local_available_slots)?;
+    dict.set_item("local_max_slots", ctx.local_max_slots)?;
     dict.set_item("heartbeat_ttl_ms", ctx.heartbeat_ttl_ms)?;
     dict.set_item("local_labels", labels_to_py(py, &ctx.local_labels)?)?;
     dict.set_item(

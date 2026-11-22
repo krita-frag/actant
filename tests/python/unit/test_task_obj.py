@@ -35,7 +35,7 @@ def test_task_call_runs_original_function() -> None:
     assert add(1, 2) == 3
 
 
-def test_task_preserves_metadata() -> None:
+def test_task_preserves_name_and_doc() -> None:
     @task
     def sample() -> int:
         """docstring"""
@@ -82,10 +82,10 @@ def test_task_submit_requires_runtime() -> None:
 
 
 def test_task_submit_to_sets_remote_target(monkeypatch: pytest.MonkeyPatch) -> None:
-    from actant._internal.tasks import task as task_mod
+    import actant._internal.runtime
 
     fake_runtime = _FakeRuntime()
-    monkeypatch.setattr(task_mod, "get_current_runtime", lambda: fake_runtime)
+    monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: fake_runtime)
 
     @task
     def add(a: int, b: int) -> int:
@@ -98,6 +98,22 @@ def test_task_submit_to_sets_remote_target(monkeypatch: pytest.MonkeyPatch) -> N
     assert submitted is not None
     assert submitted.target_node == "worker-node"
     assert submitted.target_endpoint_addr == "peer-id"
+
+
+def test_task_submit_to_inside_flow_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """flow 节点没有 pin 字段：静默忽略 target 会给出错误的放置保证。"""
+    import actant._internal.runtime
+    from actant._internal import flow as flow_mod
+
+    monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: _FakeRuntime())
+    monkeypatch.setattr(flow_mod, "_current_flow_state", lambda: object())
+
+    @task
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    with pytest.raises(InvalidStateError, match="submit_to"):
+        add.submit_to("worker-node", 1, 2)
 
 
 def test_task_options_preserved() -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 import actant
-from actant import Runtime, aio
+from actant import Runtime
 from actant.effects import ask, impossible
 from actant.exceptions import InternalError, InvalidStateError, NotFoundError
 
@@ -69,6 +69,25 @@ def test_perform_without_handlers_raises() -> None:
         actant.perform("Codec", None)
 
 
+def test_top_level_entries_adapt_to_async_context() -> None:
+    """顶层 ``ask`` / ``perform`` 在 async 上下文返回协程，await 后同一结果。"""
+    import asyncio
+
+    rt = Runtime()
+    rt.layer("MyCap", kind="ask").chain(_routing_ask)
+    rt.layer("Codec", "perform").chain(lambda x: f"codec:{x}")
+
+    async def _main() -> tuple[object, object]:
+        asked = actant.ask("MyCap", "hello")
+        performed = actant.perform("Codec", "x")
+        assert asyncio.iscoroutine(asked)
+        assert asyncio.iscoroutine(performed)
+        return await asked, await performed
+
+    with actant.use_runtime(rt):
+        assert asyncio.run(_main()) == ("hello?", "codec:x")
+
+
 def test_emit_calls_all_handlers() -> None:
     rt = Runtime()
     called: list[str] = []
@@ -126,7 +145,7 @@ def test_impossible_raises() -> None:
 
 
 class TestAsyncEffects:
-    """``aio.ask`` / ``aio.perform`` / ``aio.perform_batch``。
+    """``actant.ask`` / ``actant.perform`` / ``actant.perform_batch``。
 
     Python handler 路径不依赖 Rust 运行时：handler 在默认 executor 中执行，
     因此只构造未 ``start()`` 的 Runtime 即可覆盖成功、弃权、异常与批量分支。
@@ -134,40 +153,26 @@ class TestAsyncEffects:
 
     async def test_ask_async_without_runtime_raises(self) -> None:
         with pytest.raises(InvalidStateError):
-            await aio.ask("MyCap", "x")
-
-    def test_ask_async_requires_running_loop(self) -> None:
-        rt = Runtime()
-        rt.layer("MyCap", kind="ask").chain(_routing_ask)
-        coro = aio.ask("MyCap", "x")
-        try:
-            with actant.use_runtime(rt), pytest.raises(
-                InvalidStateError, match="event loop"
-            ) as ei:
-                coro.send(None)
-            # 缺少 loop 与 Runtime 生命周期无关，不应给出 start() 提示。
-            assert "Runtime.start" not in str(ei.value)
-        finally:
-            coro.close()
+            await actant.ask("MyCap", "x")
 
     async def test_ask_async_returns_handler_result(self) -> None:
         rt = Runtime()
         rt.layer("MyCap", kind="ask").chain(_routing_ask)
         with actant.use_runtime(rt):
-            assert await aio.ask("MyCap", "hello") == "hello?"
+            assert await actant.ask("MyCap", "hello") == "hello?"
 
     async def test_ask_async_first_non_none_wins(self) -> None:
         rt = Runtime()
         rt.layer("MyDecision", kind="ask").chain(lambda x: None)
         rt.layer("MyDecision", kind="ask").chain(lambda x: f"later:{x}")
         with actant.use_runtime(rt):
-            assert await aio.ask("MyDecision", "x") == "later:x"
+            assert await actant.ask("MyDecision", "x") == "later:x"
 
     async def test_ask_async_all_abstain_returns_none(self) -> None:
         rt = Runtime()
         rt.layer("MyDecision", kind="ask").chain(lambda x: None)
         with actant.use_runtime(rt):
-            assert await aio.ask("MyDecision", "x") is None
+            assert await actant.ask("MyDecision", "x") is None
 
     async def test_ask_async_kind_mismatch(self) -> None:
         rt = Runtime()
@@ -175,18 +180,18 @@ class TestAsyncEffects:
         with actant.use_runtime(rt), pytest.raises(
             InvalidStateError, match="not 'ask'"
         ):
-            await aio.ask("MyPerform", "x")
+            await actant.ask("MyPerform", "x")
 
     async def test_perform_async_without_runtime_raises(self) -> None:
         with pytest.raises(InvalidStateError):
-            await aio.perform("MyCap", "x")
+            await actant.perform("MyCap", "x")
 
     async def test_perform_async_uses_last_handler(self) -> None:
         rt = Runtime()
         rt.layer("MyPerform", kind="perform").chain(lambda x: "first")
         rt.layer("MyPerform", kind="perform").chain(lambda x: f"last:{x}")
         with actant.use_runtime(rt):
-            assert await aio.perform("MyPerform", "x") == "last:x"
+            assert await actant.perform("MyPerform", "x") == "last:x"
 
     async def test_perform_async_propagates_handler_error(self) -> None:
         rt = Runtime()
@@ -194,34 +199,34 @@ class TestAsyncEffects:
             lambda x: (_ for _ in ()).throw(ValueError("boom"))
         )
         with actant.use_runtime(rt), pytest.raises(ValueError, match="boom"):
-            await aio.perform("MyPerform", "x")
+            await actant.perform("MyPerform", "x")
 
     async def test_perform_async_without_handler_raises_not_found(self) -> None:
         rt = Runtime()
         rt.layer("Codec", "perform")  # 注册 capability，但不附加 handler
         with actant.use_runtime(rt), pytest.raises(NotFoundError):
-            await aio.perform("Codec", "x")
+            await actant.perform("Codec", "x")
 
     async def test_perform_batch_async_without_runtime_raises(self) -> None:
         with pytest.raises(InvalidStateError):
-            await aio.perform_batch([("MyPerform", "x")])
+            await actant.perform_batch([("MyPerform", "x")])
 
     async def test_perform_batch_async_rejects_non_list(self) -> None:
         with pytest.raises(TypeError, match="must be a list"):
-            await aio.perform_batch(("MyPerform", "x"))  # type: ignore[arg-type]
+            await actant.perform_batch(("MyPerform", "x"))  # type: ignore[arg-type]
 
     async def test_perform_batch_async_rejects_bad_item(self) -> None:
         rt = Runtime()
         with actant.use_runtime(rt), pytest.raises(TypeError, match=r"items\[0\]"):
-            await aio.perform_batch(["not-a-tuple"])  # type: ignore[list-item]
+            await actant.perform_batch(["not-a-tuple"])  # type: ignore[list-item]
 
     async def test_perform_batch_async_empty_returns_empty_without_runtime(self) -> None:
         # 空批次是合法 no-op：不要求活跃 Runtime 或事件循环。
-        assert await aio.perform_batch([]) == []
+        assert await actant.perform_batch([]) == []
 
     async def test_gather_rejects_non_async_result(self) -> None:
         with pytest.raises(TypeError, match=r"handles\[0\]"):
-            await aio.gather("not-a-handle")  # type: ignore[arg-type]
+            await actant.gather("not-a-handle")  # type: ignore[arg-type]
 
     async def test_perform_batch_records_all_entries_in_one_call(
         self, monkeypatch: pytest.MonkeyPatch
@@ -234,14 +239,14 @@ class TestAsyncEffects:
             rt, "_record_effects", lambda entries: recorded.append(list(entries))
         )
         with actant.use_runtime(rt):
-            await aio.perform_batch([("MyPerform", 1), ("MyPerform", 2)])
+            await actant.perform_batch([("MyPerform", 1), ("MyPerform", 2)])
         assert recorded == [[("MyPerform", "perform"), ("MyPerform", "perform")]]
 
     async def test_perform_batch_async_preserves_order(self) -> None:
         rt = Runtime()
         rt.layer("MyPerform", kind="perform").chain(lambda x: f"done:{x}")
         with actant.use_runtime(rt):
-            results = await aio.perform_batch(
+            results = await actant.perform_batch(
                 [("MyPerform", "a"), ("MyPerform", "b"), ("MyPerform", "c")]
             )
         assert results == ["done:a", "done:b", "done:c"]
@@ -256,7 +261,7 @@ class TestAsyncEffects:
 
         rt.layer("MyPerform", kind="perform").chain(_maybe_fail)
         with actant.use_runtime(rt):
-            results = await aio.perform_batch(
+            results = await actant.perform_batch(
                 [("MyPerform", "ok"), ("MyPerform", "bad"), ("MyPerform", "ok2")]
             )
         assert results[0] == "done:ok"

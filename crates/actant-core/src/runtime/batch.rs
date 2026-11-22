@@ -14,7 +14,9 @@
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 
-use crate::common::{TaskCompletion, TaskId};
+#[cfg(test)]
+use crate::common::TaskCompletion;
+use crate::common::TaskId;
 
 /// 单个 batch 项的终态类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,7 @@ pub enum BatchItemState {
 
 impl BatchItemState {
     /// 从任务终态完成事件映射；`None` 表示该完成事件不是终态。
+    #[cfg(test)]
     pub fn from_completion(completion: &TaskCompletion) -> Option<Self> {
         match completion {
             TaskCompletion::Completed { .. } => Some(Self::Completed),
@@ -49,8 +52,13 @@ pub struct BatchProgress {
 
 impl BatchProgress {
     /// 所有项均已结算（无论成功或失败）。
+    ///
+    /// `total > 0` 前置：register 先建空状态再写成员并累加 total，该窗口内
+    /// `pending == 0` 恒成立——不加前置会让窗口内到达的终态把半初始化的
+    /// batch 当作已完结自动移除，随后 total 累加重建条目，成员索引已摘除
+    /// 永不再计数，batch 永久卡在 pending=N。
     pub fn finished(&self) -> bool {
-        self.pending == 0
+        self.total > 0 && self.pending == 0
     }
 }
 
@@ -127,9 +135,10 @@ impl BatchTracker {
         let (_, batch_id) = self.members.remove(task_id)?;
 
         let Some(mut batch) = self.batches.get_mut(&batch_id) else {
-            // batch 状态不存在（注册尚未建好，或已被清理）：把成员映射放回，
-            // 让这次终态可以在状态补齐后重试，而不是静默丢失。
-            self.members.insert(task_id.clone(), batch_id);
+            // batch 状态不存在 = 已被 `remove(batch_id)` 清理。`register` 先建
+            // batch 状态再写成员索引，故不存在「成员已建、状态未建」的窗口；
+            // 回插成员只会让 remove 之后的索引永久残留。批次已终结，迟到
+            // 终态直接丢弃。
             return None;
         };
         match state {
@@ -137,6 +146,9 @@ impl BatchTracker {
             BatchItemState::Failed => batch.failed = batch.failed.saturating_add(1),
             BatchItemState::Cancelled => batch.cancelled = batch.cancelled.saturating_add(1),
         }
+        // 不在全员终态时自动移除：终态瞬间删条目会让 `progress()` 失去最后
+        // 一次可读快照（轮询方永远看不到 finished）。清理是调用方职责
+        // （Python 侧在读取终态进度后显式 `remove`），条目体积小且有界。
         Some(progress_from(&batch_id, &batch))
     }
 
@@ -151,11 +163,6 @@ impl BatchTracker {
     pub fn remove(&self, batch_id: &str) -> bool {
         self.members.retain(|_, bid| bid != batch_id);
         self.batches.remove(batch_id).is_some()
-    }
-
-    /// 是否没有任何 batch。
-    pub fn is_empty(&self) -> bool {
-        self.batches.is_empty()
     }
 }
 

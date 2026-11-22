@@ -1,69 +1,27 @@
 //! PyO3 <-> Rust 类型转换与辅助原语统一入口。
-//! 为每个内置 capability 提供实现 `PyPerformCodec` / `PyEmitCodec`
-//! 的 marker 类型。`capability_registry!` 通过声明式映射完成分发。
 
 use std::sync::{atomic, OnceLock};
 
 use pyo3::exceptions::PyStopIteration;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 
 use crate::py::gil_thread::GilThread;
-use actant_core::common::{TaskId, WorkflowId};
-use actant_core::runtime::capability::{
-    Store, StoreReq, TaskEvent, TaskLifecycle, WorkflowEvent, WorkflowLifecycle,
-};
+use actant_core::runtime::capability::StoreReq;
 use actant_core::runtime::state::StorageStats;
 
-/// `ask` effect 的 PyO3 编解码 trait。
-///
-/// `Runtime::ask` 返回 `Option<C::Response>`（第一个返回 `Some` 的 handler），
-/// 因此 `encode_response` 接收的是 `Option<C::Response>`。
-/// `perform` effect 的 PyO3 编解码 trait。
-pub trait PyPerformCodec<C: actant_core::runtime::capability::Capability> {
-    fn decode_request(ob: &Bound<'_, PyAny>) -> PyResult<C::Request>;
-    fn encode_response(py: Python<'_>, resp: C::Response) -> PyResult<Bound<'_, PyAny>>;
-}
-
-/// `emit` effect 的 PyO3 解码 trait（emit 无返回值）。
-pub trait PyEmitCodec<C: actant_core::runtime::capability::Capability> {
-    fn decode_request(ob: &Bound<'_, PyAny>) -> PyResult<C::Request>;
-}
-
 /// 缓存高频属性名的 interned PyString，避免每次 getattr 都新建 Python 字符串对象。
+///
+/// 仅覆盖 `StoreReq` 解码用到的字段名。
 fn intern_attr<'py>(py: Python<'py>, name: &str) -> Bound<'py, pyo3::types::PyString> {
     match name {
-        "attempt" => pyo3::intern!(py, "attempt").clone(),
-        "data" => pyo3::intern!(py, "data").clone(),
-        "error" => pyo3::intern!(py, "error").clone(),
         "key" => pyo3::intern!(py, "key").clone(),
-        "kind" => pyo3::intern!(py, "kind").clone(),
-        "next_attempt" => pyo3::intern!(py, "next_attempt").clone(),
-        "node_id" => pyo3::intern!(py, "node_id").clone(),
         "op" => pyo3::intern!(py, "op").clone(),
-        "payload" => pyo3::intern!(py, "payload").clone(),
-        "peer_id" => pyo3::intern!(py, "peer_id").clone(),
-        "result_payload" => pyo3::intern!(py, "result_payload").clone(),
-        "target" => pyo3::intern!(py, "target").clone(),
-        "task_id" => pyo3::intern!(py, "task_id").clone(),
-        "timestamp_ms" => pyo3::intern!(py, "timestamp_ms").clone(),
-        "timeout_ms" => pyo3::intern!(py, "timeout_ms").clone(),
         "value" => pyo3::intern!(py, "value").clone(),
-        "workflow_id" => pyo3::intern!(py, "workflow_id").clone(),
         _ => pyo3::types::PyString::new(py, name),
     }
 }
 
 fn get_string<'py, D>(ob: D, name: &str) -> PyResult<String>
-where
-    D: AsRef<Bound<'py, PyAny>>,
-{
-    let ob = ob.as_ref();
-    let py = ob.py();
-    ob.getattr(intern_attr(py, name))?.extract()
-}
-
-fn get_u32<'py, D>(ob: D, name: &str) -> PyResult<u32>
 where
     D: AsRef<Bound<'py, PyAny>>,
 {
@@ -81,132 +39,17 @@ where
     ob.getattr(intern_attr(py, name))?.extract()
 }
 
-fn task_id<'py, D>(ob: D, name: &str) -> PyResult<TaskId>
-where
-    D: AsRef<Bound<'py, PyAny>>,
-{
-    let s: String = get_string(&ob, name)?;
-    Ok(TaskId::from(s))
-}
-
-fn workflow_id<'py, D>(ob: D, name: &str) -> PyResult<WorkflowId>
-where
-    D: AsRef<Bound<'py, PyAny>>,
-{
-    let s: String = get_string(&ob, name)?;
-    Ok(WorkflowId::from(s))
-}
-
-// 放置类策略（路由/调度/重试）由 Rust RoutePolicy/Scheduler 或第 3 层外部
-// 调度器承担；Rust 核心不提供对应 Python 编排循环的 marker 类型及其 codec。
-
-pub struct StoreCodec;
-
-impl PyPerformCodec<Store> for StoreCodec {
-    fn decode_request(ob: &Bound<'_, PyAny>) -> PyResult<StoreReq> {
-        extract_storereq(ob)
-    }
-
-    fn encode_response(
-        py: Python<'_>,
-        resp: Result<Option<Vec<u8>>, String>,
-    ) -> PyResult<Bound<'_, PyAny>> {
-        use pyo3::conversion::IntoPyObject;
-        match resp {
-            Ok(None) => {
-                let none = py.None().into_pyobject(py)?;
-                Ok(none.to_owned().into_any())
-            }
-            Ok(Some(data)) => bytes_response(py, data),
-            Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e)),
-        }
-    }
-}
-
-pub struct TaskLifecycleCodec;
-
-impl PyEmitCodec<TaskLifecycle> for TaskLifecycleCodec {
-    fn decode_request(ob: &Bound<'_, PyAny>) -> PyResult<TaskEvent> {
-        let kind: String = get_string(ob, "kind")?;
-        match kind.as_str() {
-            "started" => Ok(TaskEvent::Started {
-                task_id: task_id(ob, "task_id")?,
-                workflow_id: workflow_id(ob, "workflow_id")?,
-            }),
-            "completed" => Ok(TaskEvent::Completed {
-                task_id: task_id(ob, "task_id")?,
-                result_payload: get_bytes(ob, "result_payload")?,
-            }),
-            "failed" => Ok(TaskEvent::Failed {
-                task_id: task_id(ob, "task_id")?,
-                error: get_string(ob, "error")?,
-                attempt: get_u32(ob, "attempt")?,
-            }),
-            "retried" => Ok(TaskEvent::Retried {
-                task_id: task_id(ob, "task_id")?,
-                next_attempt: get_u32(ob, "next_attempt")?,
-            }),
-            "cancelled" => Ok(TaskEvent::Cancelled {
-                task_id: task_id(ob, "task_id")?,
-            }),
-            _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "unknown TaskEvent kind: {}",
-                kind
-            ))),
-        }
-    }
-}
-
-pub struct WorkflowLifecycleCodec;
-
-impl PyEmitCodec<WorkflowLifecycle> for WorkflowLifecycleCodec {
-    fn decode_request(ob: &Bound<'_, PyAny>) -> PyResult<WorkflowEvent> {
-        let kind: String = get_string(ob, "kind")?;
-        match kind.as_str() {
-            "submitted" => Ok(WorkflowEvent::Submitted {
-                workflow_id: workflow_id(ob, "workflow_id")?,
-            }),
-            "started" => Ok(WorkflowEvent::Started {
-                workflow_id: workflow_id(ob, "workflow_id")?,
-            }),
-            "completed" => Ok(WorkflowEvent::Completed {
-                workflow_id: workflow_id(ob, "workflow_id")?,
-            }),
-            "failed" => Ok(WorkflowEvent::Failed {
-                workflow_id: workflow_id(ob, "workflow_id")?,
-                error: get_string(ob, "error")?,
-            }),
-            "cancelled" => Ok(WorkflowEvent::Cancelled {
-                workflow_id: workflow_id(ob, "workflow_id")?,
-            }),
-            _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "unknown WorkflowEvent kind: {}",
-                kind
-            ))),
-        }
-    }
-}
-
-pub fn bytes_response<'py>(py: Python<'py>, data: impl AsRef<[u8]>) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn bytes_response<'py>(
+    py: Python<'py>,
+    data: impl AsRef<[u8]>,
+) -> PyResult<Bound<'py, PyAny>> {
     use pyo3::types::PyBytes;
     Ok(PyBytes::new(py, data.as_ref()).into_any())
 }
 
-pub fn dict_response<'py>(py: Python<'py>) -> Bound<'py, PyDict> {
-    PyDict::new(py)
-}
-
-// ---------------------------------------------------------------------------
-// Capability 类型 PyO3 自动转换（#[pyclass] 自动派生等效方案）
-// ---------------------------------------------------------------------------
-//
-// 为 Rust 内置 capability 的 Request/Response 类型实现 `FromPyObject` /
-// `IntoPyObject`，使 codec 可以一次性 `extract()` / `into_pyobject()` 完成转换，
-// 避免逐字段重复 getattr/set_item。Python 侧仍使用 dataclass，无需同步修改。
-
-/// 孤儿规则禁止跨 crate 实现 `FromPyObject`——由 codec 的
-/// `decode_request` 直接调用本函数替代 trait 实现。
-fn extract_storereq(ob: &Bound<'_, PyAny>) -> PyResult<StoreReq> {
+/// 孤儿规则禁止跨 crate 实现 `FromPyObject`——PyO3 桥直接调用本函数完成
+/// `StoreReq` 解码。Python 侧仍使用 dataclass，无需同步修改。
+pub(crate) fn extract_storereq(ob: &Bound<'_, PyAny>) -> PyResult<StoreReq> {
     let op: String = get_string(ob, "op")?;
     match op.as_str() {
         "put" => Ok(StoreReq::Put {
@@ -317,6 +160,8 @@ fn get_asyncio<'py>(py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyModul
         return Ok(cached.clone_ref(py).into_bound(py));
     }
     // 首次：import 并缓存。unbind 转为 Py<PyModule>（不持 GIL 生命周期）。
+    // 重复 set 仅首胜、返回 Err 被丢弃无害——并发首次调用时后者取到的是
+    // 同一 asyncio 模块，谁进缓存语义一致。
     let module = py.import("asyncio")?;
     let _ = ASYNCIO_MODULE.set(module.clone().unbind());
     Ok(module)
@@ -361,6 +206,17 @@ where
             gw.send_or_run(move |py| {
                 let loop_obj = loop_ref.bind(py);
                 let fut = fut_ref.bind(py);
+                // 调用方可能已通过 wait_for / cancel 取消等待：此时 Future 已 done，
+                // set_result / set_exception 会在 loop 线程抛 InvalidStateError。
+                // 与 Python 侧 `_set_aio_result` 的守卫保持一致。
+                let fut_done = fut
+                    .getattr("done")
+                    .and_then(|done| done.call0())
+                    .and_then(|value| value.extract::<bool>())
+                    .unwrap_or(false);
+                if fut_done {
+                    return;
+                }
                 let set_result = fut.getattr("set_result").ok();
                 let set_exception = fut.getattr("set_exception").ok();
                 match result {
@@ -437,251 +293,6 @@ pub struct PyTaskCompletion {
     pub attempt: u32,
 }
 
-/// 生成 Rust 内置 capability 的 PyO3 分发函数。
-#[macro_export]
-macro_rules! capability_registry {
-    (
-        perform: { $( $perf_name:literal => $perf_cap:ty => $perf_codec:path ),* $(,)? }
-        emit: { $( $emit_name:literal => $emit_cap:ty => $emit_codec:path ),* $(,)? }
-    ) => {
-        fn dispatch_perform<'py>(
-            py: pyo3::Python<'py>,
-            name: &str,
-            request: &pyo3::Bound<'_, pyo3::PyAny>,
-            inner: std::sync::Arc<actant_core::runtime::capability::CapabilityRuntime>,
-            tokio: &tokio::runtime::Runtime,
-        ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::PyAny>> {
-            match name {
-                $(
-                    $perf_name => {
-                        use $crate::py::types::PyPerformCodec;
-                        let _t = std::time::Instant::now();
-                        let req = <$perf_codec as PyPerformCodec<$perf_cap>>::decode_request(request)?;
-                        // 释放 GIL 期间 block_on：避免 tokio worker pyo3_log 回调死锁。
-                        let resp = py.detach(move || {
-                            tokio.block_on(inner.perform::<$perf_cap>(req))
-                        })
-                            .map_err($crate::py::error::actant_error_to_pyerr)?;
-                        tracing::trace!(cap = $perf_name, ms = _t.elapsed().as_millis() as u64, "dispatch_perform");
-                        <$perf_codec as PyPerformCodec<$perf_cap>>::encode_response(py, resp)
-                    }
-                ),*
-                _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "perform capability {} not supported by Rust runtime",
-                    name
-                ))),
-            }
-        }
-
-        fn dispatch_emit(
-            py: pyo3::Python<'_>,
-            name: &str,
-            request: &pyo3::Bound<'_, pyo3::PyAny>,
-            inner: std::sync::Arc<actant_core::runtime::capability::CapabilityRuntime>,
-            tokio: &tokio::runtime::Runtime,
-        ) -> pyo3::PyResult<()> {
-            match name {
-                $(
-                    $emit_name => {
-                        use $crate::py::types::PyEmitCodec;
-                        let _t = std::time::Instant::now();
-                        let req = <$emit_codec as PyEmitCodec<$emit_cap>>::decode_request(request)?;
-                        // 释放 GIL 期间 block_on：避免 tokio worker pyo3_log 回调死锁。
-                        py.detach(move || {
-                            tokio.block_on(inner.emit::<$emit_cap>(req))
-                        })
-                            .map_err($crate::py::error::actant_error_to_pyerr)?;
-                        tracing::trace!(cap = $emit_name, ms = _t.elapsed().as_millis() as u64, "dispatch_emit");
-                        Ok(())
-                    }
-                ),*
-                _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "emit capability {} not supported by Rust runtime",
-                    name
-                ))),
-            }
-        }
-
-        /// 异步 perform 分发：返回 `asyncio.Future`，不阻塞 Python 主线程。
-        ///
-        /// 与同步 `dispatch_perform` 的差异：同步实现于 Python 主线程上
-        /// `py.detach(|| tokio.block_on(...))` 同步阻塞，无法在 asyncio
-        /// 上下文中并发执行多个 perform。异步版本将 Rust Future 通过
-        /// `future_into_py_iter` 转为 `asyncio.Future`，在 tokio runtime
-        /// 上异步执行 `inner.perform().await`，结果通过 GIL 线程回调到
-        /// asyncio loop。
-        fn dispatch_perform_async<'py>(
-            py: pyo3::Python<'py>,
-            name: &str,
-            request: &pyo3::Bound<'_, pyo3::PyAny>,
-            inner: std::sync::Arc<actant_core::runtime::capability::CapabilityRuntime>,
-            tokio_handle: tokio::runtime::Handle,
-            gil_thread: &$crate::py::gil_thread::GilThread,
-        ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::PyAny>> {
-            match name {
-                $(
-                    $perf_name => {
-                        use $crate::py::types::{PyPerformCodec, future_into_py_iter, FutureResultToPy};
-                        // 持 GIL 解码 Python 请求 → Rust 类型。
-                        let req = <$perf_codec as PyPerformCodec<$perf_cap>>::decode_request(request)?;
-                        // future_into_py_iter 创建 asyncio.Future 并在 tokio 上 spawn
-                        // 异步任务。Python 侧 await 此 Future 时不阻塞主线程。
-                        future_into_py_iter(
-                            py,
-                            tokio_handle,
-                            gil_thread,
-                            async move {
-                                let _t = std::time::Instant::now();
-                                match inner.perform::<$perf_cap>(req).await {
-                                    Ok(resp) => {
-                                        let ms = _t.elapsed().as_millis() as u64;
-                                        tracing::trace!(cap = $perf_name, ms, "dispatch_perform_async");
-                                        // 在 tokio 线程上获取 GIL 编码响应为 Python 对象。
-                                        // Python::attach 会获取 GIL，不影响 asyncio loop。
-                                        pyo3::Python::attach(|py| {
-                                            match <$perf_codec as PyPerformCodec<$perf_cap>>::encode_response(py, resp) {
-                                                Ok(v) => FutureResultToPy::Value(v.unbind()),
-                                                Err(e) => FutureResultToPy::Err(e),
-                                            }
-                                        })
-                                    }
-                                    Err(e) => FutureResultToPy::Err(
-                                        $crate::py::error::actant_error_to_pyerr(e)
-                                    ),
-                                }
-                            },
-                        )
-                    }
-                ),*
-                _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "perform_async capability {} not supported by Rust runtime",
-                    name
-                ))),
-            }
-        }
-
-        /// 批量 perform 异步分发：接收 `(name, request)` 列表，返回单个
-        /// `asyncio.Future`，resolve 为结果列表（顺序与输入一致）。
-        ///
-        /// # 设计
-        ///
-        /// 所有 perform 在 tokio 上 `join_all` 并发执行——N 个独立 effect
-        /// 的总延迟近似于最慢的一个，而非 N × 单次延迟。这对 Python 侧
-        /// 批量提交 effect（如循环 perform Store.put）尤为关键：
-        /// - 单次 perform：Python→Rust 边界 + tokio block_on + 编解码 ≈ 10-50µs
-        /// - 批量 perform：1 次边界穿越 + N 个 tokio task 并发 + 1 次编解码
-        ///
-        /// # 错误处理
-        ///
-        /// 单个 perform 失败不影响其他——失败项在结果列表中对应位置为
-        /// `Exception` 实例（而非抛出中断整个批量）。调用方可在 Python 侧
-        /// 检查每项类型决定重试策略。
-        fn dispatch_perform_batch_async<'py>(
-            py: pyo3::Python<'py>,
-            items: &pyo3::Bound<'py, pyo3::types::PyList>,
-            inner: std::sync::Arc<actant_core::runtime::capability::CapabilityRuntime>,
-            tokio_handle: tokio::runtime::Handle,
-            gil_thread: &$crate::py::gil_thread::GilThread,
-        ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::PyAny>> {
-            use std::future::Future;
-            use std::pin::Pin;
-
-            // 类型擦除的 perform future——不同 capability 的 Cap 类型不同，
-            // 用 Pin<Box<dyn Future>> 擦除 Cap 类型以统一收集。
-            type ErasedPerformFut = Pin<Box<dyn Future<Output = $crate::py::types::FutureResultToPy> + Send>>;
-
-            let mut futures: Vec<ErasedPerformFut> = Vec::with_capacity(items.len());
-
-            // 持 GIL 解码所有请求，构造 future。解码失败立即返回错误，
-            // 不提交任何 perform（批量语义为「全有或全无」的提交阶段）。
-            for item in items.iter() {
-                let pair: pyo3::Bound<'_, pyo3::types::PyTuple> = item
-                    .extract()
-                    .map_err(|_| {
-                        pyo3::exceptions::PyTypeError::new_err(
-                            "perform_batch_async: each item must be a (name, request) tuple",
-                        )
-                    })?;
-                if pair.len() != 2 {
-                    return Err(pyo3::exceptions::PyTypeError::new_err(
-                        "perform_batch_async: each tuple must have exactly 2 elements (name, request)",
-                    ));
-                }
-                let name_obj = pair.get_item(0)?;
-                let name: &str = name_obj.extract()?;
-                let request = pair.get_item(1)?;
-
-                match name {
-                    $(
-                        $perf_name => {
-                            use $crate::py::types::PyPerformCodec;
-                            let req = <$perf_codec as PyPerformCodec<$perf_cap>>::decode_request(&request)?;
-                            let inner_clone = inner.clone();
-                            let fut: ErasedPerformFut = Box::pin(async move {
-                                let _t = std::time::Instant::now();
-                                match inner_clone.perform::<$perf_cap>(req).await {
-                                    Ok(resp) => {
-                                        let ms = _t.elapsed().as_millis() as u64;
-                                        tracing::trace!(cap = $perf_name, ms, "dispatch_perform_batch_async item");
-                                        pyo3::Python::attach(|py| {
-                                            match <$perf_codec as PyPerformCodec<$perf_cap>>::encode_response(py, resp) {
-                                                Ok(v) => $crate::py::types::FutureResultToPy::Value(v.unbind()),
-                                                Err(e) => $crate::py::types::FutureResultToPy::Err(e),
-                                            }
-                                        })
-                                    }
-                                    Err(e) => $crate::py::types::FutureResultToPy::Err(
-                                        $crate::py::error::actant_error_to_pyerr(e)
-                                    ),
-                                }
-                            });
-                            futures.push(fut);
-                        }
-                    ),*
-                    _ => {
-                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                            "perform_batch_async: capability '{}' not supported by Rust runtime",
-                            name
-                        )));
-                    }
-                }
-            }
-
-            // join_all 并发执行，收集结果（顺序与输入一致）。
-            let batch_fut = async move {
-                let results: Vec<$crate::py::types::FutureResultToPy> =
-                    futures::future::join_all(futures).await;
-                pyo3::Python::attach(|py| {
-                    let list = pyo3::types::PyList::empty(py);
-                    for result in results {
-                        match result {
-                            $crate::py::types::FutureResultToPy::Value(v) => {
-                                if let Err(e) = list.append(v.bind(py)) {
-                                    return $crate::py::types::FutureResultToPy::Err(e);
-                                }
-                            }
-                            $crate::py::types::FutureResultToPy::Err(e) => {
-                                let exc = e.value(py).clone();
-                                if let Err(e2) = list.append(&exc) {
-                                    return $crate::py::types::FutureResultToPy::Err(e2);
-                                }
-                            }
-                        }
-                    }
-                    $crate::py::types::FutureResultToPy::Value(list.into_any().unbind())
-                })
-            };
-
-            $crate::py::types::future_into_py_iter(
-                py,
-                tokio_handle,
-                gil_thread,
-                batch_fut,
-            )
-        }
-    };
-}
-
 /// 本地存储容量快照（PyO3 视图，对应 Rust `StorageStats`）。
 ///
 /// 由 `_RuntimeCore.storage_stats()` 返回，供运维监控与容量规划使用。
@@ -750,8 +361,10 @@ impl From<StorageStats> for PyStoreStats {
 
 /// 在 Python 模块上注册 `types.rs` 中所有 PyO3 类型。
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyAsyncAwaitable>()?;
     m.add_class::<PyStoreStats>()?;
     m.add_class::<PyTaskCompletion>()?;
+    // `.pyi` 声明了本类：无 asyncio loop 时异步方法返回该回退对象，
+    // 用户可对其 isinstance 判断，必须真实注册。
+    m.add_class::<PyAsyncAwaitable>()?;
     Ok(())
 }

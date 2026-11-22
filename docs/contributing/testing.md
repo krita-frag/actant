@@ -16,13 +16,17 @@ tests/
 ## 命令
 
 ```bash
-uv run pytest tests/python/ -v
-uv run pytest tests/python/ -n 4 -v
+uv run pytest tests/python/unit tests/python/integration -n 4
+uv run pytest tests/python/e2e -q
 uv run pytest tests/python/unit/test_flow.py -v
 
 cargo test --workspace
 cargo test -p actant-core -p actant-common --no-default-features
 ```
+
+e2e 不与其他测试共用 xdist worker：每个 e2e 模块会启动多个真实 iroh 节点并绑定
+端口，和其余 worker 并发时会产生 CPU/端口竞争，导致 takeover 超时等不稳定结果。
+CI 因此分两步执行，覆盖率用 `--cov-append` 合并后再做阈值门禁。
 
 `--workspace` 不能省略：本仓库 `workspace_default_members` 只有根包，而根包仅 2 个
 `#[test]`，裸 `cargo test` 不会执行 `crates/actant-core` 的单元测试。
@@ -75,7 +79,8 @@ fabric.clear()
 
 测试会在 session 启动时比较已加载原生扩展与 Rust 构建输入（`Cargo.toml`、
 `src/**/*.rs`、`crates/*/src/**/*.rs`）的 mtime。任一输入比 `.so` 新时直接
-失败并提示先运行 `uv run maturin develop`，避免测试跑在过期实现上。确需跳过
+失败并提示先运行 `uv run maturin develop --features test-support`，避免测试跑在过期实现上。测试台的故障注入钩子
+（`actant.testkit`）只在 `test-support` feature 下编入。确需跳过
 （仅排查场景）可设置 `ACTANT_SKIP_BUILD_CHECK=1`。
 
 改动 Rust 后必须先重建扩展，再运行 Python 测试。
@@ -92,8 +97,9 @@ uv run mkdocs build --strict                                 # 死链与构建�
 ```
 
 改动 Rust 热路径（路由、调度、任务分发、传输、事件日志、上下文）后跑
-`tests/python/unit/test_hot_path_guard.py`：它静态扫描这些文件，禁止出现
-capability 三动词调用与 GIL 附加。新增热路径文件要同步登记该测试的
+`tests/python/unit/test_hot_path_guard.py`：它静态扫描这些文件，禁止运行期
+capability 动态分派（注册表 / 编解码 / Actor 往返形态）与 GIL 附加。新增热路径
+文件要同步登记该测试的
 `_HOT_PATH_FILES`。
 
 改动 `actant/actant.pyi`、配置类字段或 CLI 后，先重新生成参考页：

@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import time
 
 import pytest
@@ -42,6 +44,30 @@ def _chain_flow(round_no: int) -> int:
     if round_no == 0:
         continue_as_new(1)
     return 100 + round_no
+
+
+_LARGE_FLOW_RESULT = b"x" * (9 * 1024 * 1024)
+
+
+@flow(name="rp-large-result-flow")
+def _large_result_flow() -> bytes:
+    _echo.submit(1).result()
+    return _LARGE_FLOW_RESULT
+
+
+@flow(name="rp-failed-large-sync", failure_strategy="continue")
+def _failed_large_sync() -> bytes:
+    """函数体吞掉任务失败后正常返回；工作流终态是 Failed。"""
+    with contextlib.suppress(Exception):
+        _boom.submit().result()
+    return _LARGE_FLOW_RESULT
+
+
+@flow(name="rp-failed-large-async", failure_strategy="continue")
+async def _failed_large_async(ctx) -> bytes:  # type: ignore[no-untyped-def]
+    with contextlib.suppress(Exception):
+        await ctx.submit(_boom)
+    return _LARGE_FLOW_RESULT
 
 
 class _Events:
@@ -172,6 +198,44 @@ class TestWorkflowResultPersistence:
         rt2 = Runtime(name="rp-chain-b", data_dir=data_dir)
         with rt2:
             assert rt2.get_workflow_result(first_id) == 101
+
+
+class TestLargeFlowResult:
+    def test_large_result_is_persisted_before_completed_event(self, tmp_path) -> None:
+        """大返回值异步落盘必须在 completed 事件前完成。"""
+        data_dir = str(tmp_path / "data")
+        seen: list[bytes] = []
+        rt = Runtime(name="rp-large-result", data_dir=data_dir)
+
+        def _on_event(event) -> None:  # type: ignore[no-untyped-def]
+            if event.kind == "completed":
+                seen.append(rt.get_workflow_result(event.workflow_id))
+
+        rt.layer("WorkflowLifecycle", "emit").chain(_on_event)
+        with rt, use_runtime(rt):
+            assert _large_result_flow() == _LARGE_FLOW_RESULT
+
+        assert seen == [_LARGE_FLOW_RESULT]
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_failed_workflow_never_persists_large_result(
+        self, tmp_path, is_async: bool
+    ) -> None:
+        """终态 Failed 的工作流没有返回值；大结果不得绕过该契约抢先落盘。"""
+        data_dir = str(tmp_path / "data")
+        events = _Events()
+        rt = Runtime(name="rp-failed-large", data_dir=data_dir)
+        rt.layer("WorkflowLifecycle", "emit").chain(events)
+        with rt, use_runtime(rt):
+            if is_async:
+                assert asyncio.run(_failed_large_async()) == _LARGE_FLOW_RESULT
+            else:
+                assert _failed_large_sync() == _LARGE_FLOW_RESULT
+            workflow_id = events.await_workflow_id()
+            state = rt.get_workflow_state(workflow_id)
+            assert state is not None and state["state"] == "Failed"
+            with pytest.raises(NotFoundError):
+                rt.get_workflow_result(workflow_id)
 
 
 class TestBatchedPersistence:

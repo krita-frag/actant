@@ -114,10 +114,6 @@ impl MockScheduler {
             closed: AtomicBool::new(false),
         }
     }
-
-    fn take_enqueued(&self) -> Vec<TaskDefinition> {
-        std::mem::take(&mut *self.enqueued.lock().unwrap())
-    }
 }
 
 #[async_trait::async_trait]
@@ -142,26 +138,23 @@ impl Scheduler for MockScheduler {
         Ok(())
     }
 
-    async fn dequeue(&self) -> Option<TaskDefinition> {
-        self.enqueued.lock().unwrap().pop()
+    async fn try_dequeue(&self) -> crate::common::Result<Option<TaskDefinition>> {
+        let mut guard = self.enqueued.lock().unwrap();
+        Ok(if guard.is_empty() {
+            None
+        } else {
+            Some(guard.remove(0))
+        })
     }
 
-    async fn try_dequeue(&self) -> Option<TaskDefinition> {
-        self.dequeue().await
-    }
-
-    async fn dequeue_batch(&self, limit: usize) -> Vec<TaskDefinition> {
+    async fn dequeue_batch(&self, limit: usize) -> crate::common::Result<Vec<TaskDefinition>> {
         let mut guard = self.enqueued.lock().unwrap();
         let count = guard.len().min(limit);
-        guard.drain(..count).collect()
+        Ok(guard.drain(..count).collect())
     }
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
     }
 
     async fn remove_workflow_tasks(&self, _workflow_id: &crate::common::WorkflowId) -> usize {
@@ -199,6 +192,7 @@ fn make_router(
     actor_system: Option<Arc<ActorSystem>>,
 ) -> NetworkEventRouter {
     NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network,
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -237,32 +231,6 @@ fn make_task(name: &str) -> TaskDefinition {
 // ───────────────────────── Tests ─────────────────────────
 
 #[tokio::test]
-async fn handle_task_topic_enqueues_task() {
-    let transport = Arc::new(MockTransport::new("node-A", "peer-A"));
-    let mock_scheduler = Arc::new(MockScheduler::new());
-    let scheduler: Arc<dyn Scheduler> = mock_scheduler.clone();
-    let router = make_router(transport.clone(), scheduler, None);
-
-    let task = make_task("t1");
-    let envelope =
-        WireEnvelope::wrap(WireMessage::TaskDispatch(task.clone())).expect("wire envelope wrap");
-    let payload = postcard::to_allocvec(&envelope).unwrap();
-
-    router
-        .handle(NetworkEvent::Message(NetworkMessage {
-            topic: Topic::task(&NodeId::from("node-A".to_string()))
-                .as_str()
-                .to_string(),
-            data: payload,
-        }))
-        .await;
-
-    let enqueued = mock_scheduler.take_enqueued();
-    assert_eq!(enqueued.len(), 1);
-    assert_eq!(enqueued[0].name, "t1");
-}
-
-#[tokio::test]
 async fn handle_direct_dispatch_task_sends_ack() {
     let transport = Arc::new(MockTransport::new("node-A", "peer-A"));
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
@@ -294,6 +262,7 @@ async fn handle_direct_task_result_without_actor_publishes_event() {
     let (result_feed, result_rx) = crate::runtime::events::TaskResultFeed::new();
     let mut rx = result_rx;
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap,
         result_feed,
@@ -332,6 +301,94 @@ async fn handle_direct_task_result_without_actor_publishes_event() {
     ));
 }
 
+/// 结果方向完整性回归（S1）：配置签名密钥的 origin 侧——
+/// - 带有效 MAC 的 Completed 载荷：验签剥 MAC 后原字节投递；
+/// - 未签名的裸载荷：不进 Python 反序列化，按 Failed 结算。
+#[tokio::test]
+async fn handle_task_result_completed_verifies_mac_when_key_configured() {
+    let key = b"cluster-secret".to_vec();
+    let transport = Arc::new(MockTransport::new("node-A", "peer-A"));
+    let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
+    let tap = crate::runtime::events::EventTap::new();
+    let (result_feed, result_rx) = crate::runtime::events::TaskResultFeed::new();
+    let mut rx = result_rx;
+    let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: key.clone(),
+        network: transport,
+        tap,
+        result_feed,
+        scheduler,
+        actor_system: None,
+        workflow_actor_id: None,
+        dag_gossip_actor_id: None,
+        failover: None,
+        cancel_flags: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        cancelled_tasks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+    });
+
+    let channel = DirectResponseChannel::test_stub();
+    // 有效签名帧。
+    let signed = crate::common::payload::sign(&key, vec![7, 8, 9]);
+    router
+        .handle(NetworkEvent::DirectRequest {
+            peer_id: "peer-B".to_string(),
+            request: Box::new(DirectRequest::TaskResult {
+                workflow_id: WorkflowId::from("wf-mac".to_string()),
+                task_id: TaskId::from("t-ok".to_string()),
+                task_name: "tn".to_string(),
+                outcome: WireTaskOutcome::Completed(signed),
+                worker_node: NodeId::from("node-B".to_string()),
+                attempt: 0,
+            }),
+            channel,
+        })
+        .await;
+
+    let event = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+        .await
+        .expect("signed event should be published")
+        .expect("event bus should not be closed");
+    match event {
+        TaskLifecycleEvent::TaskCompleted(TaskCompletion::Completed { result, .. }) => {
+            assert_eq!(
+                result,
+                vec![7, 8, 9],
+                "MAC header must be stripped on delivery"
+            );
+        }
+        other => panic!("expected completed with verified payload, got {other:?}"),
+    }
+
+    // 未签名裸帧：按 Failed 结算，载荷绝不投递。
+    router
+        .handle(NetworkEvent::DirectRequest {
+            peer_id: "peer-B".to_string(),
+            request: Box::new(DirectRequest::TaskResult {
+                workflow_id: WorkflowId::from("wf-mac".to_string()),
+                task_id: TaskId::from("t-bad".to_string()),
+                task_name: "tn".to_string(),
+                outcome: WireTaskOutcome::Completed(vec![1, 2, 3]),
+                worker_node: NodeId::from("node-B".to_string()),
+                attempt: 0,
+            }),
+            channel: DirectResponseChannel::test_stub(),
+        })
+        .await;
+
+    let event = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+        .await
+        .expect("unsigned event should settle as failed")
+        .expect("event bus should not be closed");
+    assert!(
+        matches!(
+            event,
+            TaskLifecycleEvent::TaskFailed(TaskCompletion::Failed { ref error, .. })
+                if error.contains("result MAC verification failed")
+        ),
+        "unsigned result must settle as MAC-failure, got {event:?}"
+    );
+}
+
 #[tokio::test]
 async fn handle_peer_connected_publishes_event() {
     let transport = Arc::new(MockTransport::new("node-A", "peer-A"));
@@ -340,6 +397,7 @@ async fn handle_peer_connected_publishes_event() {
     let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
     let mut rx = tap.subscribe();
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap,
         result_feed,
@@ -366,19 +424,22 @@ async fn handle_peer_connected_publishes_event() {
 }
 
 #[tokio::test]
-async fn handle_cancel_broadcast_sets_cancel_flag_and_registry() {
+async fn handle_cancel_broadcast_sets_running_flag_only() {
     let transport = Arc::new(MockTransport::new("node-A", "peer-A"));
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let tap = crate::runtime::events::EventTap::new();
     let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
     let cancel_flags: Arc<parking_lot::Mutex<HashMap<String, CancelFlag>>> =
         Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    let flag = Arc::new(AtomicBool::new(false));
+    let flag = crate::runtime::dispatcher::new_cancel_flag();
     cancel_flags
         .lock()
         .insert("t-cancel".to_string(), flag.clone());
+    let cancelled_tasks: Arc<parking_lot::Mutex<HashMap<String, std::time::Instant>>> =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap,
         result_feed,
@@ -388,7 +449,7 @@ async fn handle_cancel_broadcast_sets_cancel_flag_and_registry() {
         dag_gossip_actor_id: None,
         failover: None,
         cancel_flags,
-        cancelled_tasks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        cancelled_tasks: cancelled_tasks.clone(),
     });
 
     let broadcast = crate::common::wire::CancelBroadcast {
@@ -408,7 +469,56 @@ async fn handle_cancel_broadcast_sets_cancel_flag_and_registry() {
         }))
         .await;
 
-    assert!(flag.load(Ordering::Acquire));
+    assert!(flag.is_cancelled());
+    assert!(
+        !cancelled_tasks.lock().contains_key("t-cancel"),
+        "运行中的任务只置 flag；登记「派发前取消」条目会让 pending gauge 与实际不符"
+    );
+}
+
+/// 无运行中 flag（任务仍在队列）时必须登记「派发前取消」条目，供派发前短路。
+#[tokio::test]
+async fn handle_cancel_broadcast_registers_queued_task() {
+    let transport = Arc::new(MockTransport::new("node-A", "peer-A"));
+    let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
+    let cancelled_tasks: Arc<parking_lot::Mutex<HashMap<String, std::time::Instant>>> =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
+
+    let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
+        network: transport,
+        tap: crate::runtime::events::EventTap::new(),
+        result_feed: crate::runtime::events::TaskResultFeed::new().0,
+        scheduler,
+        actor_system: None,
+        workflow_actor_id: None,
+        dag_gossip_actor_id: None,
+        failover: None,
+        cancel_flags: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        cancelled_tasks: cancelled_tasks.clone(),
+    });
+
+    let broadcast = crate::common::wire::CancelBroadcast {
+        task_id: TaskId::from("t-queued".to_string()),
+        workflow_id: WorkflowId::from("wf-1".to_string()),
+    };
+    let envelope = crate::common::wire::WireEnvelope::wrap(
+        crate::common::wire::WireMessage::CancelBroadcast(broadcast),
+    )
+    .unwrap();
+    let payload = postcard::to_allocvec(&envelope).unwrap();
+
+    router
+        .handle(NetworkEvent::Message(NetworkMessage {
+            topic: "actant:cancel".to_string(),
+            data: payload,
+        }))
+        .await;
+
+    assert!(
+        cancelled_tasks.lock().contains_key("t-queued"),
+        "排队中的任务必须登记，才能被派发前短路"
+    );
 }
 
 #[tokio::test]
@@ -423,6 +533,7 @@ async fn handle_workflow_state_request_routes_to_dag_gossip_actor() {
         .unwrap();
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -464,6 +575,7 @@ async fn handle_direct_task_result_routes_to_workflow_actor() {
         .unwrap();
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport.clone(),
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -508,6 +620,7 @@ async fn handle_peer_disconnected_publishes_event() {
     let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
     let mut rx = tap.subscribe();
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap,
         result_feed,
@@ -539,14 +652,17 @@ async fn handle_heartbeat_topic_dispatches_to_failover_manager() {
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let node_id = NodeId::from("node-A".to_string());
     let actor_system = Arc::new(ActorSystem::new());
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         node_id.clone(),
         transport.clone(),
         actor_system,
         ActorId::workflow(&node_id),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -560,6 +676,7 @@ async fn handle_heartbeat_topic_dispatches_to_failover_manager() {
     });
 
     let hb = crate::common::NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: std::collections::BTreeMap::new(),
         platform: None,
@@ -598,14 +715,17 @@ async fn handle_failover_topic_dispatches_claim_to_failover_manager() {
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let node_id = NodeId::from("node-A".to_string());
     let actor_system = Arc::new(ActorSystem::new());
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         node_id.clone(),
         transport.clone(),
         actor_system,
         ActorId::workflow(&node_id),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -623,8 +743,13 @@ async fn handle_failover_topic_dispatches_claim_to_failover_manager() {
         workflow_id: WorkflowId::from("wf-1".to_string()),
         timestamp_ms: crate::common::epoch_millis(),
     };
-    let envelope =
-        WireEnvelope::wrap(WireMessage::OrchestratorClaim(claim)).expect("wire envelope wrap");
+    let envelope = WireEnvelope::wrap(WireMessage::SignedOrchestratorClaim(
+        crate::common::SignedOrchestratorClaim {
+            claim,
+            signature: vec![],
+        },
+    ))
+    .expect("wire envelope wrap");
     let payload = postcard::to_allocvec(&envelope).unwrap();
 
     router
@@ -686,6 +811,7 @@ async fn handle_heads_topic_dispatches_exchange_to_dag_gossip_actor() {
         .unwrap();
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -735,6 +861,7 @@ async fn handle_task_result_failed_publishes_event() {
     let (result_feed, result_rx) = crate::runtime::events::TaskResultFeed::new();
     let mut rx = result_rx;
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap,
         result_feed,
@@ -778,6 +905,7 @@ async fn handle_task_result_cancelled_publishes_event() {
     let (result_feed, result_rx) = crate::runtime::events::TaskResultFeed::new();
     let mut rx = result_rx;
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap,
         result_feed,
@@ -822,6 +950,7 @@ async fn handle_direct_request_ping_responds_pong() {
     let transport = Arc::new(MockTransport::new("node-A", "peer-A"));
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport.clone(),
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,

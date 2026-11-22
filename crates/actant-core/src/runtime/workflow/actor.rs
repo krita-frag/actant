@@ -6,27 +6,26 @@
 //!
 //! Actor 状态分布：
 //! - `WorkflowActor` 独占持有 `Orchestrator`；
-//! - `SchedulerActor` 直接持有 FIFO / Priority 队列状态；
-//! - `FailoverActor` 与 `DagGossipActor` 均通过 `ActorSystem` 向 `WorkflowActor`
-//!   发送消息，不直接持有 `Orchestrator`。
+//! - `DagGossipActor` 通过 `ActorSystem` 向 `WorkflowActor` 发送消息，
+//!   不直接持有 `Orchestrator`；`FailoverManager` 由后台循环直驱，
+//!   不经 Actor 消息面。
 //!
 //! 外部代码通过 `Runtime::actor_system()` + `Runtime::workflow_actor_id()`
-//! 或 `ActorScheduler` 客户端与这些 Actor 交互。
-
-use std::sync::Arc;
+//! 与这些 Actor 交互。
+//!
+//! 任务队列不在此列：它是进程内共享的 `TaskQueue`（见
+//! [`crate::runtime::workflow::scheduler`]），不经 Actor 消息协议。
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    ActantError, ActorMessage, ActorMessageResult, OrchestratorClaim, Result, TaskDefinition,
-    TaskId, WorkflowId, WorkflowInvocation,
+    ActantError, ActorMessage, ActorMessageResult, Result, TaskDefinition, TaskId, WorkflowId,
+    WorkflowInvocation,
 };
 use crate::runtime::actor::Actor;
 use crate::runtime::workflow::messaging::{decode, encode, ok_result, payload_result};
-use crate::runtime::workflow::{
-    Dag, DagGossip, DagNode, FailoverManager, Orchestrator, WaitCondition,
-};
+use crate::runtime::workflow::{Dag, DagGossip, DagNode, Orchestrator, WaitCondition};
 
 /// 可序列化的任务完成响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,25 +50,11 @@ enum TaskResultIngest {
     /// 忽略的迟到重复失败：不得发布终态、不得结算句柄（结果回灌是
     /// at-least-once，重复失败是常态——与终局的区分见 `FailureOutcome`）。
     Ignored,
-    /// 完成 / 取消已入账，或迟到结果被 fencing / 淘汰守卫丢弃：无动作。
+    /// 完成 / 取消已入账，或迟到结果被淘汰守卫丢弃：无动作。
     Settled,
-}
-
-/// `ON_TASK_RESULT` 消息的响应裁决（跨 actor 消息边界，postcard 编码）。
-///
-/// 结果回灌是 at-least-once：迟到重复失败（重试在途 / 已终态）必须与
-/// 终局失败可区分，否则重复投递会把提交方句柄在重试在途时错误置为失败
-/// （甚至已 Completed 之后被翻转）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum TaskResultVerdict {
-    /// 结果已入账且无需发布动作：完成 / 取消已结算，或迟到结果被丢弃。
-    Settled,
-    /// orchestrator 已裁决重试：调用方按 `delay_ms` 延迟入队重派发定义。
-    Retry(Box<TaskDefinition>, u64),
-    /// 终局失败：调用方应向提交方发布失败终态。
-    FinalFailure,
-    /// 忽略的迟到重复失败：不得发布终态（重投仍可能到达）。
-    Ignored,
+    /// 结果所属派发代数已被放弃（fencing 拒绝）：不推进状态，但新一代结果
+    /// 仍在途，调用方必须保持提交方句柄等待。
+    Superseded,
 }
 
 /// 任务终态结果载荷：[`WorkflowActor::on_task_result`] 唯一入口的 `outcome` 参数。
@@ -113,8 +98,12 @@ pub mod workflow_methods {
     /// 任务被本地 Worker 接受执行（派发事件，Worker fire-and-forget 上报）。
     pub const TASK_DISPATCHED: &str = "task_dispatched";
     pub const GET_STATE: &str = "get_state";
+    /// 工作流是否仍是 gossip 恢复期的 `Loading` 占位符。
+    pub const IS_PLACEHOLDER: &str = "is_placeholder";
     /// 状态摘要（暴露面）：只含 state/error/计数，不搬任务结果字节。
     pub const GET_STATE_SUMMARY: &str = "get_state_summary";
+    /// 全部活跃工作流的状态摘要（heads 交换用，单次往返）。
+    pub const LIST_STATE_SUMMARIES: &str = "list_state_summaries";
     /// DAG 结构快照（暴露面）：不含 payload，见 [`DagSnapshot`]。
     pub const GET_DAG: &str = "get_dag";
     /// 事件历史读取（审计出口）。
@@ -164,7 +153,7 @@ impl WorkflowActor {
     /// 任务结果回灌唯一入口。
     ///
     /// 两条路径（本地完成通道 / 远端 TaskResult 直连）全部收敛于此：
-    /// attempt fencing、失败语义（FailureScope）决策、终态推进均在此处
+    /// attempt fencing、失败语义（`FailureStrategy`）决策、终态推进均在此处
     /// 统一定夺，调用方不再各自决定。gossip 不复制任务结果——它只传工作流
     /// 快照，结果唯一权威来源是执行方的这次回灌。
     ///
@@ -179,15 +168,12 @@ impl WorkflowActor {
     ///
     /// - **失败语义统一裁决**：失败先经 `Orchestrator::handle_task_failure`
     ///   做重试裁决（节点 RetryPolicy 有余量 → 重置任务并返回重派发
-    ///   定义）；余量耗尽才按工作流级失败语义处理（内部固定
-    ///   `FailureScope::WorkflowLevel`），最终效果由 `failure_strategy` 决定：
+    ///   定义）；余量耗尽才按工作流级失败语义处理（`FailureStrategy`），
+    ///   最终效果由 `failure_strategy` 决定：
     ///   FailFast → 首个任务失败即工作流 Failed；Continue → 任务标 Failed，
     ///   待全部任务终态且有失败时工作流 Failed。理由：到达 orchestrator 的
     ///   失败已是重试耗尽后的最终结果（flow 任务的 worker 层重试已在派发侧
-    ///   剥离，核心不存在其他消费 TaskOnly 状态的重试路径）。
-    ///   因此本入口一律传 `FailureScope::WorkflowLevel`；`TaskOnly`
-    ///   （仅标记任务失败、工作流保持非终态）只由直接调用 `fail_task` 的调用方
-    ///   选择，编排内部不构造它。
+    ///   剥离，核心不存在绕过工作流失败语义的重试路径）。
     ///
     /// - `source` 仅用于日志与指标，不影响状态语义。
     ///
@@ -210,12 +196,13 @@ impl WorkflowActor {
             attempt = ?attempt,
             "task result ingested via unified on_task_result entry"
         );
-        // attempt fencing 唯一决策点：过期代数的结果在此丢弃。
+        // attempt fencing 唯一决策点：过期代数的结果在此丢弃。与「已入账」
+        // 区分开——新一代结果仍在途，调用方不得结算句柄。
         if !self
             .orchestrator
             .result_attempt_accepted(workflow_id, task_id, attempt)
         {
-            return Ok(TaskResultIngest::Settled);
+            return Ok(TaskResultIngest::Superseded);
         }
         // 迟到结果守卫：工作流已按 retention 淘汰（slot 消失、终态摘要仍在）
         // 时，结果属于已终结的历史——orchestrator 对缺失 slot 一律返回
@@ -237,6 +224,9 @@ impl WorkflowActor {
         }
         match outcome {
             TaskResultOutcome::Completed(result) => {
+                // 结果从此处进入编排：转成 `Arc` 后由任务状态与 journal 事件
+                // 共享，避免大结果在完成路径上被复制。
+                let result = std::sync::Arc::new(result);
                 let (ready, workflow_terminal) = self
                     .orchestrator
                     .on_task_completed(workflow_id, task_id, result, Some(attempt))
@@ -260,6 +250,14 @@ impl WorkflowActor {
                     }
                     crate::runtime::workflow::FailureOutcome::Ignored => {
                         Ok(TaskResultIngest::Ignored)
+                    }
+                    crate::runtime::workflow::FailureOutcome::Settled => {
+                        Ok(TaskResultIngest::Settled)
+                    }
+                    // handle_task_failure 永不返回 Superseded（仅入口 fencing
+                    // 产生）；保持映射完整，避免新增裁决变体时静默漏处理。
+                    crate::runtime::workflow::FailureOutcome::Superseded => {
+                        Ok(TaskResultIngest::Superseded)
                     }
                 }
             }
@@ -357,6 +355,16 @@ impl Actor for WorkflowActor {
                 Ok(ok_result(msg_id))
             }
             workflow_methods::COMPLETE_TASK => {
+                // 提交侧已对大结果引用化；此处兜底拦截未引用化的超大载荷（如
+                // blob store 不可用时），给出可操作错误而非裸解码失败。
+                if msg.payload.len() > crate::common::serialization::MAX_DECODE_SIZE {
+                    return Err(ActantError::Serialization(format!(
+                        "COMPLETE_TASK payload ({} bytes) exceeds the {} byte actor-message \
+                         limit; results larger than this must be sent as blob Refs",
+                        msg.payload.len(),
+                        crate::common::serialization::MAX_DECODE_SIZE
+                    )));
+                }
                 let (workflow_id, task_id, result, attempt): (WorkflowId, TaskId, Vec<u8>, u32) =
                     decode(&msg.payload)?;
                 // 本地完成通道：经唯一入口回灌。fencing 拒绝或非完成结果时
@@ -409,20 +417,25 @@ impl Actor for WorkflowActor {
                     ResultSource,
                 ) = decode(&msg.payload)?;
                 // 三态裁决随响应返回：Retry 由调用方入队调度器（gossip 路径
-                // 忽略——重复失败已在直连/本地路径裁决）；FinalFailure 触发
-                // 终态发布；Ignored / Settled 无发布动作（迟到重复失败不得
-                // 被当作终局——结果回灌是 at-least-once）。
+                // 忽略——重复失败已在直连/本地路径裁决）；Final 触发终态发布；
+                // Ignored / Settled 无发布动作（迟到重复失败不得被当作终局——
+                // 结果回灌是 at-least-once）。线上格式直接复用 `FailureOutcome`。
                 let verdict = match self
                     .on_task_result(&workflow_id, &task_id, outcome, attempt, source)
                     .await?
                 {
                     TaskResultIngest::Retry(task, delay_ms) => {
-                        TaskResultVerdict::Retry(task, delay_ms)
+                        crate::runtime::workflow::FailureOutcome::Retry(task, delay_ms)
                     }
-                    TaskResultIngest::FinalFailure => TaskResultVerdict::FinalFailure,
-                    TaskResultIngest::Ignored => TaskResultVerdict::Ignored,
+                    TaskResultIngest::FinalFailure => {
+                        crate::runtime::workflow::FailureOutcome::Final
+                    }
+                    TaskResultIngest::Ignored => crate::runtime::workflow::FailureOutcome::Ignored,
+                    TaskResultIngest::Superseded => {
+                        crate::runtime::workflow::FailureOutcome::Superseded
+                    }
                     TaskResultIngest::Completed(_) | TaskResultIngest::Settled => {
-                        TaskResultVerdict::Settled
+                        crate::runtime::workflow::FailureOutcome::Settled
                     }
                 };
                 Ok(payload_result(msg_id, encode(&verdict)?))
@@ -442,12 +455,42 @@ impl Actor for WorkflowActor {
             workflow_methods::GET_STATE => {
                 let workflow_id: WorkflowId = decode(&msg.payload)?;
                 let state = self.orchestrator.get_state(&workflow_id);
-                Ok(payload_result(msg_id, encode(&state)?))
+                // 响应载荷经 actor 消息通道的 4MiB 解码上限：总结果超限时提前
+                // 拒绝并给出可操作指引，而不是让 Python 侧 `get_workflow_state()`
+                // 收到一个不含规避路径的解码错误。
+                let encoded = encode(&state)?;
+                if encoded.len() > crate::common::serialization::MAX_DECODE_SIZE {
+                    return Err(ActantError::Serialization(format!(
+                        "workflow {} state ({} bytes) exceeds the {} byte actor-message limit; \
+                         query large values via get_task_result / blob Refs instead",
+                        workflow_id.as_str(),
+                        encoded.len(),
+                        crate::common::serialization::MAX_DECODE_SIZE
+                    )));
+                }
+                Ok(payload_result(msg_id, encoded))
+            }
+            workflow_methods::IS_PLACEHOLDER => {
+                let workflow_id: WorkflowId = decode(&msg.payload)?;
+                let placeholder = self.orchestrator.is_placeholder(&workflow_id);
+                Ok(payload_result(msg_id, encode(&placeholder)?))
             }
             workflow_methods::GET_STATE_SUMMARY => {
                 let workflow_id: WorkflowId = decode(&msg.payload)?;
                 let summary = self.orchestrator.state_summary(&workflow_id);
                 Ok(payload_result(msg_id, encode(&summary)?))
+            }
+            workflow_methods::LIST_STATE_SUMMARIES => {
+                let summaries: Vec<(
+                    WorkflowId,
+                    crate::runtime::workflow::orchestrator::queries::WorkflowStateSummary,
+                )> = self
+                    .orchestrator
+                    .active_workflow_ids()
+                    .into_iter()
+                    .filter_map(|id| self.orchestrator.state_summary(&id).map(|s| (id, s)))
+                    .collect();
+                Ok(payload_result(msg_id, encode(&summaries)?))
             }
             workflow_methods::GET_DAG => {
                 let workflow_id: WorkflowId = decode(&msg.payload)?;
@@ -491,21 +534,54 @@ impl Actor for WorkflowActor {
             }
             workflow_methods::GET_WORKFLOW_STATE_BYTES => {
                 let workflow_id: WorkflowId = decode(&msg.payload)?;
-                let bytes = self
+                // 占位符（接管方 adopt 后、副本落地前）不应答复制请求：把
+                // 空 Dag/空 execution 序列化出的非空字节应答会被请求方
+                // restore_workflow 覆盖占位符为「空 Ready」，既丢数据又使
+                // clear_empty_placeholder 永远无法清理。返回错误让请求方
+                // 重试其他持有真实副本的对端。
+                if self.orchestrator.is_placeholder(&workflow_id) {
+                    return Err(ActantError::NotFound(format!(
+                        "workflow {} is a takeover placeholder here; state copy not yet received",
+                        workflow_id.as_str()
+                    )));
+                }
+                let snapshot = self
                     .orchestrator
                     .get_workflow_state_bytes(&workflow_id)
                     .await;
-                Ok(payload_result(msg_id, encode(&bytes)?))
+                // 与 GET_STATE 同款守卫：接管快照（dag+exec+pending+results）
+                // 超 actor 消息 4MiB 上限时，远端 decode 必然失败且只表现为
+                // 无响应 → 重试耗尽 → 占位符清除，工作流停摆。这里对编码后
+                // 的载荷提前拒绝并给出可操作指引，让失败确定性可见。
+                let encoded = encode(&snapshot)?;
+                if encoded.len() > crate::common::serialization::MAX_DECODE_SIZE {
+                    return Err(ActantError::Serialization(format!(
+                        "workflow {} takeover snapshot ({} bytes) exceeds the {} byte \
+                         actor-message limit; failover cannot hand over this workflow via \
+                         gossip; reduce stored results (use blob Refs) or split the workflow",
+                        workflow_id.as_str(),
+                        encoded.len(),
+                        crate::common::serialization::MAX_DECODE_SIZE
+                    )));
+                }
+                Ok(payload_result(msg_id, encoded))
             }
             workflow_methods::APPLY_FULL_STATE => {
-                let (workflow_id, dag_bytes, exec_bytes, pending_bytes): (
+                let (workflow_id, dag_bytes, exec_bytes, pending_bytes, results_bytes): (
                     WorkflowId,
+                    Option<Vec<u8>>,
                     Option<Vec<u8>>,
                     Option<Vec<u8>>,
                     Option<Vec<u8>>,
                 ) = decode(&msg.payload)?;
                 self.orchestrator
-                    .restore_workflow_from_bytes(&workflow_id, dag_bytes, exec_bytes, pending_bytes)
+                    .restore_workflow_from_bytes(
+                        &workflow_id,
+                        dag_bytes,
+                        exec_bytes,
+                        pending_bytes,
+                        results_bytes,
+                    )
                     .await;
                 Ok(ok_result(msg_id))
             }
@@ -571,656 +647,9 @@ impl Actor for WorkflowActor {
     }
 }
 
-pub const SCHEDULER_ACTOR_TYPE: &str = "SchedulerActor";
-
-/// SchedulerActor 内阻塞式 `DEQUEUE` 的最大等待时间。
-///
-/// Actor 消息处理是单线程顺序执行：若 `DEQUEUE` 在空队列上无限期阻塞，
-/// 后续 `ENQUEUE` / `CLOSE` 等消息全部滞留邮箱，调度器假死。超时后返回
-/// `None`，消费方（Worker 主循环）由 `TaskEnqueued` Notify 信号驱动
-/// `try_dequeue`，不依赖阻塞式 dequeue 的长等待语义。
-const DEQUEUE_ACTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// 调度队列软上限（FIFO / Priority 共用）：排队任务数超过该值时 `enqueue`
-/// 显式拒绝，防止上游突发提交（大载荷批量 map）内存无上界增长。执行侧背压
-/// （Worker 信号量、prefetch 上限）都在下游，队列是唯一无界点——有界化后
-/// 与 Actor 邮箱（有界 1024）语义对齐。软上限而非硬背压：入队路径是同步
-/// 快照调用，等待会阻塞 actor；拒绝让调用方（提交方句柄/重试腿）显式失败。
-pub(crate) const DEFAULT_MAX_QUEUED_TASKS: usize = 10_000;
-
-/// SchedulerActor 支持的方法名。
-pub mod scheduler_methods {
-    pub const ENQUEUE: &str = "enqueue";
-    pub const ENQUEUE_BATCH: &str = "enqueue_batch";
-    pub const DEQUEUE: &str = "dequeue";
-    pub const DEQUEUE_BATCH: &str = "dequeue_batch";
-    pub const TRY_DEQUEUE: &str = "try_dequeue";
-    pub const CLOSE: &str = "close";
-    /// 撤销某工作流尚未出队的任务（见 [`Scheduler::remove_workflow_tasks`]）。
-    pub const REMOVE_WORKFLOW_TASKS: &str = "remove_workflow_tasks";
-}
-
-/// 调度器内部队列状态。
-///
-/// `pub(crate)` 以允许 [`crate::runtime::workflow::ActorScheduler`] 与 Worker
-/// 通过 `Arc<InnerScheduler>` 直接访问 `enqueue`/`dequeue` 系列方法，绕过
-/// Actor 消息往返。直接出队是大载荷路径的必需品：`TaskDefinition` 内嵌任务
-/// 载荷，经 Actor 消息回传时受 `decode_postcard` 的 4MiB 上限约束，超限任务
-/// 会在出队响应解码时被丢弃。单消费者语义由「仅 Worker 主循环调用 dequeue」
-/// 保证，与消息协议路径一致。
-pub(crate) enum InnerScheduler {
-    Fifo {
-        queue: parking_lot::Mutex<std::collections::VecDeque<TaskDefinition>>,
-        notify: Arc<tokio::sync::Notify>,
-        closed: std::sync::atomic::AtomicBool,
-        max_queued: usize,
-    },
-    Priority {
-        queues: parking_lot::Mutex<
-            std::collections::BTreeMap<
-                std::cmp::Reverse<i32>,
-                std::collections::VecDeque<TaskDefinition>,
-            >,
-        >,
-        notify: Arc<tokio::sync::Notify>,
-        closed: std::sync::atomic::AtomicBool,
-        max_queued: usize,
-    },
-    /// 注入缝：使用者提供的调度策略实现。所有操作转发给该实现——
-    /// fast-path enqueue（SharedInner 直调）与 Actor 消息路径行为一致。
-    ///
-    /// 仍持有共享的 `notify`：外部实现只负责队列，唤醒语义必须由本层补齐。
-    /// 否则 Worker 等待 `notify.notified()` 时，enqueue 转发成功后永远不会
-    /// 唤醒消费者，只能靠主循环的 1s 租约检查兜底（吞吐被压成 1 次/秒）。
-    External {
-        scheduler: Arc<dyn crate::runtime::workflow::Scheduler>,
-        notify: Arc<tokio::sync::Notify>,
-    },
-}
-
-impl InnerScheduler {
-    fn fifo() -> Self {
-        Self::fifo_with_notify(Arc::new(tokio::sync::Notify::new()))
-    }
-
-    /// 使用共享的唤醒信号构造 FIFO 调度器。
-    ///
-    /// `notify` 与 Worker 等待的调度唤醒信号是同一
-    /// `Arc<Notify>`，确保快路径 `enqueue` 的信号能唤醒 Worker。
-    fn fifo_with_notify(notify: Arc<tokio::sync::Notify>) -> Self {
-        Self::Fifo {
-            queue: parking_lot::Mutex::new(std::collections::VecDeque::new()),
-            notify,
-            closed: std::sync::atomic::AtomicBool::new(false),
-            max_queued: DEFAULT_MAX_QUEUED_TASKS,
-        }
-    }
-
-    fn priority() -> Self {
-        Self::priority_with_notify(Arc::new(tokio::sync::Notify::new()))
-    }
-
-    fn priority_with_notify(notify: Arc<tokio::sync::Notify>) -> Self {
-        Self::Priority {
-            queues: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
-            notify,
-            closed: std::sync::atomic::AtomicBool::new(false),
-            max_queued: DEFAULT_MAX_QUEUED_TASKS,
-        }
-    }
-
-    /// 原地将 FIFO 切换为优先级队列策略。
-    ///
-    /// 保留 `closed` 标志（若已关闭）和 `notify` 引用（若有等待者），
-    /// 避免丢失与 Worker 共享的唤醒信号，
-    /// 也避免重置 `closed` 导致 drain 状态被静默撤销。
-    fn switch_to_priority(&mut self) {
-        // 仅在当前为 Fifo 时切换；已是 Priority 或 External 则 no-op。
-        if !matches!(self, Self::Fifo { .. }) {
-            return;
-        }
-        let (notify, closed, max_queued) = match self {
-            Self::Fifo {
-                notify,
-                closed,
-                max_queued,
-                ..
-            } => (Arc::clone(notify), closed, *max_queued),
-            Self::Priority {
-                notify,
-                closed,
-                max_queued,
-                ..
-            } => (Arc::clone(notify), closed, *max_queued),
-            Self::External { .. } => {
-                return; // 外部实现的策略由实现方持有，切换 no-op
-            }
-        };
-        let closed =
-            std::sync::atomic::AtomicBool::new(closed.load(std::sync::atomic::Ordering::Acquire));
-        *self = Self::Priority {
-            queues: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
-            notify,
-            closed,
-            max_queued,
-        };
-    }
-
-    /// 入队唤醒信号（三种实现共用）。
-    pub(crate) fn notify(&self) -> &Arc<tokio::sync::Notify> {
-        match self {
-            Self::Fifo { notify, .. }
-            | Self::Priority { notify, .. }
-            | Self::External { notify, .. } => notify,
-        }
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        match self {
-            Self::Fifo { closed, .. } | Self::Priority { closed, .. } => {
-                closed.load(Ordering::Acquire)
-            }
-            Self::External { scheduler, .. } => scheduler.is_closed(),
-        }
-    }
-
-    pub(crate) fn close(&self) {
-        use std::sync::atomic::Ordering;
-        match self {
-            Self::Fifo { closed, notify, .. } | Self::Priority { closed, notify, .. } => {
-                closed.store(true, Ordering::Release);
-                notify.notify_waiters();
-            }
-            Self::External { scheduler, notify } => {
-                scheduler.close();
-                // 外部实现的 close 不认识本层的 notify：显式唤醒等待者，
-                // 否则 dequeue 循环会一直挂在 notified() 上。
-                notify.notify_waiters();
-            }
-        }
-    }
-
-    pub(crate) async fn enqueue(&self, mut task: TaskDefinition) -> Result<()> {
-        // 统一在分发前打时间戳：外部实现（注入缝）不会自己设置，队列延迟
-        // 指标会恒为 0。
-        task.enqueued_at_ms = crate::common::epoch_millis();
-        match self {
-            Self::Fifo {
-                queue,
-                notify,
-                closed,
-                max_queued,
-            } => {
-                // closed 检查入队列锁：与 close() 的 store 原子化——检查在锁外时，
-                // 通过检查的任务可能被抢占到 drain_finalize 出队之后才入队，
-                // 滞留死队列且无终态通知（提交方挂死）。
-                let mut q = queue.lock();
-                if closed.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(ActantError::InvalidState(
-                        "scheduler is closed (drain mode), rejecting task".into(),
-                    ));
-                }
-                if q.len() >= *max_queued {
-                    return Err(ActantError::Worker(format!(
-                        "scheduler queue full ({}/{}), rejecting task {}",
-                        q.len(),
-                        max_queued,
-                        task.id.as_str()
-                    )));
-                }
-                q.push_back(task);
-                drop(q);
-                notify.notify_one();
-            }
-            Self::Priority {
-                queues,
-                notify,
-                closed,
-                max_queued,
-            } => {
-                let mut q = queues.lock();
-                if closed.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(ActantError::InvalidState(
-                        "scheduler is closed (drain mode), rejecting task".into(),
-                    ));
-                }
-                let queued: usize = q.values().map(|v| v.len()).sum();
-                if queued >= *max_queued {
-                    return Err(ActantError::Worker(format!(
-                        "scheduler queue full ({}/{}), rejecting task {}",
-                        queued,
-                        max_queued,
-                        task.id.as_str()
-                    )));
-                }
-                let key = std::cmp::Reverse(task.priority);
-                q.entry(key).or_default().push_back(task);
-                drop(q);
-                notify.notify_one();
-            }
-            // 外部调度器是 async：在 async 调用链内直接 await，绝不
-            // 在 tokio worker/Actor 任务里 block_on（会阻塞运行时线程）。
-            Self::External { scheduler, notify } => {
-                scheduler.enqueue(task).await?;
-                notify.notify_one();
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn enqueue_batch(&self, mut tasks: Vec<TaskDefinition>) -> Result<()> {
-        if tasks.is_empty() {
-            return Ok(());
-        }
-        // 同 `enqueue`：时间戳在分发前统一设置。
-        let now_ms = crate::common::epoch_millis();
-        for task in &mut tasks {
-            task.enqueued_at_ms = now_ms;
-        }
-        match self {
-            Self::Fifo {
-                queue,
-                notify,
-                closed,
-                max_queued,
-            } => {
-                // closed 检查与软上限计量在队列锁内：与 [`Self::enqueue`] 同一
-                // 防护（检查在锁外时任务可滞留死队列且无终态通知）。
-                let mut q = queue.lock();
-                if closed.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(ActantError::InvalidState(
-                        "scheduler is closed (drain mode), rejecting task".into(),
-                    ));
-                }
-                let queued = q.len();
-                if queued + tasks.len() > *max_queued {
-                    return Err(ActantError::Worker(format!(
-                        "scheduler queue full ({queued}/{}), rejecting batch of {}",
-                        max_queued,
-                        tasks.len()
-                    )));
-                }
-                for task in tasks {
-                    q.push_back(task);
-                }
-                drop(q);
-                notify.notify_one();
-            }
-            Self::Priority {
-                queues,
-                notify,
-                closed,
-                max_queued,
-            } => {
-                let mut qs = queues.lock();
-                if closed.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(ActantError::InvalidState(
-                        "scheduler is closed (drain mode), rejecting task".into(),
-                    ));
-                }
-                let queued: usize = qs.values().map(|v| v.len()).sum();
-                if queued + tasks.len() > *max_queued {
-                    return Err(ActantError::Worker(format!(
-                        "scheduler queue full ({queued}/{}), rejecting batch of {}",
-                        max_queued,
-                        tasks.len()
-                    )));
-                }
-                for task in tasks {
-                    let key = std::cmp::Reverse(task.priority);
-                    qs.entry(key).or_default().push_back(task);
-                }
-                drop(qs);
-                notify.notify_one();
-            }
-            Self::External { scheduler, notify } => {
-                scheduler.enqueue_batch(tasks).await?;
-                notify.notify_one();
-            }
-        }
-        Ok(())
-    }
-
-    /// 阻塞式出队：队列空时等待 Notify 信号。
-    ///
-    /// # Actor 分发约定
-    ///
-    /// 本方法**不得**在 Actor 消息处理内无限期调用：`SchedulerActor` 的邮箱
-    /// 单线程顺序处理，阻塞的 DEQUEUE 会阻止 ENQUEUE/CLOSE 被处理。
-    /// `SchedulerActor` 对本方法套用 [`DEQUEUE_ACTOR_TIMEOUT`] 超时保护；
-    /// 生产消费路径（Worker 主循环）应使用 [`Self::try_dequeue`] + Notify
-    /// 信号驱动，而非依赖本方法的长等待。
-    pub(crate) async fn dequeue(&self) -> Option<TaskDefinition> {
-        loop {
-            let task = match self {
-                Self::Fifo { queue, .. } => queue.lock().pop_front(),
-                Self::Priority { queues, .. } => {
-                    let mut qs = queues.lock();
-                    let task = qs.iter_mut().next().and_then(|(_, q)| q.pop_front());
-                    qs.retain(|_, q| !q.is_empty());
-                    task
-                }
-                Self::External { scheduler, .. } => scheduler.dequeue().await,
-            };
-            if task.is_some() {
-                return task;
-            }
-            if self.is_closed() {
-                self.notify().notify_waiters();
-                return None;
-            }
-            // 三种实现都靠共享 notify 等待：External 的 `dequeue` 可能是不阻塞的
-            // 实现（立即返回 None），只靠循环重试会忙轮询。
-            self.notify().notified().await;
-        }
-    }
-
-    pub(crate) async fn try_dequeue(&self) -> Option<TaskDefinition> {
-        match self {
-            Self::Fifo { queue, .. } => queue.lock().pop_front(),
-            Self::Priority { queues, .. } => {
-                let mut qs = queues.lock();
-                let task = qs.iter_mut().next().and_then(|(_, q)| q.pop_front());
-                qs.retain(|_, q| !q.is_empty());
-                task
-            }
-            Self::External { scheduler, .. } => scheduler.try_dequeue().await,
-        }
-    }
-
-    pub(crate) async fn dequeue_batch(&self, limit: usize) -> Vec<TaskDefinition> {
-        match self {
-            Self::External { scheduler, .. } => scheduler.dequeue_batch(limit).await,
-            Self::Fifo { queue, .. } => {
-                let mut q = queue.lock();
-                let count = limit.min(q.len());
-                (0..count).filter_map(|_| q.pop_front()).collect()
-            }
-            Self::Priority { queues, .. } => {
-                let mut result = Vec::with_capacity(limit);
-                let mut qs = queues.lock();
-                while result.len() < limit {
-                    let key = match qs.keys().next().copied() {
-                        Some(k) => k,
-                        None => break,
-                    };
-                    use std::collections::btree_map::Entry;
-                    match qs.entry(key) {
-                        Entry::Occupied(mut entry) => match entry.get_mut().pop_front() {
-                            Some(task) => result.push(task),
-                            None => {
-                                entry.remove();
-                            }
-                        },
-                        Entry::Vacant(_) => break,
-                    }
-                }
-                result
-            }
-        }
-    }
-
-    /// 撤销某工作流尚未出队的任务，返回移除数量。
-    ///
-    /// 只做队列过滤：不发终态事件、不重排、不重试——工作流已归对端所有，
-    /// 撤销的任务由对端重新派发。已出队（`inflight` / 执行中）的任务由
-    /// 派发前的租约所有权校验拦截。
-    pub(crate) async fn remove_workflow_tasks(&self, workflow_id: &WorkflowId) -> usize {
-        match self {
-            Self::Fifo { queue, .. } => {
-                let mut q = queue.lock();
-                let before = q.len();
-                q.retain(|task| task.workflow_id.as_ref() != Some(workflow_id));
-                before - q.len()
-            }
-            Self::Priority { queues, .. } => {
-                let mut qs = queues.lock();
-                let mut removed = 0;
-                for q in qs.values_mut() {
-                    let before = q.len();
-                    q.retain(|task| task.workflow_id.as_ref() != Some(workflow_id));
-                    removed += before - q.len();
-                }
-                qs.retain(|_, q| !q.is_empty());
-                removed
-            }
-            Self::External { scheduler, .. } => scheduler.remove_workflow_tasks(workflow_id).await,
-        }
-    }
-}
-
-/// 调度状态完全内化的 Actor，负责任务队列的入队/出队与状态维护。
-///
-/// `inner` 以 `Arc` 持有，使得 [`crate::runtime::workflow::ActorScheduler`]
-/// 可获取共享引用实现 `enqueue` 快路径——直接调用 [`InnerScheduler::enqueue`]
-/// 的同步方法，绕过 Actor 消息往返（postcard 编解码 + 邮箱调度 + 响应通道）。
-/// 快路径在入队后经 `InnerScheduler::enqueue` 内部的 `notify_one()` 触发
-/// Worker 唤醒，与 Actor 消息路径一致。
-pub struct SchedulerActor {
-    inner: Arc<InnerScheduler>,
-}
-
-impl SchedulerActor {
-    pub fn fifo() -> Self {
-        Self {
-            inner: Arc::new(InnerScheduler::fifo()),
-        }
-    }
-
-    pub fn priority() -> Self {
-        Self {
-            inner: Arc::new(InnerScheduler::priority()),
-        }
-    }
-
-    /// 用共享的入队唤醒信号构造 FIFO SchedulerActor。
-    ///
-    /// `enqueue` / `enqueue_batch` / `close` 后会调用
-    /// `InnerScheduler::enqueue` 内部触发 `Notify` 信号，使正在
-    /// `.notified().await` 的 Worker 立即被唤醒。
-    /// 通过 Notify 信号 + 非阻塞 `try_dequeue` 组合，
-    /// 避免直接调用 `dequeue()` 阻塞 Actor 邮箱导致的死锁。
-    pub fn with_notify(task_enqueued_notify: Arc<tokio::sync::Notify>) -> Self {
-        Self {
-            inner: Arc::new(InnerScheduler::fifo_with_notify(task_enqueued_notify)),
-        }
-    }
-
-    /// 用注入的调度策略实现构造（注入缝）。
-    ///
-    /// 内部队列状态被 [`InnerScheduler::External`] 包装——Actor 协议方法与
-    /// fast-path enqueue 全部转发给该实现。策略（优先级/公平性/外部系统）
-    /// 由实现方持有。
-    pub fn with_scheduler(
-        mut self,
-        scheduler: Arc<dyn crate::runtime::workflow::Scheduler>,
-    ) -> Result<Self> {
-        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
-            ActantError::Internal(
-                "with_scheduler must be called before shared_inner/spawn \
-                 (inner Arc already shared)"
-                    .into(),
-            )
-        })?;
-        let notify = match inner {
-            InnerScheduler::Fifo { notify, .. } | InnerScheduler::Priority { notify, .. } => {
-                Arc::clone(notify)
-            }
-            InnerScheduler::External { notify, .. } => Arc::clone(notify),
-        };
-        *inner = InnerScheduler::External { scheduler, notify };
-        Ok(self)
-    }
-
-    /// 设置优先级调度策略并返回 self（builder 风格）。
-    ///
-    /// 必须在 Actor `spawn` 之前调用：此方法重建内部状态为优先级队列。
-    /// 若 `shared_inner()` 已被调用（Arc 已共享），重建会丢弃旧状态——
-    /// 因此调用顺序应为 `with_notify(...).with_priority()` → `shared_inner()` → `spawn`。
-    ///
-    /// 返回 `Err` 当 `self.inner` 已被共享（`Arc::get_mut` 返回 `None`），
-    /// 即调用顺序违反上述约定。调用方应通过 `?` 传播此错误而非 panic，
-    /// 以符合"库代码不 panic"的约定。
-    pub fn with_priority(mut self) -> Result<Self> {
-        // 链式调用约定：with_priority 在 shared_inner/spawn 之前调用，
-        // 此时 self.inner 是唯一 Arc 引用，Arc::get_mut 必然成功。
-        // 若因调用顺序错误导致 get_mut 失败，返回 Err 以暴露误用，
-        // 而非 panic 或静默丢弃已共享状态。
-        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
-            ActantError::Internal(
-                "with_priority must be called before shared_inner/spawn \
-                 (inner Arc already shared)"
-                    .into(),
-            )
-        })?;
-        inner.switch_to_priority();
-        Ok(self)
-    }
-
-    /// 返回内部调度状态的共享引用，供 [`ActorScheduler`] 实现 enqueue 快路径。
-    ///
-    /// 调用方（`init_worker`）在 `spawn` Actor 前调用此方法，将 `Arc` 传递给
-    /// `ActorScheduler::with_fast_path`。此后 `enqueue` / `enqueue_batch`
-    /// 直接操作共享状态，绕过 Actor 消息往返。
-    ///
-    /// # 安全性
-    ///
-    /// `InnerScheduler` 的所有可变状态均由 `parking_lot::Mutex` 保护，
-    /// `notify` 为 `tokio::sync::Notify`（内部线程安全），`closed` 为
-    /// `AtomicBool`。多线程并发访问 `enqueue` 安全——Mutex 保证队列操作互斥，
-    /// `notify_one` 唤醒一个等待 Worker，语义与 Actor 路径一致。
-    pub(crate) fn shared_inner(&self) -> Arc<InnerScheduler> {
-        Arc::clone(&self.inner)
-    }
-}
-
-#[async_trait]
-impl Actor for SchedulerActor {
-    fn actor_type(&self) -> &str {
-        SCHEDULER_ACTOR_TYPE
-    }
-
-    async fn handle_message(&mut self, msg: ActorMessage) -> Result<ActorMessageResult> {
-        let msg_id = msg.id.clone();
-        match msg.method.as_str() {
-            scheduler_methods::ENQUEUE => {
-                let task: TaskDefinition = decode(&msg.payload)?;
-                self.inner.enqueue(task).await?;
-                // 入队已在 `InnerScheduler::enqueue` 内 `notify_one()` 唤醒
-                // 一个 Worker：`Notify` 在无等待者时保留一个许可，因此
-                // 「入队后 Worker 才进入 notified()」不会丢唤醒。此处不再重复通知。
-                Ok(ok_result(msg_id))
-            }
-            scheduler_methods::ENQUEUE_BATCH => {
-                let tasks: Vec<TaskDefinition> = decode(&msg.payload)?;
-                self.inner.enqueue_batch(tasks).await?;
-                Ok(ok_result(msg_id))
-            }
-            scheduler_methods::DEQUEUE => {
-                // 超时保护：不允许 DEQUEUE 在 Actor 消息处理内无限期阻塞
-                // （会卡住整个邮箱，见 `DEQUEUE_ACTOR_TIMEOUT` 文档）。
-                // Scheduler trait 的实现约定同样如此：经 Actor 分发的阻塞式
-                // dequeue 必须有界，生产消费路径应使用 try_dequeue + 唤醒信号。
-                let task = tokio::time::timeout(DEQUEUE_ACTOR_TIMEOUT, self.inner.dequeue())
-                    .await
-                    .unwrap_or(None);
-                Ok(payload_result(msg_id, encode(&task)?))
-            }
-            scheduler_methods::DEQUEUE_BATCH => {
-                let count: usize = decode(&msg.payload)?;
-                let tasks = self.inner.dequeue_batch(count).await;
-                Ok(payload_result(msg_id, encode(&tasks)?))
-            }
-            scheduler_methods::TRY_DEQUEUE => {
-                let task = self.inner.try_dequeue().await;
-                Ok(payload_result(msg_id, encode(&task)?))
-            }
-            scheduler_methods::REMOVE_WORKFLOW_TASKS => {
-                let workflow_id: WorkflowId = decode(&msg.payload)?;
-                let removed = self.inner.remove_workflow_tasks(&workflow_id).await;
-                Ok(payload_result(msg_id, encode(&removed)?))
-            }
-            scheduler_methods::CLOSE => {
-                self.inner.close();
-                // close 后发布事件，唤醒等待的 Worker 使其 try_dequeue
-                // 得到 None 并退出主循环。
-                Ok(ok_result(msg_id))
-            }
-            other => Err(ActantError::Actor(format!(
-                "SchedulerActor: unknown method {}",
-                other
-            ))),
-        }
-    }
-}
-
-pub const FAILOVER_ACTOR_TYPE: &str = "FailoverActor";
-
-/// FailoverActor 支持的方法名。
-pub mod failover_methods {
-    pub const SEND_HEARTBEAT: &str = "send_heartbeat";
-    pub const GET_PEER_INFOS: &str = "get_peer_infos";
-    pub const HANDLE_CLAIM: &str = "handle_claim";
-    pub const EXPIRE_STALE_PEERS: &str = "expire_stale_peers";
-    pub const UPDATE_LOCAL_CAPACITY: &str = "update_local_capacity";
-}
-
-/// 封装 [`FailoverManager`] 的 Actor，负责心跳、租约与 peer 管理。
-///
-/// 持有 `Arc<FailoverManager>` 而非 owned，避免 `FailoverManager` 派生 `Clone`
-/// （其内部含 `Mutex` 不可 `Clone`）。Builder 与 Actor 共享同一实例。
-///
-/// 后台循环（心跳、故障检测、租约过期检查）由 runtime 初始化末期启动，
-/// 并通过 runtime shutdown 路径统一取消；FailoverActor 本身仅作为消息网关。
-pub struct FailoverActor {
-    manager: Arc<FailoverManager>,
-}
-
-impl FailoverActor {
-    pub fn new(manager: Arc<FailoverManager>) -> Self {
-        Self { manager }
-    }
-}
-
-#[async_trait]
-impl Actor for FailoverActor {
-    fn actor_type(&self) -> &str {
-        FAILOVER_ACTOR_TYPE
-    }
-
-    async fn handle_message(&mut self, msg: ActorMessage) -> Result<ActorMessageResult> {
-        let msg_id = msg.id.clone();
-        match msg.method.as_str() {
-            failover_methods::SEND_HEARTBEAT => {
-                self.manager.send_heartbeat().await?;
-                Ok(ok_result(msg_id))
-            }
-            failover_methods::GET_PEER_INFOS => {
-                let peers = self.manager.get_peer_infos();
-                Ok(payload_result(msg_id, encode(&peers)?))
-            }
-            failover_methods::HANDLE_CLAIM => {
-                let claim: OrchestratorClaim = decode(&msg.payload)?;
-                self.manager.handle_claim(&claim).await;
-                Ok(ok_result(msg_id))
-            }
-            failover_methods::EXPIRE_STALE_PEERS => {
-                let removed = self.manager.expire_stale_peers();
-                Ok(payload_result(msg_id, encode(&removed)?))
-            }
-            failover_methods::UPDATE_LOCAL_CAPACITY => {
-                let (available, max): (u32, u32) = decode(&msg.payload)?;
-                self.manager.update_local_capacity(available, max);
-                Ok(ok_result(msg_id))
-            }
-            other => Err(ActantError::Actor(format!(
-                "FailoverActor: unknown method {}",
-                other
-            ))),
-        }
-    }
-}
+// FailoverManager 不经 Actor 消息面驱动：心跳 / 故障检测 / 租约过期由
+// `start_background_loops` 的后台循环直接驱动，shutdown 由
+// `register_background_loop_cancel` 统一取消。
 
 pub const DAG_GOSSIP_ACTOR_TYPE: &str = "DagGossipActor";
 

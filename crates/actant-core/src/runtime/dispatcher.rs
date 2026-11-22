@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,26 +24,82 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use crate::common::{ActantError, TaskId};
 use crate::runtime::events::{EventTap, TapEvent};
 
-/// 取消标志，用于协调任务分发器和跨进程取消操作。
+/// 取消请求：取消标记 + 强制清理宽限（毫秒）。
 ///
-/// 分发器为每次分发创建一个 `Arc<AtomicBool>`，并将其克隆传递给调用方。
-/// 超时或取消时，分发器将其置为 `true` 并向 worker 发送 `Cancel` 帧；
-/// worker 子进程内的协作代码轮询其线程取消事件以干净退出。
-pub type CancelFlag = Arc<AtomicBool>;
+/// 宽限随 `Cancel` 帧下发到 worker 子进程：清理钩子注册在执行进程的
+/// `TaskContext` 上，父进程的定时器无法调用它们。`0` 表示不设置宽限。
+#[derive(Clone, Default)]
+pub struct CancelFlag {
+    cancelled: Arc<AtomicBool>,
+    force_after_ms: Arc<AtomicU32>,
+}
+
+impl CancelFlag {
+    /// 创建一个未取消的标志。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// 请求取消；`force_after_ms > 0` 时同时记录强制清理宽限。
+    pub fn request(&self, force_after_ms: u32) {
+        self.force_after_ms.store(force_after_ms, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn force_after_ms(&self) -> u32 {
+        self.force_after_ms.load(Ordering::Acquire)
+    }
+}
 
 /// 创建一个新鲜的取消标志（初始值为 `false`）。
 pub fn new_cancel_flag() -> CancelFlag {
-    Arc::new(AtomicBool::new(false))
+    CancelFlag::new()
 }
 
 // 帧类型常量（与 `actant/_internal/tasks/worker.py` 保持一致）。
 const FRAME_DISPATCH: u8 = 0x01;
 const FRAME_CANCEL: u8 = 0x02;
-// 子进程回传的结果帧类型。
-const FRAME_RESULT: u8 = 0x02;
+// 子进程回传的结果帧类型。必须与 Cancel 区分：同一字节靠方向区分时，
+// 任何一侧误写/回显都会把 Cancel 当 Result 解析。
+const FRAME_RESULT: u8 = 0x04;
 
-/// `Cancel` 帧的完整字节（4 字节长度 + 1 字节类型 + 空正文）。
-const CANCEL_FRAME_BYTES: [u8; 5] = [1, 0, 0, 0, FRAME_CANCEL];
+/// `Cancel` 帧：4 字节长度 + 1 字节类型 + 正文。
+///
+/// 正文布局、`force_after_ms` 与 `task_id` 的作用见
+/// `docs/architecture/framework-contract.md` 第三节（帧协议）。宽限必须随帧
+/// 下发：用户清理钩子注册在执行进程，父进程的定时器调不到它们。
+fn cancel_frame_bytes(force_after_ms: u32, task_id: &str) -> Vec<u8> {
+    let tid = task_id.as_bytes();
+    // task_id 长度字段为 u16：超长（理论边界，UUID task_id 远不可达）时
+    // 截断而非钳制声明长度——帧声明长度与正文必须一致，否则 worker 解析
+    // 失步；截断后的 id 不会匹配任何真实任务，取消退化为 no-op，属安全降级。
+    let (tid_bytes, truncated) = if tid.len() > u16::MAX as usize {
+        (&tid[..u16::MAX as usize], true)
+    } else {
+        (tid, false)
+    };
+    if truncated {
+        tracing::warn!(
+            len = tid.len(),
+            "task_id exceeds u16 length field; cancel frame carries a truncated id              and will not match any task"
+        );
+    }
+    let tid_len = tid_bytes.len() as u16;
+    // 长度字段含类型字节（与 `write_frame` / worker `_read_frame` 的
+    // `[4B 长度][1B 类型][正文]` 约定一致）：type(1) + force_after(4)
+    // + task_id_len(2) + task_id，常规 UUID 下总长约 43 字节（< PIPE_BUF）。
+    let mut frame = Vec::with_capacity(4 + 1 + 4 + 2 + tid_bytes.len());
+    frame.extend_from_slice(&((7 + tid_len as usize) as u32).to_le_bytes());
+    frame.push(FRAME_CANCEL);
+    frame.extend_from_slice(&force_after_ms.to_le_bytes());
+    frame.extend_from_slice(&tid_len.to_le_bytes());
+    frame.extend_from_slice(tid_bytes);
+    frame
+}
 
 /// `pop_worker` 空闲队列等待预算。许可数 == 存活 worker 数的不变量
 /// （由 [`Self::ensure_replacement`] 的收缩维护）保证短暂 TOCTOU 内队列
@@ -75,7 +131,7 @@ struct WorkerProc {
     /// worker 写端（hot path）：派发独占持有，**无 Mutex**。
     ///
     /// 取消轮询不与派发抢同一把锁——取消通过独立克隆出来的 `cancel_stdin` 写入。
-    /// Cancel 帧固定 5 字节（< PIPE_BUF 512），Unix 内核保证原子写入不会与
+    /// Cancel 帧约 43 字节（< PIPE_BUF 512），Unix 内核保证原子写入不会与
     /// hot-path 写交错（任何 < PIPE_BUF 单次 write 到 pipe 均为原子）。
     stdin: ChildStdin,
     /// 取消帧的独立写端（Unix: dup(2)；Windows: DuplicateHandle），仅供
@@ -192,18 +248,11 @@ fn map_io(ctx: &'static str) -> impl Fn(std::io::Error) -> ActantError + 'static
     move |e| ActantError::Worker(format!("{ctx}: {e}"))
 }
 
-/// worker 子进程的启动规格。
+/// worker 子进程的启动规格：可执行文件 + 参数 + 环境变量，核心不解释语言语义。
 ///
-/// 核心只认「可执行文件 + 参数 + 环境变量」三要素，**不感知任何语言语义**：
-/// 解释器路径、模块入口（形如 `-m <module>` 的入口参数）、语言专有的环境变量
-/// （如模块搜索路径）全部由绑定层或嵌入方在此提供。
-///
-/// # 构建方式
-///
-/// - **Python 绑定层**：由 `src/py/` 从运行中解释器提取并填充（`WorkerConfig`
-///   的 `worker_program` / `worker_args` / `worker_env` 三字段）。
-/// - **Rust 嵌入方**：直接构造本结构，指向任意遵循 stdio 帧协议的 worker
-///   可执行程序。
+/// Python 绑定层从运行中的解释器提取三者填入 `WorkerConfig`；Rust 嵌入方直接
+/// 构造本结构指向任意遵循 stdio 帧协议的 worker。契约见
+/// `docs/architecture/worker-model.md`「进程级任务隔离」。
 #[derive(Debug, Clone)]
 #[cfg_attr(not(test), derive(Default))]
 pub struct WorkerLaunchSpec {
@@ -241,15 +290,11 @@ impl Default for WorkerLaunchSpec {
     }
 }
 
-/// 进程池任务分发器。
+/// 进程池任务分发器：固定容量的 worker 池，超时即时强杀、取消走协作宽限、
+/// 崩溃即替补（杀一个补一个，容量恒定）。
 ///
-/// # 生命周期
-///
-/// 构造时按 `num_workers` 一次性拉起 worker 子进程。`dispatch` 通过有界信号量
-/// 领用一个空闲 worker 发送 `Dispatch` 帧；超时**即时强杀**并替补一个新 worker
-/// （不等待取消宽限期，资源即刻释放）；取消发送 `Cancel` 帧协作退出，宽限期
-/// （`worker_cancel_grace_ms`）内未收到结果帧才强杀兜底；崩溃（EOF / 写失败）
-/// 同样触发替补，保持进程池容量恒定。
+/// 三条处置路径与宽限语义见 `docs/architecture/worker-model.md`
+/// 「进程级任务隔离」与「取消模型」。
 #[async_trait::async_trait]
 pub trait TaskDispatcher: Send + Sync {
     /// 将任务分发给 worker 子进程执行。
@@ -258,10 +303,12 @@ pub trait TaskDispatcher: Send + Sync {
     /// 资源并回收并发槽位（不等待取消宽限期，任务已失联视为无需清理）。
     /// `cancel_flag` 置位时发送 `Cancel` 帧触发协作取消，宽限期
     /// （`worker_cancel_grace_ms`）内未收到结果帧才强杀兜底。两者均保持进程池
-    /// 容量恒定（杀一个补一个）。
+    /// 容量恒定（杀一个补一个）。任务名等在 `payload` 内，核心不拆解。
+    /// `task_id` 随 `Cancel` 帧下发给 worker：任务边界上迟到的取消帧据此与
+    /// 目标任务关联，不误杀下一个无辜任务（见 `cancel_frame_bytes`）。
     async fn dispatch(
         &self,
-        name: &str,
+        task_id: &str,
         payload: Vec<u8>,
         cancel_flag: CancelFlag,
         timeout: Duration,
@@ -359,6 +406,11 @@ impl ProcessTaskDispatcher {
                 "worker launch spec must have a non-empty program path".into(),
             ));
         }
+        if num_workers == 0 {
+            // 0 容量信号量会让 dispatch 永远拿不到许可，表现为任务永久挂起；
+            // 启动期显式拒绝，而不是留下一个“构造成功但永不执行”的池。
+            return Err(ActantError::Config("worker pool size must be > 0".into()));
+        }
         let cancel_grace = Duration::from_millis(worker_cancel_grace_ms.max(1));
         let dispatcher = Self {
             launch,
@@ -399,7 +451,7 @@ impl ProcessTaskDispatcher {
     /// `dispatch` 在 `verify`（签名校验失败即提前返回）之前不需要 worker，
     /// 因此校验路径测试无需实际子进程，可纯 Rust 构建。
     #[cfg(test)]
-    fn without_workers(signing_key: Vec<u8>) -> Self {
+    pub(crate) fn without_workers(signing_key: Vec<u8>) -> Self {
         Self {
             launch: WorkerLaunchSpec::default(),
             free_workers: Mutex::new(VecDeque::new()),
@@ -414,7 +466,7 @@ impl ProcessTaskDispatcher {
     }
     /// 在 Unix 下从 `ChildStdin` dup 原始 fd 封装回 tokio `File`，作为取消帧独立写端。
     ///
-    /// Cancel 帧固定 5 字节（< PIPE_BUF 512），dup 后并发写入不会与 hot-path
+    /// Cancel 帧约 43 字节（< PIPE_BUF 512），dup 后并发写入不会与 hot-path
     /// 写交错（POSIX 保证任何 < PIPE_BUF 的单次 write 到 pipe 为原子）。
     /// 非 Unix 返回 `None`，降级为 dispatcher 自身发送 Cancel（语义等价）。
     #[cfg(unix)]
@@ -559,6 +611,7 @@ impl ProcessTaskDispatcher {
                             ?status,
                             "discarding exited worker before dispatch; respawning"
                         );
+                        crate::metrics::inc_worker_process_lost("exited");
                         drop(worker);
                         if discarded >= self.pool_size {
                             // 达到丢弃上限：最后一个死 worker 未经替补即永久
@@ -581,6 +634,7 @@ impl ProcessTaskDispatcher {
                         );
                         // 探测失败时进程可能仍存活；按崩溃路径终止后再丢弃。
                         Self::force_kill(&mut worker.child).await;
+                        crate::metrics::inc_worker_process_lost("probe_failed");
                         if discarded >= self.pool_size {
                             self.lost_without_replacement.fetch_add(1, Ordering::AcqRel);
                             return Err(ActantError::Worker(format!(
@@ -615,26 +669,34 @@ impl ProcessTaskDispatcher {
         // shutdown 后不再回收入池：在途任务结束（或强杀）释放的 worker 直接终止
         // 回收，否则该 worker 塞回队列后无人消费、也无人强杀，父进程存活期间
         // 泄漏一个常驻 Python 子进程。
+        //
+        // 判定与入队必须在同一把队列锁内完成：`shutdown()` 先置标志再取空队列，
+        // 若在标志检查与 `push_back` 之间让出锁，shutdown 可能在取空队列**之后**
+        // 才看到本次入队——worker 永远留在队列里无人回收。
+        let mut queue = self.free_workers.lock();
         if self.shutting_down.load(Ordering::Acquire) {
+            drop(queue);
             let mut worker = worker;
             tokio::spawn(async move {
                 Self::force_kill(&mut worker.child).await;
             });
             return;
         }
-        self.free_workers.lock().push_back(worker);
+        queue.push_back(worker);
     }
 
-    /// 硬超时强杀：不发送 `Cancel`、不等待宽限期，立即终止并替补。
+    /// 强杀一个已崩溃、失联或需回收的 worker 并替补。
     ///
-    /// 硬超时意味着任务已失联（未在时限内返回），无需再给协作清理机会；
-    /// 立即强杀保证计算资源即时释放、槽位即时回收（与取消的宽限语义区分）。
-    async fn kill_and_replace(&self, mut worker: WorkerProc) {
+    /// `reason` 仅用于指标分类（固定枚举，基数有界）。返回替补结果，调用方
+    /// 决定是记录日志还是中止当前 dispatch。
+    async fn kill_and_replace(
+        &self,
+        mut worker: WorkerProc,
+        reason: &'static str,
+    ) -> Result<(), ActantError> {
         Self::force_kill(&mut worker.child).await;
-        if let Err(e) = self.ensure_replacement() {
-            tracing::warn!(error = %e, "failed to respawn worker after hard timeout; pool shrunk");
-        }
-        drop(worker);
+        crate::metrics::inc_worker_process_lost(reason);
+        self.ensure_replacement()
     }
 
     /// 等待取消标志置位后的宽限窗口结束（15ms 轮询，与 `spawn_cancel_poller` 一致）。
@@ -647,14 +709,14 @@ impl ProcessTaskDispatcher {
     /// 轮询取消旗标；置位后保持 `grace` 时长再返回——这段窗口供协作 worker
     /// 经结果臂交付取消结果（poller 已把 Cancel 帧送达，协作任务可在窗口内
     /// 收尾）。窗口耗尽仍无结果帧 ⇒ worker 阻塞在不可中断代码，由调用方
-    /// 直接强杀。强杀侧**不再二次宽限**（原实现两段宽限串行
-    /// ≈ 2×`worker_cancel_grace_ms`，工作流超时强还原实测 4.4s）。
+    /// 直接强杀。强杀侧**不做二次宽限**：宽限只此一段，发帧后再等第二段
+    /// 会把取消延迟翻倍到 ≈ 2×`worker_cancel_grace_ms`。
     async fn wait_for_cancel(flag: &CancelFlag, active: &AtomicBool, grace: Duration) {
         loop {
             if !active.load(Ordering::Relaxed) {
                 return;
             }
-            if flag.load(Ordering::Relaxed) {
+            if flag.is_cancelled() {
                 tokio::time::sleep(grace).await;
                 return;
             }
@@ -699,7 +761,7 @@ impl ProcessTaskDispatcher {
         }
     }
 
-    /// 替补一个已崩溃/被杀的 worker。
+    /// 替补一个已丢失的 worker。
     ///
     /// 替补失败（worker 程序损坏、fork 失败等）时登记 worker 赤字，由 dispatch
     /// 的 [`PoolPermitGuard`] 在 Drop 时 `forget()` 自己的许可收缩信号量，恢复
@@ -716,6 +778,7 @@ impl ProcessTaskDispatcher {
             Ok(worker) => worker,
             Err(e) => {
                 self.lost_without_replacement.fetch_add(1, Ordering::AcqRel);
+                crate::metrics::inc_worker_replacement_failed();
                 return Err(e);
             }
         };
@@ -723,20 +786,11 @@ impl ProcessTaskDispatcher {
         Ok(())
     }
 
-    /// `dispatch` 内派发帧写失败 / 读到 EOF 时的崩溃回收路径。
-    ///
-    /// 返回替补结果：调用方若还要继续使用进程池（写失败重试），必须在替补
-    /// 失败时终止，否则会在空队列上无限等待。
-    async fn recover_crash(&self, mut worker: WorkerProc) -> Result<(), ActantError> {
-        Self::force_kill(&mut worker.child).await;
-        self.ensure_replacement()
-    }
-
     /// 后台任务：轮询 `cancel_flag`，置位时向 worker 发送 `Cancel` 帧。
     /// `active` 标志防止 worker 被释放复用后残留的轮询误发帧。
     ///
     /// 使用独立 dup 出的 `cancel_stdin`：hot-path dispatch 不再与 poller 竞争同一把
-    /// Mutex。Cancel 帧固定 5 字节（< PIPE_BUF），Unix 内核保证 write 原子，不与
+    /// Mutex。Cancel 帧约 43 字节（< PIPE_BUF），Unix 内核保证 write 原子，不与
     /// dispatch 的并发写交错。若 `cancel_stdin` 不可用（非 Unix / dup 失败），
     /// poller 不写帧——worker 收不到通知，协作窗口自然耗尽后由强杀兜底
     /// （宽限时长不变，仅损失协作退出的可能）。
@@ -755,6 +809,7 @@ impl ProcessTaskDispatcher {
         cancel_flag: CancelFlag,
         active: Arc<AtomicBool>,
         writing: Arc<AtomicBool>,
+        task_id: String,
     ) -> (
         tokio::task::JoinHandle<()>,
         tokio::sync::oneshot::Receiver<Option<CancelStdinFile>>,
@@ -776,7 +831,8 @@ impl ProcessTaskDispatcher {
                     }
                     _ = tokio::time::sleep(Duration::from_millis(15)) => {}
                 }
-                if cancel_flag.load(Ordering::Relaxed) {
+                if cancel_flag.is_cancelled() {
+                    let force_after_ms = cancel_flag.force_after_ms();
                     if let Some(c) = cs.as_mut().filter(|_| active.load(Ordering::Relaxed)) {
                         // 先置写帧标记再进入写路径：dispatch 据此得知「不能复用」。
                         // 标记仅在确有写端时置位——无写端（克隆失败）时
@@ -784,7 +840,7 @@ impl ProcessTaskDispatcher {
                         writing.store(true, Ordering::Release);
                         // 取消帧是对正被终止的子进程尽力而为的通知：
                         // 管道已关闭时写入必然失败，由进程组强杀兜底。
-                        Self::write_cancel_frame(c).await;
+                        Self::write_cancel_frame(c, force_after_ms, &task_id).await;
                     }
                     // 归还 cancel_stdin；接收端已丢弃时发送失败，File 随之
                     // Drop 关闭 fd（此路径仅剩 poller panic 的兜底场景）。
@@ -796,21 +852,23 @@ impl ProcessTaskDispatcher {
         (handle, ret_rx, shutdown_tx)
     }
 
-    /// 把 5 字节 Cancel 帧写入 poller 持有的 stdin 克隆。
+    /// 把 Cancel 帧写入 poller 持有的 stdin 克隆。
     #[cfg(unix)]
-    async fn write_cancel_frame(f: &mut CancelStdinFile) {
-        let _ = f.write_all(&CANCEL_FRAME_BYTES).await;
+    async fn write_cancel_frame(f: &mut CancelStdinFile, force_after_ms: u32, task_id: &str) {
+        let _ = f
+            .write_all(&cancel_frame_bytes(force_after_ms, task_id))
+            .await;
         let _ = f.flush().await;
     }
 
     /// Windows：克隆句柄是同步语义，阻塞写经 spawn_blocking 执行（不卡
-    /// runtime 线程）；5 字节帧几乎不可能填满管道缓冲，真正的无进展场景由
+    /// runtime 线程）；约 43 字节的帧几乎不可能填满管道缓冲，真正的无进展场景由
     /// grace 后的强杀兜底。与派发写端的并发交错在 Windows 匿名管道上无
     /// 原子性保证——cancel 是该 worker 的终局事件，最坏情形（帧交错损坏
     /// 一个 dispatch 帧）随强杀与替补一并恢复。
     #[cfg(not(unix))]
-    async fn write_cancel_frame(f: &mut CancelStdinFile) {
-        let frame = CANCEL_FRAME_BYTES;
+    async fn write_cancel_frame(f: &mut CancelStdinFile, force_after_ms: u32, task_id: &str) {
+        let frame = cancel_frame_bytes(force_after_ms, task_id);
         let mut dup = match f.try_clone() {
             Ok(dup) => dup,
             Err(_) => return,
@@ -833,6 +891,27 @@ impl ProcessTaskDispatcher {
     /// 第二个返回值为 `true` 表示 poller 已进入写帧阶段，worker stdin 上可能残留
     /// 完整或部分 Cancel 帧，复用会让残留帧与下一任务的 Dispatch 帧失步——
     /// 调用方应回收该 worker 而非复用。
+    /// worker 去留三臂（结果 / 取消 / 超时）的公共收口：
+    /// 标记非活跃 → 停取消 poller → 把 poller 归还的 stdin 挂回 worker。
+    /// 返回 `cancel_maybe_written`（结果臂据此判定取消与完成的竞态）。
+    /// 三臂各写一份会在「先停 poller 再处置 worker」的顺序上漂移。
+    /// 写失败臂不在此列：它失败于 poller 启动之前（send_frame 先于
+    /// spawn_cancel_poller），无 poller/stdin 可停，直接处置 worker。
+    async fn deactivate(
+        active: &AtomicBool,
+        shutdown_tx: tokio::sync::oneshot::Sender<()>,
+        canceller: tokio::task::JoinHandle<()>,
+        cancel_stdin_rx: tokio::sync::oneshot::Receiver<Option<CancelStdinFile>>,
+        writing: &AtomicBool,
+        worker: &mut WorkerProc,
+    ) -> bool {
+        active.store(false, Ordering::Relaxed);
+        let (cancel_stdin, maybe_written) =
+            Self::stop_cancel_poller(shutdown_tx, canceller, cancel_stdin_rx, writing).await;
+        worker.cancel_stdin = cancel_stdin;
+        maybe_written
+    }
+
     async fn stop_cancel_poller(
         shutdown_tx: tokio::sync::oneshot::Sender<()>,
         canceller: tokio::task::JoinHandle<()>,
@@ -875,19 +954,27 @@ const METRIC_TASK_HANDLER_MS: &str = "task.handler_ms";
 /// 同时识别从属指标边带：以 ``actant_metric:`` 开头、形如
 /// ``<name>=<value_ms>`` 的行，汇入对应 OTel histogram（当前仅
 /// [`METRIC_TASK_HANDLER_MS`]）；其余行原样作为日志透传，不改变可观测性契约。
-async fn drain_stderr(mut stderr: ChildStderr, log_tap: Option<EventTap>) {
-    let mut lines = tokio::io::BufReader::new(&mut stderr).lines();
+async fn drain_stderr(stderr: ChildStderr, log_tap: Option<EventTap>) {
+    // 字节级读行 + lossy 解码：`lines()` 对无效 UTF-8 会让整条流失败——
+    // 整体 break 会让 stderr 无人读，任务持续写 stderr 将阻塞 worker 直至
+    // 强杀。worker 已注入 PYTHONUTF8=1 使非 UTF-8 字节在受控部署中不可达；
+    // 字节级路径保留作为对未受控环境（用户自备解释器/代码页）的自愈兜底，
+    // 无效字节就地降级为替换字符。
+    let mut reader = tokio::io::BufReader::new(stderr);
+    let mut buf = Vec::with_capacity(256);
     loop {
-        let line = match lines.next_line().await {
-            Ok(Some(line)) => line,
-            // stderr 断连/IO 异常：日志流静默截断会让排障失去 worker 视角，
-            // 必须留痕（worker 即将退出属正常 EOF，Ok(None) 走既有退出路径）。
-            Ok(None) => break,
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break, // EOF：worker 退出属正常路径。
+            Ok(_) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "worker stderr stream failed; log sideband truncated");
                 break;
             }
-        };
+        }
+        let line = String::from_utf8_lossy(&buf)
+            .trim_end_matches(['\n', '\r'])
+            .to_owned();
         if let Some(value) = line.strip_prefix(METRIC_LINE_PREFIX) {
             if let Some((name, value_ms)) = value.split_once('=') {
                 if let Ok(ms) = value_ms.trim().parse::<u64>() {
@@ -932,21 +1019,20 @@ async fn drain_stderr(mut stderr: ChildStderr, log_tap: Option<EventTap>) {
     }
 }
 
-/// 提供兼容构造入口以便 `RuntimeBuilder` 以 `Arc<dyn TaskDispatcher>` 注入。
-///
-/// 使用独立的 trait 对象封装，避免 `ProcessTaskDispatcher` 直接实现 trait 时
-/// 与测试用 `StubDispatcher` 的手写实现冲突（无实际冲突，仅为 API 清晰）。
+/// `TaskDispatcher` 的唯一内置实现：进程池 + MAC 校验 + 协作取消。
 #[async_trait::async_trait]
 impl TaskDispatcher for ProcessTaskDispatcher {
     async fn dispatch(
         &self,
-        _name: &str,
+        task_id: &str,
         payload: Vec<u8>,
         cancel_flag: CancelFlag,
         timeout: Duration,
     ) -> crate::common::Result<Vec<u8>> {
-        let verified = crate::common::payload::verify(&self.signing_key, &payload)
-            .map_err(|e| ActantError::Internal(format!("payload verification: {e}")))?;
+        // MAC 校验失败是外部可触发的事实（伪造/集群密钥不一致），
+        // `verify` 直接返回 `Unauthorized`，无需在此重新归类。
+        // payload 在此之后不再使用，按值传入以走 verify 的零拷贝路径。
+        let verified = crate::common::payload::verify(&self.signing_key, payload)?;
         // 领用并发槽位（容量 = 进程池大小），确保公平获取空闲 worker。
         // 守卫负责在 worker 永久丢失且替补失败时 forget 许可收缩信号量。
         // `_` 前缀仅消音「未读」警告：带 Drop 的绑定仍存活到函数结束。
@@ -977,15 +1063,19 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                 // 与 poller 共享的写帧标记：poller 进入写 Cancel 路径前置位，dispatch
                 // 在 poller 退出后据此判断 worker stdin 是否可能残留过期 Cancel 帧。
                 let writing = Arc::new(AtomicBool::new(false));
-                let (canceller, cancel_stdin_rx, shutdown_tx) = Self::spawn_cancel_poller(
-                    cancel_stdin,
-                    cancel_flag.clone(),
-                    active.clone(),
-                    writing.clone(),
-                );
 
                 match worker.send_frame(FRAME_DISPATCH, &verified).await {
                     Ok(()) => {
+                        // Dispatch 帧写完后再启动 poller：预取消场景下 Cancel 帧
+                        // 必然排在 Dispatch 之后。反序会让 Cancel 先到，worker
+                        // 把它当作无当前任务的陈旧帧忽略，随后 Dispatch 照常执行。
+                        let (canceller, cancel_stdin_rx, shutdown_tx) = Self::spawn_cancel_poller(
+                            cancel_stdin,
+                            cancel_flag.clone(),
+                            active.clone(),
+                            writing.clone(),
+                            task_id.to_string(),
+                        );
                         break (
                             worker,
                             shutdown_tx,
@@ -993,26 +1083,19 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                             cancel_stdin_rx,
                             active,
                             writing,
-                        )
+                        );
                     }
                     Err(e) => {
-                        // 先停 poller 再处置 worker，避免残留 Cancel 帧。
-                        active.store(false, Ordering::Relaxed);
-                        let (cancel_stdin, _) = Self::stop_cancel_poller(
-                            shutdown_tx,
-                            canceller,
-                            cancel_stdin_rx,
-                            &writing,
-                        )
-                        .await;
-                        worker.cancel_stdin = cancel_stdin;
-                        let cancelled = cancel_flag.load(Ordering::Relaxed);
+                        // poller 尚未启动，无帧可回收：直接处置 worker。
+                        let cancelled = cancel_flag.is_cancelled();
                         if retried || cancelled {
                             tracing::warn!(
                                 error = %e,
                                 "worker dispatch write failed; no retry left"
                             );
-                            if let Err(re) = self.recover_crash(worker).await {
+                            if let Err(re) =
+                                self.kill_and_replace(worker, "dispatch_write_failed").await
+                            {
                                 tracing::warn!(error = %re, "failed to respawn worker; pool shrunk");
                             }
                             return if cancelled {
@@ -1028,7 +1111,9 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                             "worker dispatch write failed; replacing worker and retrying once"
                         );
                         // 替补失败时不能进入下一轮：pop_worker 会在空队列上等待。
-                        if let Err(re) = self.recover_crash(worker).await {
+                        if let Err(re) =
+                            self.kill_and_replace(worker, "dispatch_write_failed").await
+                        {
                             return Err(ActantError::Worker(format!(
                                 "worker terminated before dispatch ({e}); \
                                  failed to spawn replacement: {re}"
@@ -1045,13 +1130,17 @@ impl TaskDispatcher for ProcessTaskDispatcher {
             // 避免把已完成任务误判为 Cancelled/Timeout 并杀掉 worker。
             biased;
             result = worker.read_result_frame() => {
-                active.store(false, Ordering::Relaxed);
                 // 先等 poller 彻底退出再决定 worker 去留：保证「poller 检查 active →
                 // 写 Cancel 帧」与释放/复用互斥，过期帧不会落入复用的 worker。
-                let (cancel_stdin, cancel_maybe_written) =
-                    Self::stop_cancel_poller(shutdown_tx, canceller, cancel_stdin_rx, &writing)
-                        .await;
-                worker.cancel_stdin = cancel_stdin;
+                let cancel_maybe_written = Self::deactivate(
+                    &active,
+                    shutdown_tx,
+                    canceller,
+                    cancel_stdin_rx,
+                    &writing,
+                    &mut worker,
+                )
+                .await;
                 match result {
                     Ok(Some(body)) => {
                         if cancel_maybe_written {
@@ -1060,7 +1149,7 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                             tracing::warn!(
                                 "cancel frame raced with task completion; recycling worker"
                             );
-                            if let Err(e) = self.recover_crash(worker).await {
+                            if let Err(e) = self.kill_and_replace(worker, "cancel_race").await {
                                 tracing::warn!(error = %e, "failed to respawn worker; pool shrunk");
                             }
                         } else {
@@ -1071,7 +1160,7 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                     Ok(None) => {
                         // EOF：worker 崩溃退出。替补后返回错误。
                         tracing::warn!("worker encountered EOF (crash) while reading result");
-                        if let Err(e) = self.recover_crash(worker).await {
+                        if let Err(e) = self.kill_and_replace(worker, "eof").await {
                             tracing::warn!(error = %e, "failed to respawn worker; pool shrunk");
                         }
                         Err(ActantError::Worker(
@@ -1079,7 +1168,7 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                         ))
                     }
                     Err(e) => {
-                        if let Err(re) = self.recover_crash(worker).await {
+                        if let Err(re) = self.kill_and_replace(worker, "result_read_error").await {
                             tracing::warn!(error = %re, "failed to respawn worker; pool shrunk");
                         }
                         Err(e)
@@ -1090,36 +1179,41 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                 // 第一段宽限（wait_for_cancel 内）是协作窗口：Cancel 帧已由
                 // poller 送达（cancel_stdin 克隆失败时无帧可发），窗口内无结果帧
                 // ⇒ worker 阻塞在不可中断代码（或从未收到通知）。两者都只剩
-                // 强杀一条路——发帧后二次宽限是纯死等（原实现两段宽限串行，
-                // 取消延迟翻倍），直接强杀并替补保持池容量。
-                active.store(false, Ordering::Relaxed);
-                let (cancel_stdin, _) = Self::stop_cancel_poller(
+                // 强杀一条路——发帧后二次宽限是纯死等（取消等待臂已给过
+                // 宽限，再等只会把取消延迟翻倍），直接强杀并替补保持池容量。
+                Self::deactivate(
+                    &active,
                     shutdown_tx,
                     canceller,
                     cancel_stdin_rx,
                     &writing,
+                    &mut worker,
                 )
                 .await;
-                worker.cancel_stdin = cancel_stdin;
                 tracing::warn!("task cancelled, grace elapsed without cooperative result; killing worker");
-                if let Err(e) = self.recover_crash(worker).await {
+                if let Err(e) = self
+                    .kill_and_replace(worker, "cancel_grace_exceeded")
+                    .await
+                {
                     tracing::warn!(error = %e, "failed to respawn worker; pool shrunk");
                 }
                 Err(ActantError::Cancelled("task cancelled".into()))
             }
             _ = tokio::time::sleep(timeout) => {
-                active.store(false, Ordering::Relaxed);
-                let (cancel_stdin, _) = Self::stop_cancel_poller(
+                Self::deactivate(
+                    &active,
                     shutdown_tx,
                     canceller,
                     cancel_stdin_rx,
                     &writing,
+                    &mut worker,
                 )
                 .await;
-                worker.cancel_stdin = cancel_stdin;
                 tracing::warn!(timeout_ms = timeout.as_millis(), "task hard-timeout, killing worker");
                 // 硬超时：任务已失联，立即强杀即时释放资源（不等取消宽限期）。
-                self.kill_and_replace(worker).await;
+                if let Err(e) = self.kill_and_replace(worker, "hard_timeout").await {
+                    tracing::warn!(error = %e, "failed to respawn worker after hard timeout; pool shrunk");
+                }
                 Err(ActantError::Timeout(format!(
                     "task timed out after {}ms",
                     timeout.as_millis()

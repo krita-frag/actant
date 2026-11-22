@@ -26,6 +26,11 @@ from actant._internal.tasks.context import _DispatchTaskContext, _task_context_s
 from actant._internal.tasks.helpers import (
     _PAYLOAD_VERSION,
     MAX_FRAME_BYTES,
+    RESULT_FLAG_FAILURE,
+    RESULT_FLAG_SUCCESS,
+    V2_HEADER_STRUCT,
+    V2_TASK_ID_LEN_OFFSET,
+    V2_TASK_ID_OFFSET,
     _ensure_picklable,
     _execute_with_retries,
 )
@@ -34,8 +39,9 @@ from actant._internal.tasks.ref import _resolve_ref_arg
 # 帧类型常量（与 Rust `ProcessTaskDispatcher` 保持一致）。
 FRAME_DISPATCH = 0x01
 FRAME_CANCEL = 0x02
-FRAME_RESULT = 0x02
-FRAME_SHUTDOWN = 0x03
+# Result 必须与 Cancel 区分：同值靠方向区分时，任何一侧误写/回显都会
+# 把 Cancel 当 Result 解析。
+FRAME_RESULT = 0x04
 
 # 帧头 = 4 字节小端长度 + 1 字节类型。
 _FRAME_HEADER = struct.Struct("<IB")
@@ -186,9 +192,8 @@ def _write_frame(stream: Any, msg_type: int, body: bytes = b"") -> None:
     stream.flush()
 
 
-# v2 Dispatch 头部固定前缀（小端）：version u8 + retries u32 + retry_delay_ms u32 + task_id_len u16。
-# 其后跟随 task_id 字节、workflow_id_len u16、workflow_id 字节，剩余为 cloudpickle(func,args,kwargs)。
-_V2_HEADER_STRUCT = struct.Struct("<BIIH")
+# v2 Dispatch 头部固定前缀由 helpers 单点定义；其后跟随 task_id 字节、
+# workflow_id_len u16、workflow_id 字节，剩余为 cloudpickle(func,args,kwargs)。
 
 
 def _parse_dispatch_payload(
@@ -208,12 +213,12 @@ def _parse_dispatch_payload(
     版本字节非 ``_PAYLOAD_VERSION`` 或数据截断时抛 ``ValueError``，由调用方作
     协议损坏走防御分支（不影响协议循环）。
     """
-    if len(body) < _V2_HEADER_STRUCT.size:
+    if len(body) < V2_HEADER_STRUCT.size:
         raise ValueError("dispatch payload too short for v2 header")
-    version, retries, retry_delay_ms, tid_len = _V2_HEADER_STRUCT.unpack_from(body)
+    version, retries, retry_delay_ms, tid_len = V2_HEADER_STRUCT.unpack_from(body)
     if version != _PAYLOAD_VERSION:
         raise ValueError(f"unsupported dispatch payload version: {version}")
-    offset = _V2_HEADER_STRUCT.size
+    offset = V2_HEADER_STRUCT.size
     # 逐字段严格检查截断：切片静默截短会把残缺字节解码成错误值（如把下一字段
     # 的字节当 task_id 尾部），必须显式拒绝。
     # task_id 之后还需 workflow_id_len 的 2 字节头。
@@ -240,7 +245,6 @@ def _parse_dispatch_payload(
 # 前提：worker 单任务单线程（同一时刻至多执行一个任务），模块级对象无共享竞态。
 _dump_buffer = io.BytesIO()
 _dump_pickler = cloudpickle.Pickler(_dump_buffer)
-_load_buffer = io.BytesIO()
 
 
 def _reuse_pack(obj: Any) -> bytes:
@@ -253,16 +257,14 @@ def _reuse_pack(obj: Any) -> bytes:
 
 
 def _reuse_unpack(data: bytes) -> Any:
-    """经复用的输入缓冲区反序列化 ``data``。
+    """反序列化任务帧正文。
 
-    仅复用 ``BytesIO`` 而非 Unpickler 实例——Unpickler 跨 pickle 保留读取状态，复用
-    不安全；此处省去每次新建输入缓冲的分配，解析本身仍由 ``cloudpickle.load`` 完成。
+    与 pack 侧不同，unpack 不经复用缓冲：``cloudpickle.loads`` 直接从 bytes
+    读取，经 BytesIO 中转会多一次 O(n) 全量拷贝（帧上限 256MB，MB 级结果
+    上是纯浪费）。仅复用 Pickler 也不安全——Unpickler 跨 pickle 保留读取
+    状态，复用有串扰风险。
     """
-    _load_buffer.seek(0)
-    _load_buffer.truncate(0)
-    _load_buffer.write(data)
-    _load_buffer.seek(0)
-    return cloudpickle.load(_load_buffer)
+    return cloudpickle.loads(data)
 
 
 # 指标边带行前缀：父进程 `drain_stderr` 据此识别行内容是从属指标而非日志。
@@ -291,34 +293,82 @@ def _elapsed_ms(elapsed_s: float) -> int:
 class _CancelHolder:
     """把 stdin 读取线程的 ``Cancel`` 帧与执行线程的任务取消事件关联起来。
 
-    - ``set_current(evt)`` 在开始执行新任务前调用，记录当前任务取消事件。
-    - ``cancel()`` 由读取线程在收到 ``Cancel`` 帧时调用。
-    - 若 ``cancel()`` 先于 ``set_current``（Rust 在任务派发后立即取消，但取帧
-      尚未完成），标记 ``pending``，下一次 ``set_current`` 立即生效——避免预取消遗漏。
+    - ``set_current(evt, task_id)`` 在开始执行新任务前调用，记录当前任务的
+      取消事件与 task_id。
+    - ``set_context(ctx)`` 在任务上下文建立后调用；``force_after_ms > 0`` 时
+      由上下文启动宽限定时器，到期后执行 ``on_cancel`` 清理钩子。
+    - ``cancel(task_id, force_after_ms)`` 由读取线程在收到 ``Cancel`` 帧时调用。
+    - **task_id 关联**：Cancel 帧携带目标任务 id（Rust 侧 poller 写入）。取消
+      与上一任务已在任务边界交错时（``current`` 为 ``None``），取消帧可能属于
+      刚结束的上一任务——按 task_id 匹配才记 pending，不匹配（属于已结束任务）
+      直接忽略。无 task_id 的旧帧保留原 pending 语义。
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._current: threading.Event | None = None
-        self._pending = False
+        self._current_task_id: str = ""
+        self._context: Any = None
+        self._pending_task_id: str | None = None
+        self._pending_force_ms: int | None = None
 
-    def set_current(self, evt: threading.Event) -> None:
+    def set_current(self, evt: threading.Event, task_id: str) -> None:
         with self._lock:
             self._current = evt
-            if self._pending:
+            self._current_task_id = task_id
+            if self._pending_task_id is not None and (
+                self._pending_task_id == task_id or self._pending_task_id == ""
+            ):
                 evt.set()
-                self._pending = False
+            self._pending_task_id = None
+            self._pending_force_ms = None
 
     def clear_current(self) -> None:
         with self._lock:
             self._current = None
 
-    def cancel(self) -> None:
+    def set_context(self, ctx: Any) -> None:
+        """登记当前任务的 ``TaskContext``；若取消先到，立即补上宽限定时器。"""
+        with self._lock:
+            self._context = ctx
+            force_ms = self._pending_force_ms
+            self._pending_force_ms = None
+        if force_ms is not None:
+            self._apply_context_cancel(ctx, force_ms)
+
+    def clear_context(self, ctx: Any) -> None:
+        with self._lock:
+            if self._context is ctx:
+                self._context = None
+
+    def cancel(self, task_id: str, force_after_ms: int = 0) -> None:
         with self._lock:
             if self._current is not None:
+                if task_id and task_id != self._current_task_id:
+                    # 迟到的取消帧属于已结束的上一任务：不置位当前事件。
+                    return
                 self._current.set()
             else:
-                self._pending = True
+                # 任务边界：仅当帧携带 task_id（新协议）才记 pending；无
+                # task_id 的旧帧无法关联，保留原语义立即生效于下一任务。
+                self._pending_task_id = task_id if task_id else ""
+            ctx = self._context
+            if ctx is None:
+                self._pending_force_ms = force_after_ms
+                return
+        self._apply_context_cancel(ctx, force_after_ms)
+
+    @staticmethod
+    def _apply_context_cancel(ctx: Any, force_after_ms: int) -> None:
+        """把取消落地到执行进程的上下文。
+
+        ``force_after_ms > 0`` 时只启动宽限定时器：任务在宽限内协作退出则由
+        检查点立即调用清理钩子；不退出则由定时器兜底。``0`` 表示立即调用。
+        """
+        if force_after_ms > 0:
+            ctx._start_force_timer(force_after_ms / 1000.0)
+        else:
+            ctx._cancel()
 
 
 class _WorkerCancelToken:
@@ -366,10 +416,13 @@ class _StdoutLogProxy:
         self._buf: list[str] = []
 
     def write(self, text: str) -> int:
+        # 无换行的写入只入缓冲、不做拼接：逐字符/逐段输出（``end=""`` 循环）
+        # 若每次都 join 全部缓冲会退化为 O(n²)。
+        if "\n" not in text:
+            self._buf.append(text)
+            return len(text)
         self._buf.append(text)
         joined = "".join(self._buf)
-        if "\n" not in joined:
-            return len(text)
         self._buf = []
         *lines, rest = joined.split("\n")
         for line in lines:
@@ -391,6 +444,21 @@ class _StdoutLogProxy:
         return getattr(self._real, name)
 
 
+class _EdgeHandler(logging.Handler):
+    """root logger handler：把任务日志写成 stderr 边带行（带 task_id）。"""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__()
+        self._task_id = task_id
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = self.format(record)
+        except Exception:
+            message = record.getMessage()
+        _emit_task_log(self._task_id, record.levelname, message)
+
+
 class _TaskLogScope:
     """任务执行期的日志捕获作用域：root logger handler + stdout 文本层代理。
 
@@ -405,24 +473,14 @@ class _TaskLogScope:
         self._real_stdout: Any = None
 
     def __enter__(self) -> _TaskLogScope:
-        task_id = self._task_id
-
-        class _EdgeHandler(logging.Handler):
-            def emit(self, record: logging.LogRecord) -> None:
-                try:
-                    message = self.format(record)
-                except Exception:
-                    message = record.getMessage()
-                _emit_task_log(task_id, record.levelname, message)
-
-        handler = _EdgeHandler()
+        handler = _EdgeHandler(self._task_id)
         handler.setLevel(logging.WARNING)
         handler.setFormatter(logging.Formatter("%(name)s: %(message)s"))
         root = logging.getLogger()
         root.addHandler(handler)
         self._handler = handler
         self._real_stdout = sys.stdout
-        sys.stdout = _StdoutLogProxy(sys.stdout, task_id)
+        sys.stdout = _StdoutLogProxy(sys.stdout, self._task_id)
         return self
 
     def __exit__(self, *exc: Any) -> None:
@@ -436,12 +494,40 @@ class _TaskLogScope:
             logging.getLogger().removeHandler(self._handler)
 
 
-def _run_dispatch(payload: bytes, cancel_event: threading.Event) -> bytes:
+def _peek_task_id(payload: bytes) -> str:
+    """从 v2 Dispatch 载荷头部提取 task_id（仅取消关联用）。
+
+    布局见 ``helpers._build_v2_envelope``；偏移量由 ``helpers`` 的
+    ``V2_TASK_ID_LEN_OFFSET`` / ``V2_TASK_ID_OFFSET`` 单点定义，与
+    ``_parse_dispatch_payload`` 共用同一结构。解析失败返回空串。
+    """
+    try:
+        if len(payload) < V2_TASK_ID_OFFSET or payload[0] != _PAYLOAD_VERSION:
+            return ""
+        tid_len = int.from_bytes(
+            payload[V2_TASK_ID_LEN_OFFSET:V2_TASK_ID_OFFSET], "little"
+        )
+        end = V2_TASK_ID_OFFSET + tid_len
+        if tid_len == 0 or len(payload) < end:
+            return ""
+        return payload[V2_TASK_ID_OFFSET:end].decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _run_dispatch(
+    payload: bytes,
+    cancel_event: threading.Event,
+    cancel_holder: _CancelHolder,
+    task_id: str = "",
+) -> bytes:
     """解析 v2 任务载荷并执行，返回与 generic handler 兼容的结果字节。
 
     Rust 已校验载荷完整性，此处直接解析。控制元数据来自紧凑头部，函数载荷经
-    ``cloudpickle`` 反序列化；异常与成功统一编码为 ``cloudpickle.dumps((success,
-    payload_obj))``，跨进程回传。
+    ``cloudpickle`` 反序列化；异常与成功统一编码为
+    ``[1B 成功标志][cloudpickle(payload_obj)]``，跨进程回传。``task_id`` 由
+    main 预解析传入（取消关联用），此处重新解析出的值与其一致——不一致只出现
+    在损坏帧，以内部解析为准。
     """
     try:
         retries, retry_delay_ms, task_id, workflow_id, func_payload = _parse_dispatch_payload(
@@ -463,14 +549,20 @@ def _run_dispatch(payload: bytes, cancel_event: threading.Event) -> bytes:
     # 硬超时由 Rust 进程池对 worker 子进程强杀实施，此处不传 timeout。
     token = _WorkerCancelToken(cancel_event)
     ctx = _DispatchTaskContext(task_id, workflow_id, token)
-    # 无 Runtime：事件（started/completed/failed...）由 Rust Worker 在父进程侧
-    # 发布；子进程内 silent=True 抑制 TaskLifecycle emit，避免依赖 parent runtime。
+    # 生命周期事件（started/completed/failed/retried...）不在子进程发布：
+    # 子进程无父 runtime 的事件通道，父进程在结果回调与重试裁决处发布。
     with _task_context_scope(ctx), _TaskLogScope(task_id):
+        cancel_holder.set_context(ctx)
         t0 = time.monotonic()
-        success, payload_obj = _execute_with_retries(
-            func, args, kwargs, retries, retry_delay_ms,
-            task_id, workflow_id, token, silent=True,
-        )
+        try:
+            success, payload_obj = _execute_with_retries(
+                func, args, kwargs, retries, retry_delay_ms,
+                task_id, token,
+            )
+        finally:
+            cancel_holder.clear_context(ctx)
+            # 任务已退出：未触发的宽限定时器不再有意义，避免稍后误报。
+            ctx.close()
     # 任务实际执行时段内（含重试的全部尝试）耗时上报到 stderr 边带，由父进程
     # drain_stderr 汇入 actant.tasks.handler_ms 直方图——保持进程池隔离后可观测性
     # 不丢失。指标名与 Rust 侧 METRIC_TASK_HANDLER_MS 是跨语言契约，改名须两侧同步。
@@ -479,14 +571,32 @@ def _run_dispatch(payload: bytes, cancel_event: threading.Event) -> bytes:
 
 
 def _pack_result(success: bool, payload_obj: Any) -> bytes:
+    """编码结果帧：``[1B 成功标志][cloudpickle(payload)]``（见 helpers 常量）。"""
+    flag = RESULT_FLAG_SUCCESS if success else RESULT_FLAG_FAILURE
     try:
-        return _reuse_pack((success, payload_obj))
+        return flag + _reuse_pack(payload_obj)
     except Exception:
         # 结果不可序列化：退化为携带类型与消息的 RuntimeError，
         # 与线程池后端 `_ensure_picklable` 的行为一致。
-        return _reuse_pack(
-            (False, RuntimeError(f"unserializable result: {payload_obj!r}"))
+        return RESULT_FLAG_FAILURE + _reuse_pack(
+            RuntimeError(f"unserializable result: {payload_obj!r}")
         )
+
+
+def _parse_cancel_frame_body(body: bytes) -> tuple[int, str]:
+    """解析 Cancel 帧正文，返回 ``(force_after_ms, task_id)``。
+
+    布局（Rust ``cancel_frame_bytes`` 同构）：``force_after_ms u32`` +
+    ``task_id_len u16`` + task_id。旧帧（仅 force_after 或空正文）task_id
+    兼容为空串；截断的 task_id 按实际可得字节截取（长度字段由父端保证）。
+    """
+    force_after_ms = int.from_bytes(body[:4], "little") if len(body) >= 4 else 0
+    task_id = ""
+    if len(body) >= 6:
+        tid_len = int.from_bytes(body[4:6], "little")
+        if tid_len and len(body) >= 6 + tid_len:
+            task_id = body[6 : 6 + tid_len].decode("utf-8", errors="replace")
+    return force_after_ms, task_id
 
 
 def _reader_loop(
@@ -495,7 +605,7 @@ def _reader_loop(
     cancel_holder: _CancelHolder,
     shutdown_event: threading.Event,
 ) -> None:
-    """持续读取 stdin 的读取线程循环。处理 Dispatch / Cancel / Shutdown 帧。"""
+    """持续读取 stdin 的读取线程循环。处理 Dispatch / Cancel 帧。"""
     while True:
         try:
             frame = _read_frame(stdin)
@@ -516,11 +626,8 @@ def _reader_loop(
         if msg_type == FRAME_DISPATCH:
             dispatch_queue.put(body)
         elif msg_type == FRAME_CANCEL:
-            cancel_holder.cancel()
-        elif msg_type == FRAME_SHUTDOWN:
-            shutdown_event.set()
-            dispatch_queue.put(None)
-            return
+            force_after_ms, task_id = _parse_cancel_frame_body(body)
+            cancel_holder.cancel(task_id, force_after_ms)
 
 
 def _restore_process_state(cwd: str, env: dict[str, str]) -> None:
@@ -566,10 +673,14 @@ def main() -> int:
         payload = dispatch_queue.get()
         if payload is None:
             break
+        # Cancel 帧关联需要 task_id：在 set_current 前从 v2 头部解析（固定
+        # 偏移 11 字节后跟随 task_id，见 _build_v2_envelope 布局注释）。
+        # 解析失败（损坏帧）用空串——取消关联退化为旧行为，不影响执行路径。
+        task_id = _peek_task_id(payload)
         cancel_event = threading.Event()
-        cancel_holder.set_current(cancel_event)
+        cancel_holder.set_current(cancel_event, task_id)
         try:
-            result = _run_dispatch(payload, cancel_event)
+            result = _run_dispatch(payload, cancel_event, cancel_holder, task_id)
         except BaseException as exc:  # 防御：任何异常都转成结果帧，保协议不中断
             result = _pack_result(False, _ensure_picklable(exc))
         finally:

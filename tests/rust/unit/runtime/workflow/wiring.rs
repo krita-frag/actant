@@ -64,11 +64,13 @@ async fn make_wiring(node_id_str: &str) -> TestWiring {
         .await
         .unwrap();
 
-    let failover = Arc::new(FailoverManager::new(
+    let failover = Arc::new(FailoverManager::with_config(
         node_id.clone(),
         transport.clone(),
         actor_system.clone(),
         workflow_actor_id.clone(),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
 
     let gossip = DagGossip::new(
@@ -84,6 +86,7 @@ async fn make_wiring(node_id_str: &str) -> TestWiring {
         .unwrap();
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: transport,
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -104,6 +107,7 @@ async fn inbound_heartbeat_creates_peer_with_capacity() {
     let wiring = make_wiring("node-wire-A").await;
 
     let hb = crate::common::NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: std::collections::BTreeMap::new(),
         platform: None,
@@ -144,12 +148,17 @@ async fn inbound_heartbeat_creates_peer_with_capacity() {
 async fn inbound_claim_records_lease() {
     let wiring = make_wiring("node-wire-E").await;
 
-    // 远端节点 node-wire-F 广播它接管了 wf-wire-2。
-    let claim = crate::common::WireMessage::OrchestratorClaim(crate::common::OrchestratorClaim {
-        node_id: NodeId::from("node-wire-F".to_string()),
-        workflow_id: WorkflowId::from("wf-wire-2"),
-        timestamp_ms: crate::common::epoch_millis(),
-    });
+    // 远端节点 node-wire-F 广播它接管了 wf-wire-2（空签名 = 无签名集群的降级形态）。
+    let claim = crate::common::WireMessage::SignedOrchestratorClaim(
+        crate::common::SignedOrchestratorClaim {
+            claim: crate::common::OrchestratorClaim {
+                node_id: NodeId::from("node-wire-F".to_string()),
+                workflow_id: WorkflowId::from("wf-wire-2"),
+                timestamp_ms: crate::common::epoch_millis(),
+            },
+            signature: vec![],
+        },
+    );
     let envelope = crate::common::WireEnvelope::wrap(claim).expect("wire envelope wrap");
     let payload = crate::runtime::workflow::messaging::encode(&envelope).expect("encode");
     wiring

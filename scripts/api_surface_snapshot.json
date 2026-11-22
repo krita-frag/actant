@@ -34,13 +34,10 @@
       "__next__"
     ],
     "PyCapabilityRuntime": [
-      "builtin_capabilities",
-      "emit",
       "new",
       "perform",
       "perform_async",
-      "perform_batch_async",
-      "registered_capabilities"
+      "perform_batch_async"
     ],
     "PyFailoverConfig": [
       "failure_timeout_ms",
@@ -66,7 +63,6 @@
       "dns_origin_domain",
       "event_channel_capacity",
       "gossip_bootstrap_peers",
-      "hlc_max_drift_ms",
       "listen_ip",
       "listen_port",
       "max_message_size",
@@ -79,7 +75,6 @@
     ],
     "PyNode": [
       "__repr__",
-      "metadata",
       "name",
       "new",
       "payload",
@@ -95,18 +90,15 @@
       "delay_ms",
       "max_delay_ms",
       "max_retries",
-      "new",
-      "to_bytes"
+      "new"
     ],
     "PyRuntimeCore": [
-      "_record_capability_invocation",
-      "_record_capability_invocations",
       "_test_close_peer",
       "_test_delay_heartbeat",
-      "_test_inject_hlc_drift",
       "_test_reopen_peer",
       "add_gossip_peer",
       "add_workflow_node",
+      "backup_data_dir",
       "backup_to",
       "batch_progress",
       "broadcast_cancel",
@@ -124,6 +116,7 @@
       "get_workflow_journal",
       "get_workflow_state",
       "get_workflow_state_summary",
+      "is_draining",
       "list_workflows",
       "listen_addresses",
       "max_concurrent_tasks",
@@ -155,12 +148,12 @@
       "value_ref_parts",
       "value_store",
       "wait_wait_point",
-      "wait_wait_point_async"
+      "wait_wait_point_async",
+      "worker_state"
     ],
     "PyStoreConfig": [
       "__repr__",
       "data_dir",
-      "flush_interval_ms",
       "map_size",
       "max_dbs",
       "new",
@@ -206,7 +199,6 @@
     "ActantError",
     "AsyncResult",
     "FlowHandle",
-    "Layer",
     "Ref",
     "Runtime",
     "__version__",
@@ -218,39 +210,31 @@
     "host_flows",
     "metrics_text",
     "perform",
+    "perform_batch",
     "start_flow",
     "task",
     "use_runtime"
   ],
   "python_namespaces": {
-    "actant.aio": [
-      "AsyncDriver",
-      "AsyncFlowContext",
-      "ask",
-      "flow",
-      "gather",
-      "perform",
-      "perform_batch"
-    ],
     "actant.capabilities": [
+      "CapabilityMeta",
       "EffectKind",
-      "RetryCtx",
-      "RouteCtx",
-      "ScheduleCtx",
-      "StoreHandler",
       "StoreReq",
       "TaskEvent",
-      "TaskLifecycleHandler",
-      "ValueStoreHandler",
       "ValueStoreReq",
-      "WorkflowEvent",
-      "WorkflowLifecycleHandler"
+      "WorkflowEvent"
+    ],
+    "actant.driver": [
+      "EventLoopDriver",
+      "FlowDriver",
+      "shutdown_driver"
     ],
     "actant.effects": [
       "ask",
       "emit",
       "impossible",
-      "perform"
+      "perform",
+      "perform_batch"
     ],
     "actant.exceptions": [
       "ActantError",
@@ -277,11 +261,22 @@
       "raise_for_kind",
       "raise_for_state"
     ],
+    "actant.ext": [
+      "Dialer",
+      "NodeView",
+      "PeerBeacon",
+      "PlacementContext",
+      "PlacementDecision",
+      "PlacementPolicy",
+      "RuntimeConfigBuilder",
+      "bind_placement_policy",
+      "runtime_config"
+    ],
     "actant.tasks": [
       "AsyncResult",
       "BatchProgress",
-      "REF_INLINE_THRESHOLD",
       "Ref",
+      "RunState",
       "Task",
       "TaskContext",
       "TaskState",
@@ -292,12 +287,11 @@
     "actant.testkit": [
       "close_peer",
       "delay_heartbeat",
-      "inject_hlc_drift",
-      "kill_node",
-      "reopen_peer"
+      "reopen_peer",
+      "stop_node"
     ],
     "actant.workflow": [
-      "FLOW_REGISTRY",
+      "AsyncFlowContext",
       "FlowDefinition",
       "FlowHandle",
       "continue_as_new",
@@ -381,15 +375,11 @@
       "worker_cancel_grace_ms"
     ],
     "_CapabilityRuntime": [
-      "builtin_capabilities",
-      "emit",
       "perform",
       "perform_async",
-      "perform_batch_async",
-      "registered_capabilities"
+      "perform_batch_async"
     ],
     "_DagNode": [
-      "metadata",
       "name",
       "payload",
       "priority",
@@ -421,7 +411,6 @@
       "dns_origin_domain",
       "event_channel_capacity",
       "gossip_bootstrap_peers",
-      "hlc_max_drift_ms",
       "listen_ip",
       "listen_port",
       "max_message_size",
@@ -436,12 +425,12 @@
       "backoff_multiplier",
       "delay_ms",
       "max_delay_ms",
-      "max_retries",
-      "to_bytes"
+      "max_retries"
     ],
     "_RuntimeCore": [
       "add_gossip_peer",
       "add_workflow_node",
+      "backup_data_dir",
       "backup_to",
       "batch_progress",
       "broadcast_cancel",
@@ -459,6 +448,7 @@
       "get_workflow_journal",
       "get_workflow_state",
       "get_workflow_state_summary",
+      "is_draining",
       "list_workflows",
       "listen_addresses",
       "max_concurrent_tasks",
@@ -489,11 +479,11 @@
       "value_ref_parts",
       "value_store",
       "wait_wait_point",
-      "wait_wait_point_async"
+      "wait_wait_point_async",
+      "worker_state"
     ],
     "_StoreConfig": [
       "data_dir",
-      "flush_interval_ms",
       "map_size",
       "max_dbs",
       "sync_mode"

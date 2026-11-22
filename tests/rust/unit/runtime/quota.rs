@@ -86,7 +86,7 @@ async fn release_wakes_waiting_task() {
 fn release_never_exceeds_capacity() {
     let t = tracker(&[("gpu", 2)]);
     let guard = t.try_acquire(Some("gpu")).unwrap().unwrap();
-    let key = guard.key().to_string();
+    let key = guard.key.clone();
     // 模拟重复归还：直接调用私有 release 两次。
     guard_key_release_twice(&t, &key);
     assert_eq!(t.available_map().get("gpu"), Some(&2));

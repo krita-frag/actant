@@ -221,15 +221,15 @@ async fn call_returns_error_when_actor_fails() {
         .contains("intentional failure"));
 }
 
-/// `kill` 走 `JoinHandle::abort`，`run()` 中 `await` 之后的语句不再执行。
+/// `stop_timeout` 超时后的 abort 路径下，`run()` 中 `await` 之后的语句不再执行。
 ///
 /// 在途计数若写在 `run()` 尾部，被 abort 的 actor 会永久留在 `active_actors`
 /// 里（只增不减）。计数必须在 future 被丢弃时结算——即 `Drop`。
 ///
 /// 断言用按 actor id 的结算计数（`active_actors` 是进程级全局指标，并行
-/// 测试下无法归属到具体用例）；`stop()` 走正常退出，同样必须只结算一次。
+/// 测试下无法归属到具体用例）；正常退出路径同样必须只结算一次。
 #[tokio::test]
-async fn actor_exit_settles_exactly_once_on_kill_and_stop() {
+async fn actor_exit_settles_exactly_once_on_abort_and_graceful_stop() {
     struct HangingActor;
 
     #[async_trait]
@@ -247,22 +247,30 @@ async fn actor_exit_settles_exactly_once_on_kill_and_stop() {
 
     let system = ActorSystem::new();
 
-    // abort 路径：kill 后 future 被丢弃 ⇒ 结算一次。
-    let killed = ActorId::from("settle-kill-1");
-    system.spawn(killed.clone(), HangingActor).await.unwrap();
-    assert_eq!(settlement_count(&killed), 0, "spawn 阶段不应结算");
-    system.kill(&killed).unwrap();
+    // abort 路径：actor 卡在 handle_message 中，stop_timeout 超时后 abort，
+    // future 被丢弃 ⇒ 结算一次。
+    let aborted = ActorId::from("settle-abort-1");
+    system.spawn(aborted.clone(), HangingActor).await.unwrap();
+    assert_eq!(settlement_count(&aborted), 0, "spawn 阶段不应结算");
+    system
+        .stop_timeout(&aborted, std::time::Duration::from_millis(1))
+        .await
+        .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while settlement_count(&killed) == 0 && std::time::Instant::now() < deadline {
+    while settlement_count(&aborted) == 0 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert_eq!(settlement_count(&killed), 1, "abort 路径必须结算一次");
+    assert_eq!(settlement_count(&aborted), 1, "abort 路径必须结算一次");
 
-    // 正常退出路径：stop 后 run 结束、future 完成 ⇒ 同样只结算一次。
+    // 正常退出路径：未在途消息时 cancel 立即触发 handle_stop，run 结束、
+    // future 完成 ⇒ 同样只结算一次。
     let stopped = ActorId::from("settle-stop-1");
     system.spawn(stopped.clone(), HangingActor).await.unwrap();
-    system.stop(&stopped).await.unwrap();
-    assert_eq!(settlement_count(&stopped), 1, "stop 路径必须结算一次");
+    system
+        .stop_timeout(&stopped, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(settlement_count(&stopped), 1, "正常退出路径必须结算一次");
 }
 
 /// `call` 必须有等待上限：actor 卡死时调用线程不得永久阻塞。
@@ -437,41 +445,6 @@ async fn actor_panic_does_not_crash_other_actors() {
 }
 
 #[tokio::test]
-async fn stop_terminates_actor_gracefully() {
-    let system = ActorSystem::new();
-    let actor_id = ActorId::from("stop-1");
-    let (actor, _) = EchoActor::new();
-    system.spawn(actor_id.clone(), actor).await.unwrap();
-
-    assert_eq!(system.actor_status(&actor_id), Some(ActorStatus::Running));
-
-    system.stop(&actor_id).await.unwrap();
-
-    let status = system.actor_status(&actor_id);
-    assert!(
-        status.is_none() || status == Some(ActorStatus::Stopped),
-        "expected None or Stopped, got {:?}",
-        status
-    );
-
-    let msg = ActorMessage::new(actor_id.clone(), "ping".into(), vec![]);
-    assert!(system.send(&actor_id, msg).await.is_err());
-}
-
-#[tokio::test]
-async fn kill_aborts_actor_immediately() {
-    let system = ActorSystem::new();
-    let actor_id = ActorId::from("kill-1");
-    let (actor, _) = EchoActor::new();
-    system.spawn(actor_id.clone(), actor).await.unwrap();
-
-    system.kill(&actor_id).unwrap();
-
-    let msg = ActorMessage::new(actor_id.clone(), "ping".into(), vec![]);
-    assert!(system.send(&actor_id, msg).await.is_err());
-}
-
-#[tokio::test]
 async fn list_actors_returns_all_spawned_actors() {
     let system = ActorSystem::new();
     let id1 = ActorId::from("list-1");
@@ -486,18 +459,6 @@ async fn list_actors_returns_all_spawned_actors() {
     assert_eq!(actors.len(), 2);
     assert_eq!(actors[0].as_str(), "list-1");
     assert_eq!(actors[1].as_str(), "list-2");
-}
-
-#[tokio::test]
-async fn actor_status_none_for_unknown_actor() {
-    let system = ActorSystem::new();
-    assert_eq!(system.actor_status(&ActorId::from("ghost")), None);
-}
-
-#[tokio::test]
-async fn stop_unknown_actor_is_noop() {
-    let system = ActorSystem::new();
-    system.stop(&ActorId::from("ghost")).await.unwrap();
 }
 
 #[tokio::test]
@@ -663,22 +624,19 @@ async fn stop_timeout_aborts_on_timeout() {
     );
 }
 
-// ───────────────────────── kill 测试 ─────────────────────────
+// ───────────────────────── stop 后从 list 移除 ─────────────────────────
 
 #[tokio::test]
-async fn kill_unknown_actor_is_noop() {
+async fn stop_timeout_removes_from_list() {
     let system = ActorSystem::new();
-    system.kill(&ActorId::from("ghost")).unwrap();
-}
-
-#[tokio::test]
-async fn kill_removes_from_list() {
-    let system = ActorSystem::new();
-    let actor_id = ActorId::from("kill-list");
+    let actor_id = ActorId::from("stop-list");
     let (actor, _) = EchoActor::new();
     system.spawn(actor_id.clone(), actor).await.unwrap();
     assert_eq!(system.list_actors().len(), 1);
-    system.kill(&actor_id).unwrap();
+    system
+        .stop_timeout(&actor_id, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
     assert_eq!(system.list_actors().len(), 0);
 }
 
@@ -750,32 +708,12 @@ async fn actor_context_transition_invalid_returns_error() {
     let mut ctx = ActorContext::new(ActorId::from("ctx-2"));
     // Created -> Stopped 是非法转换
     assert!(ctx.transition(ActorStatus::Stopped).is_err());
-    // Created -> Failed 也是非法
-    assert!(ctx.transition(ActorStatus::Failed).is_err());
     // 合法: Created -> Running
     ctx.transition(ActorStatus::Running).unwrap();
     // Running -> Created 非法
     assert!(ctx.transition(ActorStatus::Created).is_err());
-}
-
-// ───────────────────────── actor_status 反映 task 完成状态 ─────────────────────────
-
-#[tokio::test]
-async fn actor_status_returns_stopped_after_task_finishes() {
-    let system = ActorSystem::new();
-    let actor_id = ActorId::from("status-1");
-    let (actor, _) = EchoActor::new();
-    system.spawn(actor_id.clone(), actor).await.unwrap();
-    assert_eq!(system.actor_status(&actor_id), Some(ActorStatus::Running));
-
-    // stop 后状态应为 Stopped 或 None
-    system.stop(&actor_id).await.unwrap();
-    let status = system.actor_status(&actor_id);
-    assert!(
-        status.is_none() || status == Some(ActorStatus::Stopped),
-        "expected None or Stopped, got {:?}",
-        status
-    );
+    // 合法: Running -> Stopped
+    ctx.transition(ActorStatus::Stopped).unwrap();
 }
 
 // ───────────────────────── 并发 spawn 测试 ─────────────────────────
@@ -869,11 +807,11 @@ async fn message_failure_does_not_retire_actor() {
     let (actor, _) = EchoActor::with_fail("boom");
     system.spawn(actor_id.clone(), actor).await.unwrap();
 
-    // 消息失败后 actor 仍处于 Running（active_actors 不在消息级失败路径扣减，
+    // 消息失败后 actor 仍存活（active_actors 不在消息级失败路径扣减，
     // 其对应行为是：actor 生命周期未被消息失败终止）。
     let result = system.call(&actor_id, "boom", vec![]).await.unwrap();
     assert!(result.error.is_some());
-    assert_eq!(system.actor_status(&actor_id), Some(ActorStatus::Running));
+    assert!(system.list_actors().contains(&actor_id));
 
     // 后续消息仍被正常处理。
     let ok = system

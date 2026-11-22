@@ -30,15 +30,6 @@ pub enum QuotaAcquireError {
     Exhausted(String),
 }
 
-impl QuotaAcquireError {
-    /// 供日志/失败信息使用的配额键。
-    pub fn key(&self) -> &str {
-        match self {
-            Self::Unavailable(key) | Self::Exhausted(key) => key,
-        }
-    }
-}
-
 /// 本地命名配额计数器。
 #[derive(Debug)]
 pub struct QuotaTracker {
@@ -80,6 +71,12 @@ impl QuotaTracker {
     /// 已在用的单元按旧容量与旧剩余量之差保留：扩容立刻增加可用量，缩容
     /// 不会把在用量算成负值（新剩余量饱和到 0）。移除的键从剩余表中消失，
     /// 新增的键从满容量开始。完成后唤醒等待配额的任务。
+    ///
+    /// 已知边界：「移除 → 在途守卫仍持单元 → 重新加入」序列下，重新加入的
+    /// 键按满容量恢复，在途单元不计入，最坏瞬时超出 ≤ 移除前的在用量；
+    /// 归还侧 `.min(capacity)` 钳制保证最终一致。运行中动态缩容又扩容同一
+    /// 配额且恰有在途任务的组合是罕见运维动作，为此引入在途旁表不值得，
+    /// 以文档明示。
     ///
     /// 锁顺序固定为 `capacities` → `remaining`，与 [`Self::release`] 一致。
     pub fn set_capacities(&self, capacities: BTreeMap<String, u32>) {
@@ -149,10 +146,12 @@ pub struct QuotaGuard {
     key: String,
 }
 
-impl QuotaGuard {
-    /// 守卫持有的配额键。
+impl QuotaAcquireError {
+    /// 供日志/失败信息使用的配额键。
     pub fn key(&self) -> &str {
-        &self.key
+        match self {
+            Self::Unavailable(key) | Self::Exhausted(key) => key,
+        }
     }
 }
 

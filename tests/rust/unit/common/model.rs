@@ -141,20 +141,7 @@ fn test_id_eq_and_hash() {
 fn test_actor_id_helpers() {
     let node = NodeId::from("node-1");
     assert_eq!(ActorId::workflow(&node).as_str(), "workflow-node-1");
-    assert_eq!(ActorId::scheduler(&node).as_str(), "scheduler-node-1");
-    assert_eq!(ActorId::failover(&node).as_str(), "failover-node-1");
     assert_eq!(ActorId::dag_gossip(&node).as_str(), "dag-gossip-node-1");
-    assert_eq!(ActorId::capability("Exec").as_str(), "capability-Exec");
-}
-
-// --- ActorStatus ---
-
-#[test]
-fn test_actor_status_as_str() {
-    assert_eq!(ActorStatus::Created.as_str(), "Created");
-    assert_eq!(ActorStatus::Running.as_str(), "Running");
-    assert_eq!(ActorStatus::Stopped.as_str(), "Stopped");
-    assert_eq!(ActorStatus::Failed.as_str(), "Failed");
 }
 
 // --- RetryPolicy ---
@@ -202,59 +189,62 @@ fn test_task_completion_accessors() {
         target_node: Some(node.clone()),
         attempt: 0,
     };
-    assert_eq!(tc.as_str(), "Completed");
     assert_eq!(tc.workflow_id(), &wf);
     assert_eq!(tc.task_id(), &task);
     assert_eq!(tc.task_name(), "tn");
     assert_eq!(tc.target_node(), Some(&node));
 }
 
+// ───────────────────────── HLC 时钟单调性 ─────────────────────────
+
+fn assert_advances(prev: HlcTimestamp, next: HlcTimestamp) {
+    assert!(
+        next > prev,
+        "HLC regressed: ({}, {}) <= ({}, {})",
+        next.wall_time(),
+        next.logical(),
+        prev.wall_time(),
+        prev.logical()
+    );
+}
+
 #[test]
-fn test_task_completion_to_wire_result_all_variants() {
-    use crate::common::{WireTaskOutcome, WireTaskResult};
+fn hlc_rapid_ticks_are_strictly_increasing() {
+    // 同一物理毫秒内的连续 tick 只能靠 logical 递增保序。
+    let clock = HybridLogicalClock::new();
+    let mut prev = clock.tick();
+    for _ in 0..1_000 {
+        let next = clock.tick();
+        assert_advances(prev, next);
+        prev = next;
+    }
+}
 
-    let wf = WorkflowId::from("wf-1");
-    let task = TaskId::from("t-1");
+#[test]
+fn hlc_tick_increments_logical_while_wall_time_is_pinned() {
+    // restore 到未来时刻后，物理时钟追不上，wall_time 保持不变：
+    // 此时每次 tick 必须让 logical 严格自增（HLC 的因果保序分支）。
+    let clock = HybridLogicalClock::new();
+    let pinned_wall = HybridLogicalClock::physical_now() + 60_000_000_000;
+    clock.restore(HlcTimestamp::from_parts(pinned_wall, 0));
 
-    let completed = TaskCompletion::Completed {
-        workflow_id: wf.clone(),
-        task_id: task.clone(),
-        task_name: "tc".to_string(),
-        result: vec![1, 2],
-        target_node: None,
-        attempt: 0,
-    };
-    let wire = completed.to_wire_result(wf.clone());
-    assert!(
-        matches!(wire, WireTaskResult { ref task_id, ref task_name, ref workflow_id, outcome: WireTaskOutcome::Completed(ref r) } if task_id == &task && task_name == "tc" && workflow_id == &wf && r == &vec![1, 2])
-    );
+    let mut prev = clock.tick();
+    assert_eq!(prev.wall_time(), pinned_wall, "wall time must stay pinned");
+    for _ in 0..10 {
+        let next = clock.tick();
+        assert_eq!(next.wall_time(), pinned_wall);
+        assert_eq!(next.logical(), prev.logical() + 1);
+        prev = next;
+    }
+}
 
-    let failed = TaskCompletion::Failed {
-        workflow_id: wf.clone(),
-        task_id: task.clone(),
-        task_name: "tf".to_string(),
-        error: "boom".to_string(),
-        target_node: None,
-        attempt: 0,
-    };
-    let wire = failed.to_wire_result(wf.clone());
-    assert!(
-        matches!(wire, WireTaskResult { outcome: WireTaskOutcome::Failed(ref e), .. } if e == "boom")
-    );
-
-    let cancelled = TaskCompletion::Cancelled {
-        workflow_id: wf.clone(),
-        task_id: task.clone(),
-        task_name: "tcx".to_string(),
-        target_node: None,
-        attempt: 0,
-    };
-    let wire = cancelled.to_wire_result(wf.clone());
-    assert!(matches!(
-        wire,
-        WireTaskResult {
-            outcome: WireTaskOutcome::Cancelled,
-            ..
-        }
-    ));
+#[test]
+fn hlc_restore_keeps_tick_above_persisted_timestamp() {
+    // 重启后物理时钟可能落后于持久化事件：restore 之后 tick 不能被拉回。
+    let clock = HybridLogicalClock::new();
+    let persisted =
+        HlcTimestamp::from_parts(HybridLogicalClock::physical_now() + 60_000_000_000, 7);
+    clock.restore(persisted);
+    let next = clock.tick();
+    assert_advances(persisted, next);
 }

@@ -11,8 +11,9 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
+from actant.actant import _record_capability_invocation, _record_capability_invocations
 from actant.capabilities import RUST_BACKED_CAPABILITIES, CapabilityMeta, StoreReq
-from actant.exceptions import ActantError, InvalidStateError, NotFoundError
+from actant.exceptions import InvalidStateError, NotFoundError
 
 if TYPE_CHECKING:
     from actant._internal.persistence import IdempotencyLedger, TerminalRecordStore
@@ -31,6 +32,13 @@ TASK_STATE_CANCELLED = "Cancelled"
 WORKFLOW_STATE_COMPLETED = "Completed"
 WORKFLOW_STATE_FAILED = "Failed"
 WORKFLOW_STATE_CANCELLED = "Cancelled"
+
+#: 内联阈值（字节）：任务结果序列化后超过此值即包装为值引用（``Ref``）。
+#: 1MB 远小于 worker 帧上限（256MB），保证大结果场景下即触发；又足够大，
+#: 使毫秒级微任务完全不受额外处理影响。
+#: 放在本模块是因为提交方（task.py）与结果回调（runtime.py）都要用它做
+#: 同一口径的阈值判定；``ref`` 模块经 re-export 继续暴露。
+REF_INLINE_THRESHOLD = 1024 * 1024
 
 # continue_as_new 写入"下一代 workflow id"的保留上下文键。结果查询沿该链
 # 找到最终代，使调用方用任意一代的 id 都能取到逻辑工作流的返回值。
@@ -68,23 +76,26 @@ class _RuntimeBase:
         """记录一次 capability 调用计数（Rust 指标面）。
 
         Runtime 未启动时没有指标管道，直接跳过。只由公共入口
-        ``actant.ask/perform/emit`` 与 ``actant.aio.*`` 调用；框架内部经
+        ``actant.ask/perform/perform_batch/emit`` 调用；框架内部经
         ``_dispatch_perform`` 的 Store / ValueStore 读写不计入，避免内部持久化
         与 payload offload 淹没业务 capability 的计数。
         """
-        core = self._rust_core
-        if core is not None:
-            core._record_capability_invocation(name, effect)
+        if self._rust_core is not None:
+            _record_capability_invocation(name, effect)
 
     def _record_effects(self, entries: list[tuple[str, str]]) -> None:
         """批量记录 capability 调用计数（整批一次 Python→Rust 穿越）。
 
-        与 ``_record_effect`` 同口径；供 ``aio.perform_batch`` 使用，避免逐条
+        与 ``_record_effect`` 同口径；供 ``actant.perform_batch`` 使用，避免逐条
         记账抵消批量快路径的单次边界穿越。
         """
-        core = self._rust_core
-        if core is not None and entries:
-            core._record_capability_invocations(entries)
+        if self._rust_core is not None and entries:
+            _record_capability_invocations(entries)
+
+    def _snapshot(self, name: str) -> list[Callable[[Any], Any]]:
+        """持锁拷贝 handler 列表：分发期间不持有注册表锁。"""
+        with self._lock:
+            return list(self._layers.get(name, []))
 
     def _ask_chain(
         self,
@@ -106,22 +117,17 @@ class _RuntimeBase:
         ask 型 capability 无 Rust 回退（Rust 侧无 ask 分发入口）；全部弃权时
         返回 None。
         """
-        with self._lock:
-            handlers = list(self._layers.get(name, []))
+        handlers = self._snapshot(name)
         return self._ask_chain(handlers, name, request)
 
-    def _perform_one(self, name: str, request: Any) -> Any:
+    def _dispatch_perform(self, name: str, request: Any) -> Any:
         """副作用型：调用最后注册的 handler；无 Python handler 时回退 Rust。"""
-        with self._lock:
-            handlers = list(self._layers.get(name, []))
+        handlers = self._snapshot(name)
         if handlers:
             return handlers[-1](request)
         if self._rust_runtime is not None and name in RUST_BACKED_CAPABILITIES:
             return self._rust_runtime.perform(name, request)
         raise NotFoundError(f"perform: capability {name!r} has no handlers")
-
-    def _dispatch_perform(self, name: str, request: Any) -> Any:
-        return self._perform_one(name, request)
 
     def _dispatch_emit(
         self,
@@ -132,9 +138,11 @@ class _RuntimeBase:
     ) -> None:
         """反应型：所有 handler 顺序执行，无返回值。
 
-        对 `RUST_BACKED_CAPABILITIES` 中的 lifecycle capability，先触发 Rust 事件总线，
-        再执行 Python handlers。这确保 Rust 侧的状态变更（如 WorkerLifecycle
-        事件）先于 Python handler 生效，避免 Python handler 观察到不一致的状态。
+        `emit` 型内置 capability（`TaskLifecycle` / `WorkflowLifecycle`）完全由
+        Python 实现，没有 Rust 回退；未注册 handler 时为静默 no-op。
+
+        错误策略实现唯一收敛在 ``helpers._invoke_callbacks``（含 ``collect``
+        聚合抛出与 ``from errors[0]`` 保链）。
 
         Args:
             name: capability 名称。
@@ -142,34 +150,12 @@ class _RuntimeBase:
             on_error: 错误处理策略。
                 - ``"log"``（默认）：记录 warning 并继续执行后续 handler。
                 - ``"raise"``：第一个失败的 handler 抛出异常时立即向上传播。
-                - ``"collect"``：收集所有错误，全部执行完后聚合抛出 ``RuntimeError``。
+                - ``"collect"``：收集所有错误，全部执行完后聚合抛出 ``ActantError``。
         """
-        # Rust emit 先执行：确保 Rust 侧状态变更先于 Python handler。
-        # Rust emit 错误与 Python handler 错误统一按 on_error 策略处理。
-        with self._lock:
-            handlers = list(self._layers.get(name, []))
-        errors: list[Exception] = []
-        if self._rust_runtime is not None and name in RUST_BACKED_CAPABILITIES:
-            try:
-                self._rust_runtime.emit(name, request)
-            except Exception as e:
-                if on_error == "raise":
-                    raise
-                errors.append(e)
-                _logger.warning("emit rust handler for %r failed", name, exc_info=True)
-        for handler in handlers:
-            try:
-                handler(request)
-            except Exception as e:
-                if on_error == "raise":
-                    raise
-                errors.append(e)
-                _logger.warning("emit handler for %r failed", name, exc_info=True)
-        if errors and on_error == "collect":
-            # ``from errors[0]`` 保留首个失败的异常链，便于 traceback 排因。
-            raise ActantError(
-                f"emit {name!r}: {len(errors)} handler(s) failed; first: {errors[0]!r}"
-            ) from errors[0]
+        from actant._internal.tasks.helpers import _invoke_callbacks
+
+        handlers = self._snapshot(name)
+        _invoke_callbacks(handlers, request, label=f"emit {name!r}", policy=on_error)
 
     @staticmethod
     def _get_asyncio_loop() -> asyncio.AbstractEventLoop:
@@ -198,8 +184,7 @@ class _RuntimeBase:
         ``None``。
         """
         loop = self._get_asyncio_loop()
-        with self._lock:
-            handlers = list(self._layers.get(name, []))
+        handlers = self._snapshot(name)
         if handlers:
             return loop.run_in_executor(
                 None, lambda: self._ask_chain(handlers, name, request)
@@ -216,8 +201,7 @@ class _RuntimeBase:
         - 若无 Python handler 且非 Rust-backed，返回带 ``NotFoundError`` 的 future。
         """
         loop = self._get_asyncio_loop()
-        with self._lock:
-            handlers = list(self._layers.get(name, []))
+        handlers = self._snapshot(name)
         if handlers:
             last = handlers[-1]
             return loop.run_in_executor(None, lambda: last(request))
@@ -234,7 +218,7 @@ class _RuntimeBase:
     ) -> Any:
         """异步批量副作用型 effect：返回 ``asyncio.Future``。
 
-        当全部条目都由 Rust 内置 handler 处理（无 Python handler）时，委托
+        当全部条目都由 Rust 数据面处理（当前仅 `Store`，且无 Python handler）时，委托
         ``_rust_runtime.perform_batch_async``：单次 Python→Rust 边界穿越 +
         Rust 侧 ``join_all`` 并发执行。否则逐条分发（Python handler 在默认
         executor 中执行，Rust-backed 走 ``perform_async``），用
@@ -250,10 +234,15 @@ class _RuntimeBase:
             ``asyncio.Future``，await 后得到结果列表，顺序与输入一致。
         """
         loop = self._get_asyncio_loop()
-        if items and self._rust_runtime is not None and all(
-            self._is_rust_only(name) for name, _ in items
-        ):
-            return self._rust_runtime.perform_batch_async(items)
+        if items and self._rust_runtime is not None:
+            # 一次持锁判定整批，避免每个 item 各取一次注册表锁。
+            with self._lock:
+                all_rust_only = all(
+                    not self._layers.get(name) and name in RUST_BACKED_CAPABILITIES
+                    for name, _ in items
+                )
+            if all_rust_only:
+                return self._rust_runtime.perform_batch_async(items)
 
         async def _run_batch() -> list[Any]:
             awaitables = [
@@ -262,13 +251,6 @@ class _RuntimeBase:
             return await asyncio.gather(*awaitables, return_exceptions=True)
 
         return asyncio.ensure_future(_run_batch(), loop=loop)
-
-    def _is_rust_only(self, name: str) -> bool:
-        """capability 是否完全由 Rust 内置 handler 处理（无 Python handler）。"""
-        with self._lock:
-            if self._layers.get(name):
-                return False
-        return name in RUST_BACKED_CAPABILITIES
 
     def _require_started(self) -> None:
         """确保 Runtime 已启动；未启动时抛 ``InvalidStateError``。"""

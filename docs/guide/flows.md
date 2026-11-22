@@ -11,9 +11,9 @@ def pipeline(a: int, b: int) -> int:
     return double.submit(x).result()
 ```
 
-`@flow` 广播 `WorkflowLifecycle` 事件：`submitted` → `started` → `completed` / `failed`。
+`@flow` 广播 `WorkflowLifecycle` 事件：`submitted` → `started` → `completed` / `failed` / `cancelled`。
 
-工作流**惰性创建**：函数体第一次 `Task.submit` 或进入等待点时建槽。`submitted` / `started` 在真正建槽后广播，因此事件里的 `workflow_id` 立即可用。若函数体从未创建工作流，只广播终态事件。
+工作流**惰性创建**：函数体第一次 `Task.submit` 或进入等待点时建槽。`submitted` / `started` 在真正建槽后广播，因此事件里的 `workflow_id` 立即可用。`started` 表示“工作流槽已创建”，不表示函数体已经开始执行；分离式 `start_flow` 会在提交时发出这两个事件，函数体随后由 `host_flows` 执行。若函数体从未创建工作流，只广播终态事件。
 
 ## 等待点
 
@@ -115,7 +115,10 @@ with Runtime() as rt:
 
 ## 返回值与终态
 
-flow 函数体的返回值**不回灌 DAG**：工作流终态由最后一个任务完成触发（全部任务终态 → 工作流终态）。返回值单独写入本节点 Store 的 `__actant__:flow-result:{workflow_id}`，可经 `Runtime.get_workflow_result` 跨重启查询。
+flow 函数体的返回值**不回灌 DAG**：工作流终态由「封口 + 全部任务终态」共同触发——
+函数体返回（或 continue-as-new）时对本代节点集封口（`seal_workflow`），封口后 orchestrator
+才允许终态判定；函数体仍在等待点挂起（如 `wait_signal`）时节点集未封口，即使已提交任务
+全部终态，工作流也保持未终态。全量整图提交路径（非 flow）提交即封口。返回值单独写入本节点 Store 的 `__actant__:flow-result:{workflow_id}`，可经 `Runtime.get_workflow_result` 跨重启查询。
 
 ## 提交与重放
 

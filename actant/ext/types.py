@@ -59,6 +59,9 @@ class NodeView:
             platform=str(peer.get("platform", "")),
             last_heartbeat_ms=int(peer.get("last_heartbeat_ms", 0)),
             endpoint=_optional_str(peer.get("endpoint")),
+            role=str(peer.get("role", "")),
+            draining=bool(peer.get("draining", False)),
+            available_quotas=_freeze_int_map(peer.get("available_quotas")),
         )
 
     @classmethod
@@ -89,6 +92,8 @@ class PlacementContext:
     local_available_quotas: Mapping[str, int] = field(default_factory=dict)
     required_tags: tuple[str, ...] = ()
     required_quota: str | None = None
+    #: 本地最大并发槽位。``0`` 表示提交专用节点（与“暂时满载”区分）。
+    local_max_slots: int = 0
 
     @classmethod
     def from_route_context(cls, ctx: Mapping[str, Any]) -> PlacementContext:
@@ -102,6 +107,7 @@ class PlacementContext:
             local_available_quotas=_freeze_int_map(ctx.get("local_available_quotas")),
             required_tags=tuple(str(tag) for tag in (ctx.get("required_tags") or ())),
             required_quota=_optional_str(ctx.get("required_quota")),
+            local_max_slots=int(ctx.get("local_max_slots", 0)),
         )
 
 

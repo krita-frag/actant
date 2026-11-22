@@ -38,16 +38,30 @@
 
 from __future__ import annotations
 
-from actant._internal.tasks.async_result import AsyncResult, BatchProgress, gather
+from actant._internal.async_dispatch import context_dual
+from actant._internal.state import RunState
+from actant._internal.tasks.async_result import (
+    AsyncResult,
+    BatchProgress,
+)
+from actant._internal.tasks.async_result import (
+    gather as _gather_sync,
+)
+from actant._internal.tasks.async_result import (
+    gather_async as _gather_async,
+)
 from actant._internal.tasks.context import TaskContext, TaskState, get_task_context
-from actant._internal.tasks.ref import REF_INLINE_THRESHOLD, Ref
+from actant._internal.tasks.ref import Ref
 from actant._internal.tasks.task import Task, task
 
+#: 按当前上下文自适应：同步上下文阻塞等待，async 上下文返回协程。
+gather = context_dual(_gather_sync, _gather_async, name="gather")
+
 __all__ = [
-    "REF_INLINE_THRESHOLD",
     "AsyncResult",
     "BatchProgress",
     "Ref",
+    "RunState",
     "Task",
     "TaskContext",
     "TaskState",

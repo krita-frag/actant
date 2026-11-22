@@ -5,7 +5,7 @@
 
 ## 定位
 
-`actant.ext` 是稳定、类型化、可测试的便利契约：只做适配与显式装配，不新增
+`actant.ext` 是稳定、类型化、可测试的便利契约：只做类型适配与配置构造，不新增
 Rust 缝，也不做插件自动发现或热插拔。完整边界见[框架契约](../architecture/framework-contract.md)。
 
 ## 选择扩展点
@@ -47,72 +47,8 @@ rt = Runtime(route_policy=bind_placement_policy(prefer_least_loaded))
 约束：
 
 - 标签与配额是 Rust 侧的基础约束；放置策略只做优化，**正确性不能依赖它**。
-- Rust 热路径拿不到 GIL、策略抛异常或返回非法值时，会回退内置策略。
+- Rust 热路径拿不到 GIL 时返回 `Defer`（不静默替换用户意图）；策略抛异常或返回非法值时才回退内置策略。
 - `PlacementDecision` 只表达 `auto` / `local` / `remote` / `defer`，与 Rust 决策一一对应。
-
-## 事件信封
-
-`TaskLifecycle` / `WorkflowLifecycle` 事件可直接消费，也可以归一化为
-`EventEnvelope`：
-
-```python
-from actant.ext import EventAdapter, EventEnvelope
-
-adapter = EventAdapter(source="node-a")
-subscription = adapter.subscribe(rt, lambda envelope: print(envelope.kind))
-```
-
-- `kind` 形如 `task.completed` / `workflow.started`。
-- `event_id` 由事件内容确定性生成，可用于消费端幂等。
-- `payload` 已递归转换为 JSON 友好值；`bytes` 编码为 `{"__bytes__": "<base64>"}`。
-- 事件是通知，不是 exactly-once；状态事实源仍应由使用方自己的存储承担。
-- 在 `Runtime.start()` 之后订阅会收到告警；需要完整生命周期时应在 start 前装配。
-
-`subscription.close()` 幂等移除 handler。
-
-## 集群视图
-
-`ClusterView` 只读封装 `Runtime.peers()`：
-
-```python
-from actant.ext import ClusterView
-
-view = ClusterView(rt)
-for node in view.nodes():
-    print(node.node_id, node.labels, node.available_slots)
-
-for change in view.watch(interval_s=1.0):
-    print("joined", change.joined, "left", change.left, "changed", change.changed)
-```
-
-- `ClusterView` 字段是 `Runtime.peers()` 与 `route_policy` 候选的并集：前者提供 `endpoint`、槽位、`labels`、`platform`、`last_heartbeat_ms`；`role` / `draining` / `available_quotas` 只在 `route_policy` 候选中出现，用 `peers()` 构造时保持默认值。
-- `watch()` 只报告成员与槽位/标签变化，不把纯心跳时间当作变化。
-- 轮询间隔与停止由调用方控制；这是便利层，不改变成员协议。
-
-## 显式组件装配
-
-`compose` 只负责启动/逆序停止，不做自动发现：
-
-```python
-from actant.ext import Component, compose
-
-
-class MetricsBridge:
-    def start(self, runtime) -> None:
-        ...
-
-    def stop(self) -> None:
-        ...
-
-
-composition = compose(rt, MetricsBridge())
-try:
-    ...
-finally:
-    composition.stop()
-```
-
-启动失败时会逆序停止已启动组件，并重抛原始异常。
 
 ## 公共配置构建器
 
@@ -134,10 +70,18 @@ cfg = (
 
 构建器只包装现有字段并做早失败校验；不新增运行时语义。
 
+## 内网组网参考实现
+
+`actant.ext.PeerBeacon` / `actant.ext.Dialer` 是纯公开 API 组合而成的局域网发现与直连
+参考实现（UDP 组播广播心跳 → 心跳解析出 endpoint 后按需拨号），不引入新的核心缝。
+用法见 `examples/lan_discovery.py`。发现策略由 `config.network.discovery_mode`
+在内置实现中选择（见[框架契约](../architecture/framework-contract.md)）：
+自定义发现语义当前没有 Rust 注入缝，用 `PeerBeacon`/`Dialer` 组合实现，
+出现真实嵌入需求时再以「缝 + 接线测试」重新引入。
+
 ## 边界与版本
 
 - `actant.ext` 是便利契约，不是新的核心扩展缝；真正的缝见[框架契约](../architecture/framework-contract.md)。
-- `EventEnvelope.schema_version` 用于消费端演进，未知字段应忽略。
 - 扩展应显式声明依赖的 `actant` 版本（如 ``actant-engine>=0.3.0``）并做启动检查。
 - 配置构造走 `actant.ext.config` 构建器；构建器未覆盖的高级字段（failover 间隔、
   饥饿超时、进程数等）允许直接使用 `_ActantConfig` 族——这是官方认可的构造面，

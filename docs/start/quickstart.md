@@ -51,7 +51,7 @@ with Runtime():
     print(pipeline(2, 3))  # (2+3)*2 = 10
 ```
 
-`@flow` 广播生命周期事件（`submitted` → `started` → `completed` / `failed`），可通过 `rt.layer("WorkflowLifecycle").chain(handler)` 订阅。
+`@flow` 广播生命周期事件（`submitted` → `started` → `completed` / `failed` / `cancelled`），可通过 `rt.layer("WorkflowLifecycle").chain(handler)` 订阅。
 
 ## 下一步
 

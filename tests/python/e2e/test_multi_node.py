@@ -45,7 +45,20 @@ def two_nodes():
     try:
         connected = connect_peers(rt_a, rt_b, timeout_s=15.0)
         if not connected:
-            pytest.skip("P2P connection not established within timeout (network env)")
+            pytest.fail("P2P connection not established within timeout: dial/gossip 发现链路回归（本测试为多节点编排的正确性基线，连接失败不允许静默跳过）")
+        # 心跳视图收敛守卫：pinned 转发的重路由候选来自 peers()（心跳视图），
+        # 与 connect_peers 验证的 gossip 成员关系是两套数据源。不等待会让
+        # "视图未收敛 + 转发失败"的竞态落入弹跳预算（全量并行时曾间歇
+        # 永久失败）。心跳链路回归由 P2PDiscovery 基线测试硬失败兜底。
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            a_sees_b = any(p["node_id"] == rt_b.node_id for p in rt_a.peers())
+            b_sees_a = any(p["node_id"] == rt_a.node_id for p in rt_b.peers())
+            if a_sees_b and b_sees_a:
+                break
+            time.sleep(0.2)
+        else:
+            pytest.skip("peer heartbeat view not converged within timeout (network env)")
         yield rt_a, rt_b
     finally:
         rt_b.stop()
@@ -82,7 +95,20 @@ def submit_only_and_worker_nodes():
     try:
         connected = connect_peers(rt_a, rt_b, timeout_s=15.0)
         if not connected:
-            pytest.skip("P2P connection not established within timeout (network env)")
+            pytest.fail("P2P connection not established within timeout: dial/gossip 发现链路回归（本测试为多节点编排的正确性基线，连接失败不允许静默跳过）")
+        # 心跳视图收敛守卫：pinned 转发的重路由候选来自 peers()（心跳视图），
+        # 与 connect_peers 验证的 gossip 成员关系是两套数据源。不等待会让
+        # "视图未收敛 + 转发失败"的竞态落入弹跳预算（全量并行时曾间歇
+        # 永久失败）。心跳链路回归由 P2PDiscovery 基线测试硬失败兜底。
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            a_sees_b = any(p["node_id"] == rt_b.node_id for p in rt_a.peers())
+            b_sees_a = any(p["node_id"] == rt_a.node_id for p in rt_b.peers())
+            if a_sees_b and b_sees_a:
+                break
+            time.sleep(0.2)
+        else:
+            pytest.skip("peer heartbeat view not converged within timeout (network env)")
         yield rt_a, rt_b
     finally:
         rt_b.stop()
@@ -263,7 +289,7 @@ class TestNodeVisibility:
         try:
             connected = connect_peers(rt_a, rt_b, timeout_s=15.0)
             if not connected:
-                pytest.skip("P2P connection not established within timeout (network env)")
+                pytest.fail("P2P connection not established within timeout: dial/gossip 发现链路回归（本测试为多节点编排的正确性基线，连接失败不允许静默跳过）")
             yield rt_a, rt_b
         finally:
             rt_b.stop()
@@ -298,6 +324,10 @@ class TestNodeVisibility:
         assert peer["platform"]["arch"]
         assert peer["platform"]["actant_version"]
         assert peer["last_heartbeat_ms"] > 0
+        # 心跳视图中的拓扑/调度字段必须透传到 peers()。
+        assert peer["role"] in {"both", "worker", "orchestrator"}
+        assert peer["draining"] is False
+        assert isinstance(peer["available_quotas"], dict)
 
     def test_peers_excludes_unknown_nodes(self, two_nodes_with_labels) -> None:
         rt_a, _ = two_nodes_with_labels
@@ -354,7 +384,13 @@ class TestLabelPlacement:
         deadline = time.time() + 15
         while time.time() < deadline:
             peer = next((p for p in rt_a.peers() if p["node_id"] == node_id), None)
-            if peer is not None and peer["labels"] == expected:
+            # slots>0 一并守卫：首个心跳拍可能在容量推送前发出（labels 已
+            # 可见但容量为 0），此时路由会 Defer——等下一拍自愈即可。
+            if (
+                peer is not None
+                and peer["labels"] == expected
+                and peer.get("available_slots", 0) > 0
+            ):
                 return
             time.sleep(0.2)
         pytest.skip("remote peer labels not visible within timeout (network env)")
@@ -393,7 +429,7 @@ class TestLabelPlacement:
             runtimes.extend([rt_a, rt_b])
             connected = connect_peers(rt_a, rt_b, timeout_s=15.0)
             if not connected:
-                pytest.skip("P2P connection not established within timeout (network env)")
+                pytest.fail("P2P connection not established within timeout: dial/gossip 发现链路回归（本测试为多节点编排的正确性基线，连接失败不允许静默跳过）")
             return rt_a, rt_b
 
         try:
@@ -493,7 +529,7 @@ def quota_placement_nodes():
         rt_b.start()
         runtimes.extend([rt_a, rt_b])
         if not connect_peers(rt_a, rt_b, timeout_s=15.0):
-            pytest.skip("P2P connection not established within timeout (network env)")
+            pytest.fail("P2P connection not established within timeout: dial/gossip 发现链路回归（本测试为多节点编排的正确性基线，连接失败不允许静默跳过）")
         # 双向心跳可见后才继续：B 需要 A 的心跳视图才能把任务重路由回来。
         if not wait_until(
             lambda: _peer_visible(rt_a, rt_b.node_id)

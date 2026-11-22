@@ -36,6 +36,8 @@ pub enum JournalEvent {
         deps: Vec<TaskId>,
     },
     /// 任务由 Worker 接受本地执行（派发确认）。
+    /// 核心不再写入（重放 no-op + 纯审计 fsync 成本）；变体保留以兼容
+    /// 旧 journal 数据的重放解码。
     TaskDispatched {
         workflow_id: WorkflowId,
         task_id: TaskId,
@@ -43,16 +45,21 @@ pub enum JournalEvent {
     Started {
         workflow_id: WorkflowId,
     },
+    /// 同 [`JournalEvent::TaskDispatched`]：核心不再写入，保留变体兼容旧数据。
     TaskRunning {
         workflow_id: WorkflowId,
         task_id: TaskId,
     },
     /// 任务完成。携带结果字节：历史是结果的事实源（重放“已完成返回
     /// 记录结果”、回灌均读同一历史）。
+    ///
+    /// `result` 用 `Arc` 共享：在线完成路径上状态与事件持有同一份字节，
+    /// 大结果不会在写入状态与序列化事件之间再复制一次。postcard 编码格式
+    /// 不变（仍是字节序列）。
     TaskCompleted {
         workflow_id: WorkflowId,
         task_id: TaskId,
-        result: Vec<u8>,
+        result: std::sync::Arc<Vec<u8>>,
     },
     TaskFailed {
         workflow_id: WorkflowId,
@@ -122,8 +129,8 @@ pub enum JournalEvent {
     },
     /// 节点集封口：整图提交完成或 flow 函数体返回时写入。
     ///
-    /// 封口状态此前只存在于快照；journal-only 恢复（快照落盘前崩溃）拿不到它，
-    /// 会让 `check_workflow_completion` 永久早退。此事件使封口成为历史事实。
+    /// 封口状态经本事件写入 journal：journal-only 恢复（快照落盘前崩溃）
+    /// 也能判定提交已完成，`check_workflow_completion` 不再因此永久早退。
     NodesSealed {
         workflow_id: WorkflowId,
     },
@@ -205,6 +212,99 @@ impl JournalEvent {
             Self::Evicted { .. } => "evicted",
             Self::StartedAt { .. } => "started_at",
         }
+    }
+
+    /// 变体名的 PascalCase 形态（Python 导出面的 `kind` 字段）。
+    ///
+    /// 与 [`Self::kind`]（snake_case）同源穷举：新增变体时两处会在同一
+    /// match 内由编译器强制同步，不允许 py 壳另抄一份。
+    pub fn kind_pascal(&self) -> &'static str {
+        match self {
+            Self::Submitted { .. } => "Submitted",
+            Self::NodeAdded { .. } => "NodeAdded",
+            Self::TaskDispatched { .. } => "TaskDispatched",
+            Self::Started { .. } => "Started",
+            Self::TaskRunning { .. } => "TaskRunning",
+            Self::TaskCompleted { .. } => "TaskCompleted",
+            Self::TaskFailed { .. } => "TaskFailed",
+            Self::TaskCancelled { .. } => "TaskCancelled",
+            Self::Completed { .. } => "Completed",
+            Self::Failed { .. } => "Failed",
+            Self::Cancelled { .. } => "Cancelled",
+            Self::WaitPointRegistered { .. } => "WaitPointRegistered",
+            Self::SignalReceived { .. } => "SignalReceived",
+            Self::TimerFired { .. } => "TimerFired",
+            Self::ContextValue { .. } => "ContextValue",
+            Self::Recovered { .. } => "Recovered",
+            Self::NodesSealed { .. } => "NodesSealed",
+            Self::DeadlineSet { .. } => "DeadlineSet",
+            Self::Evicted { .. } => "Evicted",
+            Self::StartedAt { .. } => "StartedAt",
+        }
+    }
+
+    /// 事件携带的任务 id（任务生命周期变体之外为 `None`）。
+    pub fn task_id(&self) -> Option<&str> {
+        match self {
+            Self::TaskDispatched { task_id, .. }
+            | Self::TaskRunning { task_id, .. }
+            | Self::TaskCompleted { task_id, .. }
+            | Self::TaskFailed { task_id, .. }
+            | Self::TaskCancelled { task_id, .. } => Some(task_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 事件携带的错误文本（`Failed` / `TaskFailed` 之外为 `None`）。
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error, .. } | Self::TaskFailed { error, .. } => Some(error.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 事件关联的等待点 key（等待点三变体之外为 `None`）。
+    pub fn wait_key(&self) -> Option<&str> {
+        match self {
+            Self::WaitPointRegistered { wait_key, .. }
+            | Self::SignalReceived { wait_key, .. }
+            | Self::TimerFired { wait_key, .. } => Some(wait_key.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 事件携带的不透明业务字节：节点入参、任务结果、信号载荷、上下文值。
+    /// 重放与导出都需要它们，故 journal 视为可消费数据而非仅元数据。
+    pub fn payload_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Submitted {
+                invocation: Some(inv),
+                ..
+            } => Some(&inv.args),
+            Self::NodeAdded { node, .. } => Some(&node.payload),
+            Self::TaskCompleted { result, .. } => Some(result),
+            Self::SignalReceived { payload, .. } => Some(payload),
+            Self::ContextValue { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+
+    /// 等待点注册事件的条件（其余变体为 `None`）。
+    pub fn condition(&self) -> Option<&WaitCondition> {
+        match self {
+            Self::WaitPointRegistered { condition, .. } => Some(condition),
+            _ => None,
+        }
+    }
+}
+
+/// 等待条件的稳定字符串标签（``signal:<name>`` / ``timer:<deadline_ms>`` /
+/// ``suspend``），供导出面跨语言消费；完整条件以 [`JournalEvent`] 为准。
+pub fn wait_condition_label(condition: &WaitCondition) -> String {
+    match condition {
+        WaitCondition::Signal { name } => format!("signal:{name}"),
+        WaitCondition::Timer { deadline_ms } => format!("timer:{deadline_ms}"),
+        WaitCondition::Suspend => "suspend".to_string(),
     }
 }
 

@@ -39,6 +39,8 @@ CLI_COMMANDS: tuple[tuple[str, ...], ...] = (
     (),
     ("worker",),
     ("status",),
+    ("identity", "show"),
+    ("identity", "init"),
     ("version",),
     ("metrics",),
 )

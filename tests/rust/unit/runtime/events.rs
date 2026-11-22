@@ -74,7 +74,7 @@ fn tap_broadcast_delivers_to_all_subscribers() {
 }
 
 /// Lagged 订阅者拿到 `RecvError::Lagged` 而不是旧事件——tap 语义内建，
-/// 接收端应计数 `actant.tap.lagged_total` 并继续消费新事件。
+/// 接收端应计数 `actant.tap.lagged` 并继续消费新事件。
 #[test]
 fn tap_lagged_subscriber_skips_and_resumes() {
     let tap = EventTap::new();

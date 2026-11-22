@@ -10,30 +10,27 @@
 
 | 用途 | 导入路径 | 名字 |
 | --- | --- | --- |
-| 运行时 | `actant` | `Runtime` `Layer` `use_runtime` `get_current_runtime` |
+| 运行时 | `actant` | `Runtime` `use_runtime` `get_current_runtime` |
 | 任务 | `actant` / `actant.tasks` | 顶层 `task` `AsyncResult` `Ref` `gather`；`actant.tasks.Task` `TaskContext` `TaskState` `BatchProgress` `get_task_context` |
-| 工作流 | `actant` / `actant.workflow` | 顶层 `flow` `start_flow` `host_flows` `FlowHandle`；`actant.workflow.sleep_until` `wait_signal` `suspend` `continue_as_new` `patched` `current_workflow_id` `flow_ctx` `FlowDefinition` `FLOW_REGISTRY` |
-| 异步面 | `actant.aio` | `AsyncDriver` `AsyncFlowContext` `flow` `ask` `perform` `perform_batch` `gather` |
-| Effect | `actant` / `actant.effects` | 顶层 `ask` `emit` `perform`；`actant.effects.impossible` |
-| 能力与事件 | `actant.capabilities` | `EffectKind` `StoreReq` `ValueStoreReq` `TaskEvent` `WorkflowEvent` `RetryCtx` `RouteCtx` `ScheduleCtx` 及对应 Handler 协议 |
+| 工作流 | `actant` / `actant.workflow` | 顶层 `flow` `start_flow` `host_flows` `FlowHandle`；`actant.workflow.sleep_until` `wait_signal` `suspend` `continue_as_new` `patched` `current_workflow_id` `flow_ctx` `FlowDefinition` `FLOW_REGISTRY` `AsyncFlowContext` |
+| Effect | `actant` / `actant.effects` | 顶层 `ask` `emit` `perform` `perform_batch`；`actant.effects.impossible` |
+| 能力与事件 | `actant.capabilities` | `CapabilityMeta` `EffectKind` `StoreReq` `ValueStoreReq` `TaskEvent` `WorkflowEvent` |
 | 顶层异常与版本 | `actant` | `ActantError` `__version__` |
 | 异常 | `actant.exceptions` | 全部具名异常与 `raise_for_kind` / `raise_for_state` |
 | 观测 | `actant` | `metrics_text`（Prometheus exposition 文本） |
-| 扩展契约 | `actant.ext` | `NodeView` `PlacementContext` `PlacementDecision` `PlacementPolicy` `bind_placement_policy` `EventEnvelope` `EventAdapter` `ClusterView` `Component` `compose` `runtime_config` |
-| 测试台 | `actant.testkit` | `close_peer` `reopen_peer` `delay_heartbeat` `inject_hlc_drift` `kill_node` |
+| 扩展契约 | `actant.ext` | `NodeView` `PlacementContext` `PlacementDecision` `PlacementPolicy` `bind_placement_policy` `runtime_config` `RuntimeConfigBuilder` `PeerBeacon` `Dialer` |
+| 测试台 | `actant.testkit` | `close_peer` `reopen_peer` `delay_heartbeat` `stop_node` |
 
-同步面只保留默认名；异步动词集中在 `actant.aio`，与同步面同名（`aio.flow` /
-`aio.ask` / `aio.gather`）。这条命名约定**只约束顶层与 `actant.aio` 的动词面**，
-不提供 `aio.flow_async` 之类后缀；个别底层入口仍带 `_async`（如 PyO3 绑定层的
-`perform_async` / `ask_async` 与 `Runtime` 内部的 `_wait_wait_point_async`），
-它们不属于 `actant.aio` 动词面。跨边界的 `AsyncResult`
-同步读 `result()`、异步 `await`；在 event loop 上调用阻塞读会立即抛
-`BlockingInEventLoopError`，而不是冻结循环。
+流程只有一个 `@flow` 装饰器：函数写成 `def` 走阻塞重放，写成 `async def`
+自动走协程重放。顶层 `ask` / `perform` / `perform_batch` / `gather` 按当前
+上下文自适应：同步上下文直接返回结果，async 上下文返回协程供 `await`。不提供
+额外后缀变体；个别底层入口仍带 `_async`（如 PyO3 绑定层的 `perform_async` /
+`perform_batch_async` 与 `Runtime` 内部的 `_wait_wait_point_async`），它们不是用户入口。
+跨边界的 `AsyncResult` 同步读 `result()`、异步 `await`；在 event loop 上调用
+阻塞读会立即抛 `BlockingInEventLoopError`，而不是冻结循环。
 
 ```python
-from actant import Runtime, flow, task
-from actant import aio
-from actant.effects import ask
+from actant import Runtime, ask, flow, task
 from actant.workflow import patched, wait_signal
 ```
 
@@ -41,7 +38,7 @@ from actant.workflow import patched, wait_signal
 
 ## 结果读取路径
 
-四条读取路径对应不同数据层，优先用最靠近调用现场的一条：
+五条读取路径对应不同数据层，优先用最靠近调用现场的一条：
 
 | 场景 | 入口 | 返回 | 数据来源 |
 | --- | --- | --- | --- |
@@ -49,10 +46,15 @@ from actant.workflow import patched, wait_signal
 | 本进程按 `task_id` 查询 | `Runtime.get_task_result(task_id)` | 值；缺失抛 `NotFoundError` | 持久化 Store（LMDB） |
 | 跨进程/重启取 flow 返回值 | `Runtime.get_workflow_result(workflow_id)` | 值；缺失抛 `NotFoundError` | 持久化 Store（LMDB） |
 | 查看流程编排进度 | `Runtime.get_workflow_state(workflow_id)` | 状态 dict 或 `None` | Orchestrator 快照 |
+| 查看 run 状态视图 | `AsyncResult.run_state()` / `FlowHandle.run_state()` | `RunState`（flow 缺失时 `None`） | 事件 / 状态快照投影 |
 
-- 句柄路径包含等待与异常重抛；其余三条都是**非阻塞读取**（缺失记录抛 `NotFoundError`，不返回 `None`）。
+- 句柄路径包含等待与异常重抛；其余四条都是**非阻塞读取**：`get_task_result` /
+  `get_workflow_result` 在缺失记录时抛 `NotFoundError`；`get_workflow_state` 与
+  `FlowHandle.run_state` 在缺失时返回 `None`；`AsyncResult.run_state` 读的是本进程
+  句柄状态，始终返回 `RunState`。
 - `get_workflow_state` 看的是节点/等待点进度，不返回 flow 函数体返回值。
 - `get_workflow_journal(workflow_id)` 返回事件视图（`raw=True` 为底层历史），用于审计而非取结果。
+- `RunState` 是只读投影（`type` / `name` / `attempt` / `message` / `is_final`），不新增引擎状态或持久化；节点级视图用 `Runtime.get_workflow_node_run_states(workflow_id)`，事件级投影用 `RunState.from_task_event(event)`。`Paused` 不是独立引擎状态：`suspend()` 表现为 `running` + 活动等待点。
 
 ::: actant
     options:
@@ -64,10 +66,6 @@ from actant.workflow import patched, wait_signal
 ::: actant.tasks
 
 ::: actant.workflow
-
-## 异步面
-
-::: actant.aio
 
 ## 扩展与观测
 

@@ -59,6 +59,7 @@ def _tuned_config():
 
     return _ActantConfig(
         payload_signing_key="",
+        max_concurrent_tasks=4,
         failover=_FailoverConfig(
             heartbeat_interval_ms=500,
             failure_timeout_ms=2000,
@@ -107,7 +108,11 @@ class ChildNode:
 
 
 def _spawn_child_node(
-    parent_addr: str, workdir: str, name: str, flow_marker: str | None = None
+    parent_addr: str,
+    workdir: str,
+    name: str,
+    flow_marker: str | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> ChildNode:
     """启动一个真实 iroh 子进程节点并 dial 父节点，返回连接信息。
 
@@ -115,13 +120,16 @@ def _spawn_child_node(
     测试模块内的任务函数（cloudpickle 按引用序列化）。
 
     ``flow_marker`` 非空时子节点进入编排节点模式：自己提交一个 ``@flow``
-    并上报工作流 ID，用于构造"编排节点被强杀"的接管场景。
+    并上报工作流 ID，用于构造"编排节点被强杀"的接管场景。``env_extra``
+    原样并入子进程环境，用于注入只在子进程生效的故障。
     """
     info_path = os.path.join(workdir, f"{name}.json")
     data_dir = os.path.join(workdir, f"data-{name}")
     env = os.environ.copy()
     env["ACTANT_DISCOVERY"] = "none"
     env["RUST_LOG"] = env.get("RUST_LOG", "warn")
+    if env_extra:
+        env.update(env_extra)
     argv = [
         sys.executable,
         "-m",
@@ -311,7 +319,6 @@ class TestOrchestratorTakeover:
             name="takeover-survivor",
             data_dir=str(tmp_path / "data-survivor"),
             config=_tuned_config(),
-            max_concurrent_tasks=4,
         )
         rt.start()
         victim: ChildNode | None = None
@@ -353,6 +360,67 @@ class TestOrchestratorTakeover:
             state = rt.get_workflow_state(wf_id)
             assert state["succeeded_count"] == state["total_count"] == 1, state
             # 重调度会重新执行任务体（at-least-once），副作用计数因此 ≥ 2。
+            assert _marker_count(marker, "start") >= 2, (
+                "接管后必须由幸存节点重新执行在途任务"
+            )
+        finally:
+            if victim is not None:
+                victim.kill()
+            rt.stop()
+
+    def test_takeover_when_heartbeat_never_saw_the_workflow(self, tmp_path) -> None:
+        """心跳窗口外的孤儿：死者已上报过，但从未上报过**这条**工作流。
+
+        子节点先正常心跳一拍（对端建立 peer 基线），随即暂停对外心跳并提交
+        flow，然后被强杀。幸存节点的 peer 视图里这条工作流从未出现过，
+        "死者最后一次心跳的活跃集"因此恒为空——按旧判据没有任何接管入口，
+        工作流永久停在 Running。判据必须包含「本节点这份副本从谁那里取来」。
+
+        需要 ``test-support`` 构建（``testkit.delay_heartbeat``）。
+        """
+        from actant.actant import _RuntimeCore
+
+        if not hasattr(_RuntimeCore, "_test_delay_heartbeat"):
+            pytest.skip("fault injection needs `maturin develop --features test-support`")
+
+        marker = str(tmp_path / "silent.marker")
+        rt = actant.Runtime(
+            name="silent-survivor",
+            data_dir=str(tmp_path / "data-survivor"),
+            config=_tuned_config(),
+        )
+        rt.start()
+        victim: ChildNode | None = None
+        try:
+            victim = _spawn_child_node(
+                rt.listen_addresses()["endpoint_addr"],
+                str(tmp_path),
+                "silent-orchestrator",
+                flow_marker=marker,
+                env_extra={"ACTANT_CHILD_HEARTBEAT_STALL_MS": "60000"},
+            )
+            _connect_bidirectional(rt, victim)
+            wf_id = victim.workflow_id
+            assert wf_id, "编排节点未上报工作流 ID"
+
+            # 副本必须先落地：没有任何副本时"接管"无从谈起，测的就不是判据了。
+            assert wait_until(
+                lambda: ((rt.get_workflow_state(wf_id) or {}).get("total_count") or 0) >= 1,
+                timeout_s=30.0,
+                interval_s=0.2,
+            ), f"幸存节点始终没有拿到工作流节点副本: {rt.get_workflow_state(wf_id)}"
+            assert wait_until(
+                lambda: _marker_count(marker, "start") >= 1,
+                timeout_s=20.0,
+                interval_s=0.1,
+            ), "工作流任务未在编排节点上开跑"
+            victim.kill()
+
+            assert wait_until(
+                lambda: (rt.get_workflow_state(wf_id) or {}).get("state") == "Completed",
+                timeout_s=60.0,
+                interval_s=0.5,
+            ), f"工作流未在幸存节点收敛: {rt.get_workflow_state(wf_id)}"
             assert _marker_count(marker, "start") >= 2, (
                 "接管后必须由幸存节点重新执行在途任务"
             )
@@ -537,5 +605,12 @@ class TestWorkerKillIsolation:
                 assert gather(*batch, timeout=30.0) == [0, 2, 4, 6]
                 followup = task(_quick).submit(100)
                 assert gather(followup, timeout=20.0) == [200]
+
+                # 4. worker 崩溃事件必须进入指标，而不是只留在日志里。
+                text = actant.metrics_text()
+                assert "actant_workers_process_lost_total" in text
+                assert (
+                    'reason="eof"' in text or 'reason="result_read_error"' in text
+                )
         finally:
             rt.stop()

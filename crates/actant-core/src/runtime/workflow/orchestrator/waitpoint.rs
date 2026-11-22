@@ -9,7 +9,7 @@
 //! 重复 signal 直接返回已收到的 payload（重放体"已收到 → 直接返回"）。
 
 use crate::common::{ActantError, Result, WorkflowId};
-use crate::runtime::workflow::{WaitCondition, WaitPoint, WaitPointState};
+use crate::runtime::workflow::{Terminal, WaitCondition, WaitPoint, WaitPointState};
 
 use super::{types::*, Orchestrator};
 
@@ -27,16 +27,27 @@ impl Orchestrator {
         if wait_key.is_empty() {
             return Err(ActantError::Config("wait_key must not be empty".into()));
         }
+        let slot = self.ready_slot(workflow_id, "register wait point")?;
+        let terminal = slot.execution.is_terminal();
+        drop(slot);
+        // 幂等命中优先于终态拒绝：重放已完成工作流时既存等待点必须原样返回。
+        if self
+            .state
+            .waitpoints
+            .get(workflow_id)
+            .is_some_and(|table| table.contains_key(wait_key))
         {
-            let slot = self.state.slots.get(workflow_id).ok_or_else(|| {
-                ActantError::NotFound(format!("workflow {} not found", workflow_id.as_str()))
-            })?;
-            if slot.state != SlotState::Ready {
-                return Err(ActantError::InvalidState(format!(
-                    "workflow {} is still loading (placeholder), cannot register wait point",
-                    workflow_id.as_str()
-                )));
-            }
+            return Ok(());
+        }
+        // 终态工作流上的**新**等待点没有任何未来唤醒者：注册成功后 park 会
+        // 永远等不到 signal/release（release 只在进入终态那一刻执行一次）。
+        // 必须在产生缓冲消费/历史写入等副作用前拒绝。
+        if terminal {
+            return Err(ActantError::InvalidState(format!(
+                "workflow {} is already terminal, cannot register wait point {}",
+                workflow_id.as_str(),
+                wait_key
+            )));
         }
         // 缓冲命中：注册前已抵达的信号（与等待点同批恢复）。
         // 只有 `Signal` 条件的等待点消费缓冲——`Suspend` 是操作员指令、`Timer`
@@ -62,7 +73,17 @@ impl Orchestrator {
                 .or_default();
             if table.contains_key(wait_key) {
                 // 幂等：同 wait_key 已注册 → 不重复追加事件、不改写条件。
-                // 缓冲已出队（若有）不回填：已注册的等待点按其自身状态为准。
+                // 本方消费到的缓冲 payload 必须回填：信号可能在「已注册等待点
+                // 尚未消费（仍 Waiting）」与「本方 remove 缓冲」之间抵达——
+                // 已注册等待点从未收到该信号，丢弃会让 park 在其上的 flow 体
+                // 永久阻塞。回填后 signal 原语从缓冲返回同一 payload（历史里
+                // 的 `SignalReceived` 条目不变，重放一致）；若等待点已
+                // Signaled，回填的 payload 与其一致，无副作用。
+                if let Some(payload) = buffered {
+                    if let Some(buf) = self.state.pending_signals.get(workflow_id) {
+                        buf.insert(wait_key.to_string(), payload);
+                    }
+                }
                 return Ok(());
             }
             table.insert(
@@ -78,6 +99,28 @@ impl Orchestrator {
                     },
                 },
             );
+        }
+        // 插入 Waiting 后复查信号缓冲（与 waiter 侧"先注册后检查"同构）：
+        // direct-handle 交错序下，信号可能在「缓冲已消费、等待点未插入」的
+        // 窗口内抵达并被缓冲（其 `SignalReceived` 历史条目已由 `buffer_signal`
+        // 写入）。不复查会让该信号滞留缓冲，flow 体在等待点上永久 park。
+        // 命中则转 Signaled；历史无需追加事件——缓冲时已写入 `SignalReceived`。
+        // 若此刻已被并发信号唤醒，首次递交胜出，本次缓冲信号不覆盖已有 payload。
+        if matches!(condition, WaitCondition::Signal { .. }) {
+            let raced = self
+                .state
+                .pending_signals
+                .get(workflow_id)
+                .and_then(|buf| buf.remove(wait_key).map(|(_, payload)| payload));
+            if let Some(payload) = raced {
+                if let Some(table) = self.state.waitpoints.get(workflow_id) {
+                    if let Some(mut wp) = table.get_mut(wait_key) {
+                        if wp.state == WaitPointState::Waiting {
+                            wp.state = WaitPointState::Signaled { payload };
+                        }
+                    }
+                }
+            }
         }
         // 事件在守卫之外追加：append 是同步 LMDB 写，不应持分片写锁执行。
         self.log_event(JournalEvent::WaitPointRegistered {
@@ -104,8 +147,8 @@ impl Orchestrator {
     /// - `Ok(Some(payload))`：有等待点被本次递交唤醒（或历史中已收到）；
     /// - `Ok(None)`：此刻**没有等待点可被唤醒**，信号已入缓冲，将来
     ///   [`Self::register_wait_point`] 注册同 `wait_key` 时会立即命中；
-    /// - `Err(NotFound)` / `Err(InvalidState)`：工作流不存在 / 已终态——
-    ///   递交错误，信号无处可去（不再静默返回 `None`）。
+    /// - `Err(NotFound)`：工作流不存在——递交错误，信号无处可去
+    ///   （不静默返回 `None`）。已终态的工作流**不拒绝**递交，缓冲随工作流移除清除。
     ///
     /// 缓冲是**闩锁**：同一 `wait_key` 已有缓冲或已唤醒时重复递交不追加事件、
     /// **不覆盖已有 payload**（首次递交胜出），这让"按返回值重试"变安全。
@@ -131,11 +174,10 @@ impl Orchestrator {
                 workflow_id.as_str()
             )));
         }
-        // 终态**不拒绝**。曾在此处拒绝（"已终态 ⇒ 信号无处可去"），实测被推翻：
-        // 递交方重试时，前一次递交可能已被缓冲命中、flow 已跑完并让工作流进入终态，
-        // 此时重试会撞上"已终态"而报错——**明明送到了却报错**，这恰好破坏本项
-        // 想保证的"重试安全"（终态不拒绝递交，缓冲边界由随工作流移除清除承担）。
-        // 缓冲的边界改由"随工作流移除而清除"承担，不靠拒绝递交。
+        // 终态**不拒绝**。递交方重试时，前一次递交可能已被缓冲命中、flow 已
+        // 跑完并让工作流进入终态；此处若拒绝，重试会撞上"已终态"而报错——
+        // 明明送到了却报错，破坏本项的"重试安全"。缓冲边界由"随工作流移除
+        // 而清除"承担，不靠拒绝递交。
 
         // 已缓冲：闩锁，不重复入历史、不覆盖首次 payload。
         if let Some(buf) = self.state.pending_signals.get(workflow_id) {
@@ -146,34 +188,57 @@ impl Orchestrator {
 
         // **不要**写成"先判存在、再 get().expect()"：两次取表之间有窗口，
         // 并发的 `evict_workflow` / `remove_workflow` 会让第二次拿到 `None`
-        // 然后 panic。这里**一次取表到底**（先取后验，避免 TOCTOU），不存在就走缓冲。
-        // `buffer_signal` 只碰 `pending_signals`（另一张表），故持着本表 guard
-        // 调用它不会死锁。
-        let Some(table) = self.state.waitpoints.get(workflow_id) else {
-            return self.buffer_signal(workflow_id, wait_key, payload);
-        };
-        let Some(mut wp) = table.get_mut(wait_key) else {
-            return self.buffer_signal(workflow_id, wait_key, payload);
-        };
-        match &wp.state {
-            // 重放体幂等：历史中已收到 → 直接返回 payload（首次递交胜出）。
-            WaitPointState::Signaled { payload } => Ok(Some(payload.clone())),
-            WaitPointState::Waiting => {
-                wp.state = WaitPointState::Signaled {
-                    payload: payload.clone(),
-                };
-                drop(wp);
-                self.log_event(JournalEvent::SignalReceived {
-                    workflow_id: workflow_id.clone(),
-                    wait_key: wait_key.to_string(),
-                    payload: payload.clone(),
-                });
-                self.state.mark_dirty(workflow_id);
-                self.state
-                    .fire_wait_waiter(workflow_id, wait_key, payload.clone());
-                Ok(Some(payload))
+        // 然后 panic。这里**一次取表到底**（先取后验，避免 TOCTOU）。
+        // 守卫内只做状态翻转：`log_event` 是同步 journal 写，持分片守卫执行
+        // 会让同分片的其它工作流无法推进（与 `complete_task` 同口径），事件、
+        // 标脏与等待者唤醒统一收集到守卫释放后执行。
+        let mut newly_signaled = false;
+        let delivered: Option<Vec<u8>> = {
+            match self.state.waitpoints.get(workflow_id) {
+                None => None,
+                Some(table) => match table.get_mut(wait_key) {
+                    Some(mut wp) => match &wp.state {
+                        // 重放体幂等：历史中已收到 → 直接返回 payload（首次递交胜出）。
+                        WaitPointState::Signaled { payload } => Some(payload.clone()),
+                        WaitPointState::Waiting => {
+                            wp.state = WaitPointState::Signaled {
+                                payload: payload.clone(),
+                            };
+                            newly_signaled = true;
+                            Some(payload.clone())
+                        }
+                    },
+                    // 等待点不存在 → 信号入缓冲（守卫在块尾释放后才走缓冲路径）。
+                    None => None,
+                },
             }
+        };
+        let Some(payload) = delivered else {
+            // 等待点不存在（含整表不存在）：缓冲，守卫已释放，`buffer_signal`
+            // 的 journal 写不会持有等待点分片守卫。
+            return self.buffer_signal(workflow_id, wait_key, payload);
+        };
+        if !newly_signaled {
+            // 已 Signaled：返回已收到的 payload，不重复入历史。
+            return Ok(Some(payload));
         }
+        // 状态已翻转为 Signaled：发布事件并唤醒等待者。
+        // 终态守卫复查（evict 复活窗口）：`evict_workflow` 之后若再
+        // 写事件，`record_event_seq` 会把已清理的事件水位插回并永久
+        // 残留——发布前确认工作流仍存在，已淘汰则跳过事件与唤醒
+        // （守卫内的状态翻转随淘汰一并移除，无残留）。
+        if !self.state.contains_workflow(workflow_id) {
+            return Ok(Some(payload));
+        }
+        self.log_event(JournalEvent::SignalReceived {
+            workflow_id: workflow_id.clone(),
+            wait_key: wait_key.to_string(),
+            payload: payload.clone(),
+        });
+        self.state.mark_dirty(workflow_id);
+        self.state
+            .fire_wait_waiter(workflow_id, wait_key, payload.clone());
+        Ok(Some(payload))
     }
 
     /// 缓冲一个"等待点尚未注册"的信号（与等待点同批恢复）。
@@ -190,6 +255,12 @@ impl Orchestrator {
         wait_key: &str,
         payload: Vec<u8>,
     ) -> Result<Option<Vec<u8>>> {
+        // evict 复活窗口：进入本函数前工作流可能已被并发淘汰。此时写缓冲会
+        // 重建已被清理的 `pending_signals` 条目，写事件还会让 `record_event_seq`
+        // 把已清理的水位插回并永久残留（与 `poll_expired_timers` 同口径）。
+        if !self.state.contains_workflow(workflow_id) {
+            return Ok(None);
+        }
         // 与 `register_wait_point` 同一写序：先落缓冲、后写历史。否则水位可能
         // 先吸收 `SignalReceived`，而快照里还没有这条缓冲信号。
         self.state
@@ -200,8 +271,40 @@ impl Orchestrator {
         self.log_event(JournalEvent::SignalReceived {
             workflow_id: workflow_id.clone(),
             wait_key: wait_key.to_string(),
-            payload,
+            payload: payload.clone(),
         });
+        // 镜像 register_wait_point 的复查：入口处「查表判 None」与「落缓冲」
+        // 两步之间，并发的 register 可能把等待点插入为 Waiting——不复查会让
+        // 信号永久滞留缓冲（register 的幂等早退发生在缓冲消费之前，重注册
+        // 救不回来），park 其上的 flow 体等到 deadline/cancel 才被释放。
+        // 命中则翻 Signaled、清缓冲条目并唤醒等待者；历史无需追加事件
+        // （SignalReceived 已在上方写入），重放按「等待点已存在 + 已收到」
+        // 收敛到同一结果。锁序与 register 的复查一致（waitpoints → 缓冲）。
+        // 锁序与 register 的复查一致（waitpoints 外层、缓冲内层）。
+        let mut raced_payload: Option<Vec<u8>> = None;
+        if let Some(table) = self.state.waitpoints.get(workflow_id) {
+            if let Some(mut wp) = table.get_mut(wait_key) {
+                if wp.state == WaitPointState::Waiting {
+                    wp.state = WaitPointState::Signaled {
+                        payload: payload.clone(),
+                    };
+                    raced_payload = Some(payload.clone());
+                    if let Some(buf) = self.state.pending_signals.get(workflow_id) {
+                        buf.remove(wait_key);
+                    }
+                }
+            }
+        }
+        if let Some(signaled_payload) = raced_payload {
+            self.state
+                .fire_wait_waiter(workflow_id, wait_key, signaled_payload.clone());
+            tracing::debug!(
+                workflow = %workflow_id.as_str(),
+                wait_key = %wait_key,
+                "buffered signal raced with concurrent register; delivered"
+            );
+            return Ok(Some(signaled_payload));
+        }
         tracing::debug!(
             workflow = %workflow_id.as_str(),
             wait_key = %wait_key,
@@ -218,39 +321,58 @@ impl Orchestrator {
     /// 幂等（已 Signaled 的等待点不会再次触发）。
     pub async fn poll_expired_timers(&self) -> Result<Vec<(WorkflowId, String)>> {
         let now_ms = crate::common::epoch_millis();
+        // 先只读收集到期等待点，再逐个翻转并发布：分片守卫（含外层 iter 的
+        // 读守卫）不得跨越 `log_event`——journal 同步写持分片守卫会让同分片
+        // 的其它工作流无法推进（与 `complete_task` 同口径）。
+        let due: Vec<(WorkflowId, String)> = self
+            .state
+            .waitpoints
+            .iter()
+            .flat_map(|entry| {
+                let workflow_id = entry.key().clone();
+                entry
+                    .value()
+                    .iter()
+                    .filter_map(move |wp| match (&wp.state, &wp.condition) {
+                        (WaitPointState::Waiting, WaitCondition::Timer { deadline_ms }) => (now_ms
+                            >= *deadline_ms)
+                            .then(|| (workflow_id.clone(), wp.key().clone())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
         let mut fired = Vec::new();
-        for entry in self.state.waitpoints.iter() {
-            let workflow_id = entry.key().clone();
-            let due_keys: Vec<String> = entry
-                .value()
-                .iter()
-                .filter_map(|wp| match (&wp.state, &wp.condition) {
-                    (WaitPointState::Waiting, WaitCondition::Timer { deadline_ms }) => {
-                        (now_ms >= *deadline_ms).then(|| wp.key().clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            for wait_key in due_keys {
-                let Some(mut wp) = entry.value().get_mut(&wait_key) else {
+        for (workflow_id, wait_key) in due {
+            {
+                let Some(table) = self.state.waitpoints.get(&workflow_id) else {
                     continue;
                 };
+                let Some(mut wp) = table.get_mut(&wait_key) else {
+                    continue;
+                };
+                // 双重检查：收集与改写之间等待点可能已被唤醒。
                 if wp.state != WaitPointState::Waiting {
                     continue;
                 }
                 wp.state = WaitPointState::Signaled {
                     payload: Vec::new(),
                 };
-                drop(wp);
-                self.log_event(JournalEvent::TimerFired {
-                    workflow_id: workflow_id.clone(),
-                    wait_key: wait_key.clone(),
-                });
-                self.state.mark_dirty(&workflow_id);
-                self.state
-                    .fire_wait_waiter(&workflow_id, &wait_key, Vec::new());
-                fired.push((workflow_id.clone(), wait_key));
             }
+            // evict 复活窗口：淘汰后写事件会让 `record_event_seq` 把已清理的
+            // 事件水位插回并永久残留——已淘汰的工作流跳过事件与唤醒。
+            if !self.state.contains_workflow(&workflow_id) {
+                continue;
+            }
+            self.log_event(JournalEvent::TimerFired {
+                workflow_id: workflow_id.clone(),
+                wait_key: wait_key.clone(),
+            });
+            self.state.mark_dirty(&workflow_id);
+            self.state
+                .fire_wait_waiter(&workflow_id, &wait_key, Vec::new());
+            fired.push((workflow_id, wait_key));
         }
         Ok(fired)
     }
@@ -269,30 +391,46 @@ impl Orchestrator {
     /// 按 `workflow_id` 而非按键唤醒，是"多周期挂起/恢复"成立的前提：调用方
     /// 无需知道 flow 内部给挂起点分配了什么键。
     pub fn resume_suspended(&self, workflow_id: &WorkflowId) -> Result<usize> {
-        let Some(table) = self.state.waitpoints.get(workflow_id) else {
-            return Ok(0);
-        };
-        let pending: Vec<String> = table
-            .iter()
-            .filter_map(|wp| match (&wp.state, &wp.condition) {
-                (WaitPointState::Waiting, WaitCondition::Suspend) => Some(wp.key().clone()),
-                _ => None,
+        // 先只读收集挂起中的等待点，再逐个翻转并发布：分片守卫不得跨越
+        // `log_event`——journal 同步写持分片守卫会让同分片的其它工作流无法
+        // 推进（与 `complete_task` 同口径）。
+        let pending: Vec<String> = self
+            .state
+            .waitpoints
+            .get(workflow_id)
+            .map(|table| {
+                table
+                    .iter()
+                    .filter_map(|wp| match (&wp.state, &wp.condition) {
+                        (WaitPointState::Waiting, WaitCondition::Suspend) => Some(wp.key().clone()),
+                        _ => None,
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
         let mut resumed = 0usize;
         for wait_key in pending {
-            let Some(mut wp) = table.get_mut(&wait_key) else {
-                continue;
-            };
-            // 双重检查：收集与改写之间等待点可能已被唤醒（信号/取消路径）。
-            if wp.state != WaitPointState::Waiting {
+            {
+                let Some(table) = self.state.waitpoints.get(workflow_id) else {
+                    continue;
+                };
+                let Some(mut wp) = table.get_mut(&wait_key) else {
+                    continue;
+                };
+                // 双重检查：收集与改写之间等待点可能已被唤醒（信号/取消路径）。
+                if wp.state != WaitPointState::Waiting {
+                    continue;
+                }
+                wp.state = WaitPointState::Signaled {
+                    payload: Vec::new(),
+                };
+            }
+            // evict 复活窗口：淘汰后写事件会让 `record_event_seq` 把已清理的
+            // 事件水位插回并永久残留——已淘汰的工作流跳过事件与唤醒。
+            if !self.state.contains_workflow(workflow_id) {
                 continue;
             }
-            wp.state = WaitPointState::Signaled {
-                payload: Vec::new(),
-            };
-            drop(wp);
             self.log_event(JournalEvent::SignalReceived {
                 workflow_id: workflow_id.clone(),
                 wait_key: wait_key.clone(),
@@ -303,7 +441,6 @@ impl Orchestrator {
                 .fire_wait_waiter(workflow_id, &wait_key, Vec::new());
             resumed += 1;
         }
-        drop(table);
         Ok(resumed)
     }
 
@@ -338,6 +475,17 @@ impl Orchestrator {
             });
         if let Some(payload) = signaled_payload {
             self.state.fire_wait_waiter(&workflow_id, wait_key, payload);
+            return rx;
+        }
+        // 注册与 park 之间工作流可能已终态/被移除：终态释放（release_wait_waiters）
+        // 只发生在进入终态那一刻，此后注册的句柄不会被任何路径唤醒。注销刚注册
+        // 的 sender（receiver 立即得到 Err），让 park 方走"未唤醒 → 查终态"路径。
+        let terminal_or_missing = match self.state.slots.get(&workflow_id) {
+            Some(slot) => slot.execution.is_terminal(),
+            None => true,
+        };
+        if terminal_or_missing {
+            self.state.cancel_wait_waiter(&workflow_id, wait_key);
         }
         rx
     }

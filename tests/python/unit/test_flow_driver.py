@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import pytest
 
 from actant import Runtime, flow, host_flows, start_flow, task, use_runtime
-from actant.driver import AsyncDriver, BlockingDriver, FlowDriver
+from actant.driver import EventLoopDriver, FlowDriver
 
 
 @task(name="driver_unit_add_one")
@@ -21,34 +23,18 @@ def _injected_flow(value: int) -> int:
 
 
 class _RecordingDriver:
-    """记录被驱动的工作流，并委托同步执行。"""
+    """记录被驱动的工作流，并在当前线程执行（测试专用）。"""
 
     def __init__(self) -> None:
         self.spawned: list[str] = []
-        self._delegate = BlockingDriver()
 
-    def spawn(self, workflow_id: str, run: Callable[[], None]) -> bool:
+    def spawn(self, workflow_id: str, run: Callable[[], Awaitable[Any]]) -> bool:
         self.spawned.append(workflow_id)
-        return self._delegate.spawn(workflow_id, run)
+        asyncio.run(run())
+        return True
 
     def join(self) -> None:
-        self._delegate.join()
-
-
-def test_blocking_driver_executes_callable_synchronously() -> None:
-    seen: list[str] = []
-
-    BlockingDriver().spawn("wf-1", lambda: seen.append("ran"))
-
-    assert seen == ["ran"]
-
-
-def test_blocking_driver_propagates_error() -> None:
-    def _boom() -> None:
-        raise RuntimeError("boom")
-
-    with pytest.raises(RuntimeError, match="boom"):
-        BlockingDriver().spawn("wf-1", _boom)
+        return None
 
 
 def test_host_flows_delegates_to_injected_driver() -> None:
@@ -65,7 +51,7 @@ def test_host_flows_delegates_to_injected_driver() -> None:
 
 def test_driver_error_propagates_from_host_flows() -> None:
     class _FailingDriver:
-        def spawn(self, workflow_id: str, run: Callable[[], None]) -> bool:
+        def spawn(self, workflow_id: str, run: Callable[[], Awaitable[Any]]) -> bool:
             raise RuntimeError("driver failed")
 
         def join(self) -> None:
@@ -77,11 +63,11 @@ def test_driver_error_propagates_from_host_flows() -> None:
             host_flows(runtime=rt, once=True, driver=_FailingDriver())
 
 
-def test_async_driver_propagates_error_completed_before_join() -> None:
+def test_event_loop_driver_propagates_error_completed_before_join() -> None:
     """快速完成的失败不能因 done 回调先清空 in-flight 表而被 join 丢弃。"""
     import concurrent.futures
 
-    driver = AsyncDriver()
+    driver = EventLoopDriver()
     try:
         future: concurrent.futures.Future[None] = concurrent.futures.Future()
         future.set_exception(RuntimeError("late boom"))

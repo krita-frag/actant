@@ -121,6 +121,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
     server_version = "ActantService/1"
     protocol_version = "HTTP/1.1"
 
+    # 读超时（秒）：客户端声明大 Content-Length 后不发完，会让
+    # ThreadingHTTPServer 的 daemon 线程无限期阻塞在 rfile.read 上。
+    # 空闲 keep-alive 连接同样在超时后关闭，由客户端重连。
+    timeout = 30
+
     _streaming = False
 
     def do_GET(self) -> None:
@@ -277,7 +282,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self, workflow_id: str, query: dict[str, list[str]]
     ) -> None:
         context = self._context()
-        if context.runtime.get_workflow_state(workflow_id) is None:
+        if context.runtime.get_workflow_state_summary(workflow_id) is None:
             raise _HTTPError(404, "not_found", f"workflow {workflow_id!r} not found")
         after_seq = _after_seq(query, self.headers.get("Last-Event-ID"))
 
@@ -298,7 +303,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 if emitted:
                     last_write = time.monotonic()
 
-                state = context.runtime.get_workflow_state(workflow_id)
+                # 终态判定用 summary（避免每 200ms 克隆全部任务结果的全量
+                # 快照——Runtime 文档明示的反模式）；终态确认后的一次全量
+                # journal 读取承载收尾事件。
+                state = context.runtime.get_workflow_state_summary(workflow_id)
                 if state is None or state.get("state") in _TERMINAL_STATES:
                     # 终态可能和最后一条 journal 事件同一批写入，再读一次确认。
                     last_seq, emitted = self._emit_events(

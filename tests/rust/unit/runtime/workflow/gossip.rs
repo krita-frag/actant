@@ -62,6 +62,7 @@ async fn handle_workflow_state_response_empty_returns_ok() {
         dag: None,
         execution: None,
         pending: None,
+        results: None,
     };
 
     // dag 和 execution 都为 None → 立即返回 Ok
@@ -106,11 +107,12 @@ fn make_gossip_with_actor(node_id: &str, config: GossipConfig) -> DagGossip {
     DagGossip::new(network, actor_system, wf_id, config)
 }
 #[tokio::test]
-async fn call_workflow_void_preserves_not_found_error_type() {
+async fn workflow_client_call_void_preserves_not_found_error_type() {
     let g = make_gossip_with_actor("node-nf-type", GossipConfig::default());
     // 调用一个需要 workflow 存在的方法，但 workflow 不存在
     let result = g
-        .call_workflow_void(
+        .workflow
+        .call_void(
             crate::runtime::workflow::actor::workflow_methods::MARK_TASK_RUNNING,
             (
                 &WorkflowId("nonexistent".to_string()),
@@ -166,6 +168,7 @@ async fn handle_workflow_state_response_with_dag_only_returns_ok() {
         dag: Some(vec![1, 2, 3]),
         execution: None,
         pending: None,
+        results: None,
     };
 
     // dag 有值，execution 为 None → 调用 APPLY_FULL_STATE
@@ -192,6 +195,44 @@ async fn handle_heads_exchange_remote_node_with_heads_succeeds() {
     // 然后调用 request_workflow_state 广播请求
     let result = g.handle_heads_exchange(&exchange).await;
     assert!(result.is_ok(), "should succeed: adopt + request");
+}
+
+/// 重试耗尽的占位符必须被真正删除。
+///
+/// 占位符带一个空 execution，`GET_STATE` 对它返回 `Some`；旧实现用
+/// `Option<WorkflowExecution>` 判 `None`，清理分支永远不可达，占位符会
+/// 永久滞留在 `Loading`。
+#[tokio::test]
+async fn clear_empty_placeholder_deletes_loading_placeholder() {
+    use crate::runtime::workflow::actor::workflow_methods;
+
+    let g = make_gossip_with_actor("node-ph", GossipConfig::default());
+    let wf = WorkflowId("wf-placeholder".to_string());
+    g.workflow
+        .call_void(workflow_methods::ADOPT_WORKFLOW, &wf)
+        .await
+        .unwrap();
+
+    let is_placeholder = |result: crate::common::ActorMessageResult| {
+        crate::runtime::workflow::messaging::decode::<bool>(&result.payload).unwrap()
+    };
+    let before = is_placeholder(
+        g.workflow
+            .call(workflow_methods::IS_PLACEHOLDER, &wf)
+            .await
+            .unwrap(),
+    );
+    assert!(before, "adopt without local data must insert a placeholder");
+
+    g.clear_empty_placeholder(&wf).await;
+
+    let after = is_placeholder(
+        g.workflow
+            .call(workflow_methods::IS_PLACEHOLDER, &wf)
+            .await
+            .unwrap(),
+    );
+    assert!(!after, "exhausted placeholder must be deleted");
 }
 /// 状态请求走**全局**话题，目标节点写在载荷里。
 ///
@@ -307,6 +348,28 @@ fn drop_does_not_panic() {
     // drop 应正常执行，不 panic
     drop(g);
 }
+/// 次数耗尽的请求必须在重试循环里收尾：发现循环停止后
+/// `ensure_state_request` 不再被调用，条目与占位符不得永久滞留。
+#[tokio::test]
+async fn retry_pending_state_requests_clears_exhausted_entries() {
+    let g = make_gossip_with_actor("node-exhaust", GossipConfig::default());
+    let wf = WorkflowId("wf-exhausted".to_string());
+    g.state_requests.insert(
+        wf.clone(),
+        StateRequestState {
+            target: NodeId::from("node-gone".to_string()),
+            sent_at: std::time::Instant::now() - STATE_REQUEST_RETRY_AFTER,
+            attempts: STATE_REQUEST_MAX_ATTEMPTS,
+        },
+    );
+
+    g.retry_pending_state_requests().await;
+
+    assert!(
+        !g.state_requests.contains_key(&wf),
+        "exhausted state request must be dropped so it cannot leak forever"
+    );
+}
 /// heads 交换只需计数标量，必须走 `GET_STATE_SUMMARY` 而不是全量 `GET_STATE`。
 ///
 /// 全量状态里带着已完成任务的结果字节：任一工作流结果超过 actor 消息解码上限
@@ -319,7 +382,6 @@ async fn broadcast_heads_survives_workflow_with_oversized_result() {
     use crate::runtime::workflow::actor::WorkflowActor;
     use crate::runtime::workflow::dag::{Dag, DagNode};
     use crate::runtime::workflow::orchestrator::Orchestrator;
-    use std::collections::HashMap;
 
     fn two_node_dag() -> Dag {
         let mut dag = Dag::new();
@@ -331,7 +393,6 @@ async fn broadcast_heads_survives_workflow_with_oversized_result() {
                 retry_policy: None,
                 timeout_ms: None,
                 priority: 0,
-                metadata: HashMap::new(),
                 tags: Vec::new(),
                 quota: None,
             })

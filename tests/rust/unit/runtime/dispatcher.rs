@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 const TEST_KEY: &[u8] = b"test-key";
 
 fn signed(payload: &[u8]) -> Vec<u8> {
-    crate::common::payload::sign(TEST_KEY, payload).unwrap()
+    crate::common::payload::sign(TEST_KEY, payload.to_vec())
 }
 
 /// 构造一个不拉取任何 worker 的 dispatcher。`dispatch` 在校验 payload 签名
@@ -24,7 +24,7 @@ fn hermetic_dispatcher(key: &[u8]) -> ProcessTaskDispatcher {
 #[test]
 fn new_cancel_flag_starts_false() {
     let flag = new_cancel_flag();
-    assert!(!flag.load(Ordering::Relaxed));
+    assert!(!flag.is_cancelled());
 }
 
 #[test]
@@ -46,12 +46,27 @@ fn new_requires_non_empty_worker_program() {
     );
 }
 
+#[test]
+fn new_rejects_zero_workers() {
+    let err = ProcessTaskDispatcher::new(
+        0,
+        WorkerLaunchSpec::default(),
+        1000,
+        TEST_KEY.to_vec(),
+        None,
+    );
+    assert!(
+        matches!(err, Err(ActantError::Config(_))),
+        "zero-sized pool must be rejected instead of hanging every dispatch"
+    );
+}
+
 #[tokio::test]
 async fn dispatch_rejects_unsigned_payload() {
     let d = hermetic_dispatcher(TEST_KEY);
     let err = d
         .dispatch(
-            "echo",
+            "t",
             b"raw-unsigned".to_vec(),
             new_cancel_flag(),
             Duration::MAX,
@@ -59,7 +74,7 @@ async fn dispatch_rejects_unsigned_payload() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ActantError::Internal(ref m) if m.contains("payload verification")),
+        matches!(err, ActantError::Unauthorized(ref m) if m.contains("payload too short")),
         "expected payload verification error, got: {:?}",
         err
     );
@@ -73,11 +88,11 @@ async fn dispatch_rejects_tampered_payload() {
     tampered[last] ^= 0xFF;
 
     let err = d
-        .dispatch("echo", tampered, new_cancel_flag(), Duration::MAX)
+        .dispatch("t", tampered, new_cancel_flag(), Duration::MAX)
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ActantError::Internal(ref m) if m.contains("signature mismatch")),
+        matches!(err, ActantError::Unauthorized(ref m) if m.contains("signature mismatch")),
         "expected signature mismatch error, got: {:?}",
         err
     );
@@ -88,14 +103,14 @@ async fn dispatch_with_empty_key_rejects_signed_payload() {
     // 空 key 禁用签名，但签名 payload（MAC_PREFIX 开头）应被拒绝，
     // 避免在禁用签名的节点上误处理本应签名的 payload。
     let d = hermetic_dispatcher(&[]);
-    let signed_payload = crate::common::payload::sign(b"some-key", b"data").unwrap();
+    let signed_payload = crate::common::payload::sign(b"some-key", b"data".to_vec());
 
     let err = d
-        .dispatch("echo", signed_payload, new_cancel_flag(), Duration::MAX)
+        .dispatch("t", signed_payload, new_cancel_flag(), Duration::MAX)
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ActantError::Internal(ref m)
+        matches!(err, ActantError::Unauthorized(ref m)
             if m.contains("signing disabled but payload appears signed")),
         "expected signing-disabled rejection, got: {:?}",
         err
@@ -119,10 +134,33 @@ fn shutdown_terminates_free_workers() {
 
 #[test]
 fn cancel_frame_bytes_layout() {
-    // Cancel 帧 = 4 字节小端长度(1) + 1 字节类型(FRAME_CANCEL) + 空正文。
-    assert_eq!(CANCEL_FRAME_BYTES, [1, 0, 0, 0, FRAME_CANCEL]);
+    // Cancel 帧 = 4 字节小端长度 + 1 字节类型 + force_after_ms(4B LE)
+    // + task_id_len(2B LE) + task_id。task_id 供 worker 把迟到取消与
+    // 目标任务关联（任务边界上不误杀下一个任务）。长度字段含类型字节，
+    // 与 `write_frame` / worker `_read_frame` 约定一致。
+    let empty = cancel_frame_bytes(0, "t1");
+    let expected: Vec<u8> = [
+        // 长 = type(1) + force_after(4) + tid_len(2) + tid(2) = 9。
+        9u32.to_le_bytes().as_slice(),
+        [FRAME_CANCEL].as_slice(),
+        0u32.to_le_bytes().as_slice(),
+        2u16.to_le_bytes().as_slice(),
+        b"t1".as_slice(),
+    ]
+    .concat();
+    assert_eq!(empty, expected);
+    let force = cancel_frame_bytes(1500, "");
+    let expected_force: Vec<u8> = [
+        // 长 = type(1) + force_after(4) + tid_len(2) + tid(0) = 7。
+        7u32.to_le_bytes().as_slice(),
+        [FRAME_CANCEL].as_slice(),
+        1500u32.to_le_bytes().as_slice(),
+        0u16.to_le_bytes().as_slice(),
+    ]
+    .concat();
+    assert_eq!(force, expected_force);
     assert_eq!(FRAME_CANCEL, 0x02);
-    assert_eq!(FRAME_RESULT, 0x02);
+    assert_eq!(FRAME_RESULT, 0x04);
     assert_eq!(FRAME_DISPATCH, 0x01);
 }
 
@@ -151,20 +189,22 @@ async fn cancel_stdin_clone_delivers_frame_through_real_child() {
     // 派发写端先行关闭：cat 在读尽缓冲字节后看到 EOF 并退出。
     drop(stdin);
 
+    let frame = cancel_frame_bytes(0, "t1");
+    let frame_len = frame.len();
     clone
-        .write_all(&CANCEL_FRAME_BYTES)
+        .write_all(&frame)
         .await
         .expect("write cancel frame through clone");
     clone.flush().await.expect("flush clone");
     drop(clone);
 
     let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut buf = [0u8; CANCEL_FRAME_BYTES.len()];
+    let mut buf = vec![0u8; frame_len];
     tokio::time::timeout(Duration::from_secs(5), stdout.read_exact(&mut buf))
         .await
         .expect("read frame within timeout")
         .expect("read frame");
-    assert_eq!(buf, CANCEL_FRAME_BYTES);
+    assert_eq!(buf, frame);
     let _ = child.kill().await;
 }
 
@@ -400,6 +440,7 @@ mod cancel_poller {
             flag.clone(),
             active.clone(),
             writing.clone(),
+            "t1".to_string(),
         );
         (shutdown_tx, handle, rx, active, writing)
     }
@@ -410,7 +451,7 @@ mod cancel_poller {
     async fn poller_writes_cancel_frame_and_reports_written() {
         let (read_fd, write_end) = pipe_fixture();
         let flag = new_cancel_flag();
-        flag.store(true, Ordering::Relaxed);
+        flag.request(0);
         let (_shutdown_tx, handle, rx, _active, writing) = spawn(write_end, &flag);
 
         let (cancel_stdin, maybe_written) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -426,8 +467,8 @@ mod cancel_poller {
         );
         assert_eq!(
             read_once(read_fd).as_deref(),
-            Some(&CANCEL_FRAME_BYTES[..]),
-            "poller must write the exact 5-byte Cancel frame"
+            Some(cancel_frame_bytes(0, "t1").as_slice()),
+            "poller must write the exact Cancel frame (force_after + task_id)"
         );
         let _ = handle.await;
         unsafe { libc::close(read_fd) };
@@ -438,7 +479,7 @@ mod cancel_poller {
     async fn poller_skips_write_when_session_inactive() {
         let (read_fd, write_end) = pipe_fixture();
         let flag = new_cancel_flag();
-        flag.store(true, Ordering::Relaxed);
+        flag.request(0);
         let (_shutdown_tx, handle, rx, active, writing) = spawn(write_end, &flag);
         active.store(false, Ordering::Relaxed);
 
@@ -501,7 +542,7 @@ mod cancel_poller {
             let flag = new_cancel_flag();
             let (shutdown_tx, canceller, rx, _active, writing) = spawn(write_end, &flag);
             if i % 2 == 0 {
-                flag.store(true, Ordering::Relaxed);
+                flag.request(0);
             }
 
             let (cancel_stdin, maybe_written) =
@@ -512,7 +553,7 @@ mod cancel_poller {
             if maybe_written {
                 assert_eq!(
                     read_once(read_fd).as_deref(),
-                    Some(&CANCEL_FRAME_BYTES[..]),
+                    Some(cancel_frame_bytes(0, "t1").as_slice()),
                     "written report must correspond to a full Cancel frame on the pipe"
                 );
             } else {
@@ -608,7 +649,7 @@ async fn dispatch_retries_once_when_worker_stdin_is_closed() {
 
     let err = d
         .dispatch(
-            "retry",
+            "t",
             signed(b"payload"),
             new_cancel_flag(),
             Duration::from_millis(200),
@@ -658,7 +699,7 @@ while : ; do
   if [ "$n" != "1" ]; then
     dd bs=5 count=1 of=/dev/null 2>/dev/null
   fi
-  printf '\001\000\000\000\002'
+  printf '\001\000\000\000\004'
 done
 "#;
     let mut env = BTreeMap::new();
@@ -677,7 +718,7 @@ done
     // 这是本回归的核心断言（旧实现靠 abort 结束 poller，写端 fd 随 future
     // drop 关闭，复用 worker 的 cancel_stdin 恒为 None）。
     d.dispatch(
-        "one",
+        "t",
         signed(b"payload"),
         new_cancel_flag(),
         Duration::from_secs(5),
@@ -707,13 +748,13 @@ done
                 );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            flag.store(true, Ordering::Relaxed);
+            flag.request(0);
         })
     };
     let started = std::time::Instant::now();
     let result = d
         .dispatch(
-            "two",
+            "t",
             signed(b"payload"),
             flag.clone(),
             Duration::from_secs(5),

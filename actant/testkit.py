@@ -1,8 +1,8 @@
 """测试台专用入口：故障注入与节点模拟。
 
 这些操作不属于生产 ``Runtime`` 公开面，仅供 testkit 与端到端测试模拟
-网络分区、心跳延迟、时钟漂移和进程崩溃。调用不改变持久化格式，也不影响
-正常编排语义。
+网络分区、心跳延迟和进程退出。底层钩子只在带 ``test-support`` feature 的
+构建中存在（``maturin develop --features test-support``），发布 wheel 不含。
 
 用法::
 
@@ -12,7 +12,7 @@
     rt.start()
     testkit.close_peer(rt, other.node_id)   # 模拟单向分区
     testkit.delay_heartbeat(rt, 60_000)     # 暂停对外心跳
-    testkit.kill_node(rt)                   # 无 drain 关闭，模拟崩溃
+    testkit.stop_node(rt)                   # 立即关闭（优雅，非硬杀）
 """
 
 from __future__ import annotations
@@ -27,9 +27,8 @@ if TYPE_CHECKING:
 __all__ = [
     "close_peer",
     "delay_heartbeat",
-    "inject_hlc_drift",
-    "kill_node",
     "reopen_peer",
+    "stop_node",
 ]
 
 
@@ -37,6 +36,11 @@ def _core(runtime: Runtime) -> Any:
     core = runtime._rust_core
     if core is None:
         raise InvalidStateError("Runtime not started")
+    if not hasattr(core, "_test_close_peer"):
+        raise InvalidStateError(
+            "fault injection needs a build with the `test-support` feature: "
+            "run `uv run maturin develop --features test-support`"
+        )
     return core
 
 
@@ -62,14 +66,10 @@ def delay_heartbeat(runtime: Runtime, ms: int) -> None:
     _core(runtime)._test_delay_heartbeat(ms)
 
 
-def inject_hlc_drift(runtime: Runtime, ms: int) -> None:
-    """给本节点 HLC 施加时钟偏移（毫秒，可正可负），``0`` 恢复。"""
-    _core(runtime)._test_inject_hlc_drift(ms)
+def stop_node(runtime: Runtime) -> None:
+    """关闭本节点（执行核心优雅关闭，15s 软超时内等待在途任务收尾）。
 
-
-def kill_node(runtime: Runtime) -> None:
-    """立即关闭本节点（不等待在途任务 drain），模拟进程崩溃。
-
-    与 :meth:`Runtime.stop` 的差异：``timeout=0`` 不做优雅 drain。
+    进程内测试台无法对本进程 SIGKILL；真实进程崩溃注入请使用
+    ``act-ext-testkit`` 的 ``ProcessNode.kill``。
     """
-    runtime.stop(timeout=0)
+    runtime.stop()

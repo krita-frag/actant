@@ -3,6 +3,8 @@
 与 Rust 侧 ActantError 枚举一一对应，确保跨层错误类型不丢失。
 """
 
+from __future__ import annotations
+
 __all__ = [
     "ActantError",
     "ActantTimeoutError",
@@ -165,11 +167,11 @@ class BlockingInEventLoopError(InvalidStateError):
     """在运行中的 event loop 线程上执行阻塞等待。
 
     阻塞会冻结整个循环；调用方应改用 ``await handle`` 或
-    ``await actant.aio.gather(...)``。
+    ``await actant.gather(...)``。
     """
 
     kind = "blocking_in_event_loop"
-    hint = " Use `await handle` or `await actant.aio.gather(...)` inside async code."
+    hint = " Use `await handle` or `await actant.gather(...)` inside async code."
 
 
 class InternalError(_HintedActantError):
@@ -182,15 +184,18 @@ class InternalError(_HintedActantError):
 class PayloadTooLargeError(ActantError):
     """序列化载荷超过网络消息大小上限。"""
 
-    def __init__(self, actual: int, limit: int) -> None:
+    def __init__(self, actual: int, limit: int, *, task_id: str = "") -> None:
         self.actual = actual
         self.limit = limit
+        self.task_id = task_id
         hint = (
             " Reduce task argument/return value size, avoid passing large objects (use references or external storage),"
             " or increase the message size limit in ActantConfig."
         )
+        prefix = f"task {task_id!r}: " if task_id else ""
         super().__init__(
-            f"serialized payload size {actual} bytes exceeds limit {limit} bytes. {hint}",
+            f"{prefix}serialized payload size {actual} bytes exceeds limit {limit} bytes."
+            f" {hint}",
             kind="payload_too_large",
         )
 
@@ -297,7 +302,7 @@ def raise_for_kind(kind: str, message: str) -> None:
 #
 #     ``[actant:KIND] message``
 #
-# Python 侧 ``decode_error_kind`` 解析前缀，调用 ``raise_for_kind`` 重建子类。
+# Python 侧 ``_decode_error_kind`` 解析前缀，调用 ``raise_for_kind`` 重建子类。
 # 无前缀的 error 字符串视为 ``task`` kind（任务执行失败的默认语义）。
 #
 # 编码格式选择 ``[actant:KIND] `` 而非 JSON：
@@ -307,7 +312,7 @@ def raise_for_kind(kind: str, message: str) -> None:
 _ERROR_KIND_PREFIX = "[actant:"
 
 
-def decode_error_kind(error_str: str) -> tuple[str, str]:
+def _decode_error_kind(error_str: str) -> tuple[str, str]:
     """解析 ``[actant:KIND] message`` 前缀编码的错误字符串。
 
     无前缀时返回 ``("task", error_str)``（任务执行失败的默认 kind）。
@@ -341,7 +346,7 @@ def reconstruct_error(error_str: str) -> ActantError:
 
     无 kind 前缀时返回 ``TaskError``（任务执行失败的默认语义）。
     """
-    kind, message = decode_error_kind(error_str)
+    kind, message = _decode_error_kind(error_str)
     # 各子类 __init__ 会添加 hint 后缀，这里直接调用。
     return _exception_for_kind(kind, message)
 

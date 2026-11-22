@@ -18,7 +18,7 @@ use crate::common::{ActorId, ActorMessage, ActorMessageResult, ActorStatus, Resu
 /// # Lifecycle
 ///
 /// [`ActorSystem::spawn`] 会先调用 [`Actor::on_start`]，再进入消息循环。
-/// [`ActorSystem::stop`] 发送停止信号后调用 [`Actor::on_stop`]。如果 actor panic，
+/// [`ActorSystem::stop_timeout`] 发送停止信号后调用 [`Actor::on_stop`]。如果 actor panic，
 /// runtime 会把 panic 转换为 actor 错误并通过监督事件广播。
 pub trait Actor: Send + Sync + 'static {
     /// 返回稳定的 actor 类型名称，用于日志、监督和跨节点 actor 路由。
@@ -83,12 +83,12 @@ impl ActorContext {
         }
     }
 
+    /// 生产路径只使用 Created → Running → Stopped 两条转移；消息级失败不退役
+    /// actor（仅计失败指标），因此不存在 Failed 状态的转入/转出。
     pub fn transition(&mut self, new_status: ActorStatus) -> Result<()> {
         let valid = matches!(
             (&self.status, &new_status),
             (ActorStatus::Created, ActorStatus::Running)
-                | (ActorStatus::Running, ActorStatus::Failed)
-                | (ActorStatus::Failed, ActorStatus::Running)
                 | (ActorStatus::Running, ActorStatus::Stopped)
         );
 

@@ -6,10 +6,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from typing import Any
 
-from .cluster import wait_until as testkit_wait_until
 from .invariants import (
     InvariantViolation,
     Violation,
@@ -24,25 +23,6 @@ from .trace import (
     TraceRecorder,
 )
 
-
-def assert_eventually(
-    predicate: Callable[[], bool],
-    *,
-    timeout_s: float = 10.0,
-    description: str = "condition",
-    interval_s: float = 0.2,
-) -> None:
-    """等待 ``predicate`` 为真；超时抛 ``ClusterError``。"""
-    testkit_wait_until(
-        predicate,
-        timeout_s=timeout_s,
-        description=description,
-        interval_s=interval_s,
-    )
-
-
-# ----------------------------------------------------------------------
-# 追踪驱动断言
 # ----------------------------------------------------------------------
 
 

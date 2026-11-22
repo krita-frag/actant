@@ -1,644 +1,110 @@
-//! Effect-Resource-Handler 统一扩展架构。
+//! 数据面 `Store` capability。
 //!
-//! 本模块定义了 actant 的统一扩展抽象：
-//! - [`Capability`]：能力的声明（"能做什么"），关联 Request/Response 类型
-//! - [`Handler`]：能力的具体实现
-//! - [`Layer`]：handler 链，支持多 handler 叠加
-//! - [`CapabilityRuntime`]：注册表 + dispatcher，提供 `ask`/`perform`/`emit` 三种执行模型
+//! Rust 核心只承载一个运行期解析的 capability：`Store`。Python 侧发起
+//! `perform("Store", ...)` 且没有 Python handler 时，经 PyO3 落入
+//! [`CapabilityRuntime::perform_store`]，直接读写本节点 LMDB。
 //!
-//! # Effect 执行模型
-//!
-//! | 类型   | 语义               | 执行模型                                 |
-//! |--------|--------------------|------------------------------------------|
-//! | `perform` | 副作用型，执行 Rust trait | 单 handler 执行，结果直接返回       |
-//! | `emit` | 反应型，触发订阅   | 所有 handler 顺序执行，无返回值          |
-//!
-//! ask（决策型）不经本模块：Python 侧 `_ask_chain` 纯 Python handler 链
-//! 逆序决策（首个非 `None` 结果生效），Rust 无 ask 型内置 handler。
+//! `ValueStore` / `TaskLifecycle` / `WorkflowLifecycle` 都是 Python 侧实现：
+//! Rust 不持有它们的 handler、编解码器或 Actor。Rust 热路径（Worker /
+//! Orchestrator）直接读写 LMDB，不经过本模块。
 
-use std::any::{Any, TypeId};
-
-use std::sync::Arc;
-
-use async_trait::async_trait;
-use dashmap::DashMap;
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
 
-use crate::common::{ActantError, ActorId};
+use crate::common::ActantError;
+use crate::runtime::state::LmdbStore;
 
-/// 能力的声明 trait。
-pub trait Capability: Send + Sync + 'static {
-    type Request: Send + Sync + 'static;
-    type Response: Send + Sync + 'static;
+/// `Store` capability 的请求。
+#[derive(Debug, Clone)]
+pub enum StoreReq {
+    Put {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Get {
+        key: Vec<u8>,
+    },
+    Delete {
+        key: Vec<u8>,
+    },
+    /// 单事务批量写入。用于把多条记录合并为一次 commit（一次 fsync），
+    /// 避免逐条写入在高吞吐路径上产生写放大。
+    PutBatch {
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    },
 }
 
-/// Effect 执行语义。
+/// `Store` capability 的 Rust 执行器。
 ///
-/// ask 型能力不走本执行链：Python 侧 `_ask_chain` 纯 Python handler 决策
-/// （Rust 无 ask 型内置 handler），Rust 只承载 perform / emit。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum EffectKind {
-    Perform,
-    Emit,
-}
-
-/// Capability Actor 间传输的消息 envelope。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CapabilityEnvelope {
-    pub kind: EffectKind,
-    pub payload: Vec<u8>,
-}
-
-/// 响应首字节：`1` 表示 handler 已处理并附有 codec 字节。
-const RESPONSE_HANDLED: u8 = 1;
-
-/// 编码 capability 响应：`[1][codec bytes]`。
-///
-/// `perform` 成功响应的统一编码。
-pub(crate) fn encode_handled(body: Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(body.len() + 1);
-    out.push(RESPONSE_HANDLED);
-    out.extend_from_slice(&body);
-    out
-}
-
-/// 解码 capability 响应；首字节非 [`RESPONSE_HANDLED`] 时返回 `None`。
-pub(crate) fn decode_handled(payload: &[u8]) -> Option<&[u8]> {
-    match payload.split_first() {
-        Some((&RESPONSE_HANDLED, rest)) => Some(rest),
-        _ => None,
-    }
-}
-
-/// Capability 序列化编解码器。
-///
-/// 由于 capability 请求/响应是类型擦除的 `dyn Any`，而 Actor 消息负载为 `Vec<u8>`，
-/// codec 负责在两者间转换。只有注册了 codec 的 capability 才会走 Actor 化执行路径。
-pub trait CapabilityCodec: Send + Sync {
-    fn serialize_request(
-        &self,
-        req: std::sync::Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Result<Vec<u8>, ActantError>;
-
-    fn deserialize_request(
-        &self,
-        bytes: &[u8],
-    ) -> Result<std::sync::Arc<dyn std::any::Any + Send + Sync>, ActantError>;
-
-    fn serialize_response(
-        &self,
-        resp: Box<dyn std::any::Any + Send + Sync>,
-    ) -> Result<Vec<u8>, ActantError>;
-
-    fn deserialize_response(
-        &self,
-        bytes: &[u8],
-    ) -> Result<Box<dyn std::any::Any + Send + Sync>, ActantError>;
-}
-
-/// capability 的 actor 通道：actor id、codec 与 actor system。
-///
-/// `ask`/`perform`/`emit` 的前导逐行相同，只差错误文案里的动词；抽出类型别名
-/// 让 [`CapabilityRuntime::channel`] 的签名可读，也避免三处各自拼装这三件套。
-type CapabilityChannel = (
-    ActorId,
-    Arc<dyn CapabilityCodec>,
-    Arc<crate::runtime::actor::ActorSystem>,
-);
-
-/// 为具体 capability 类型实现的编解码器。
-#[derive(Clone, Copy, Default)]
-pub struct TypedCodec<C: Capability>(std::marker::PhantomData<C>);
-
-impl<C: Capability> TypedCodec<C> {
-    pub fn new() -> Self {
-        Self(std::marker::PhantomData)
-    }
-}
-
-impl<C: Capability> CapabilityCodec for TypedCodec<C>
-where
-    C::Request: Serialize + for<'de> Deserialize<'de> + Clone + std::any::Any + Send + Sync,
-    C::Response: Serialize + for<'de> Deserialize<'de> + std::any::Any + Send + Sync,
-{
-    fn serialize_request(
-        &self,
-        req: std::sync::Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Result<Vec<u8>, ActantError> {
-        let req = req.downcast_ref::<C::Request>().ok_or_else(|| {
-            ActantError::Internal("capability codec: request type mismatch".into())
-        })?;
-        postcard::to_allocvec(req).map_err(|e| ActantError::Serialization(e.to_string()))
-    }
-
-    fn deserialize_request(
-        &self,
-        bytes: &[u8],
-    ) -> Result<std::sync::Arc<dyn std::any::Any + Send + Sync>, ActantError> {
-        // 远端 capability 请求：先校验大小上限。
-        let req: C::Request = crate::common::decode_postcard(bytes)?;
-        Ok(std::sync::Arc::new(req))
-    }
-
-    fn serialize_response(
-        &self,
-        resp: Box<dyn std::any::Any + Send + Sync>,
-    ) -> Result<Vec<u8>, ActantError> {
-        let resp = resp.downcast::<C::Response>().map_err(|_| {
-            ActantError::Internal("capability codec: response type mismatch".into())
-        })?;
-        postcard::to_allocvec(&*resp).map_err(|e| ActantError::Serialization(e.to_string()))
-    }
-
-    fn deserialize_response(
-        &self,
-        bytes: &[u8],
-    ) -> Result<Box<dyn std::any::Any + Send + Sync>, ActantError> {
-        // 远端 capability 响应：先校验大小上限。
-        let resp: C::Response = crate::common::decode_postcard(bytes)?;
-        Ok(Box::new(resp))
-    }
-}
-
-/// Capability 的元数据（运行时类型信息）。
-#[derive(Clone)]
-pub struct CapabilityMeta {
-    pub type_id: TypeId,
-    pub name: &'static str,
-    pub default_kind: EffectKind,
-}
-
-impl CapabilityMeta {
-    pub fn new<C: Capability>(name: &'static str, default_kind: EffectKind) -> Self {
-        Self {
-            type_id: TypeId::of::<C>(),
-            name,
-            default_kind,
-        }
-    }
-}
-
-#[async_trait]
-pub trait ErasedHandler: Send + Sync {
-    async fn perform(
-        &self,
-        req: Arc<dyn Any + Send + Sync>,
-    ) -> Result<Box<dyn Any + Send + Sync>, ActantError>;
-
-    async fn emit(&self, req: Arc<dyn Any + Send + Sync>) -> Result<(), ActantError>;
-}
-
-#[async_trait]
-pub trait Handler<C: Capability>: Send + Sync {
-    async fn handle(&self, req: C::Request) -> Option<C::Response>;
-}
-
-pub struct HandlerAdapter<H, C: Capability> {
-    pub handler: H,
-    _phantom: std::marker::PhantomData<C>,
-}
-
-impl<H, C: Capability> HandlerAdapter<H, C> {
-    pub fn new(handler: H) -> Self {
-        Self {
-            handler,
-            _phantom: std::marker::PhantomData,
-        }
-    }
-}
-
-#[async_trait]
-impl<H, C> ErasedHandler for HandlerAdapter<H, C>
-where
-    H: Handler<C> + 'static,
-    C: Capability + 'static,
-    C::Request: Any + Send + Sync + Clone,
-    C::Response: Any + Send + Sync,
-{
-    async fn perform(
-        &self,
-        req: Arc<dyn Any + Send + Sync>,
-    ) -> Result<Box<dyn Any + Send + Sync>, ActantError> {
-        let req_ref = req
-            .downcast_ref::<C::Request>()
-            .ok_or_else(|| ActantError::Internal("perform: request type mismatch".into()))?;
-        let resp = Handler::handle(&self.handler, req_ref.clone())
-            .await
-            .ok_or_else(|| ActantError::Internal("perform: handler returned None".into()))?;
-        Ok(Box::new(resp))
-    }
-
-    async fn emit(&self, req: Arc<dyn Any + Send + Sync>) -> Result<(), ActantError> {
-        let req_ref = req
-            .downcast_ref::<C::Request>()
-            .ok_or_else(|| ActantError::Internal("emit: request type mismatch".into()))?;
-        // `Handler` trait 无错误通道：handle 返回 `Option<Response>`，None 表示
-        // 该 handler 对本事件无意见（非失败），emit 语义下响应值不消费。
-        // 自带错误通道的 handler（如 Python emit handler）直接实现
-        // `ErasedHandler::emit`，其错误由调用循环（CapabilityActor）聚合后
-        // 透传给调用方。
-        let _response = Handler::handle(&self.handler, req_ref.clone()).await;
-        Ok(())
-    }
-}
-
-pub fn erase_handler<H, C>(handler: H) -> Arc<dyn ErasedHandler>
-where
-    H: Handler<C> + 'static,
-    C: Capability + 'static,
-    C::Request: Any + Send + Sync + Clone,
-    C::Response: Any + Send + Sync,
-{
-    Arc::new(HandlerAdapter::new(handler))
-}
-
-#[derive(Clone)]
-pub struct HandlerList {
-    pub meta: CapabilityMeta,
-    pub handlers: Vec<Arc<dyn ErasedHandler>>,
-}
-
-impl HandlerList {
-    pub fn new(meta: CapabilityMeta) -> Self {
-        Self {
-            meta,
-            handlers: Vec::new(),
-        }
-    }
-
-    pub fn push(&mut self, handler: Arc<dyn ErasedHandler>) {
-        self.handlers.push(handler);
-    }
-
-    pub fn len(&self) -> usize {
-        self.handlers.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.handlers.is_empty()
-    }
-}
-
-pub struct Layer<C: Capability> {
-    meta: CapabilityMeta,
-    handlers: Vec<Arc<dyn ErasedHandler>>,
-    _phantom: std::marker::PhantomData<C>,
-}
-
-impl<C: Capability> Layer<C> {
-    pub fn new(meta: CapabilityMeta) -> Self {
-        Self {
-            meta,
-            handlers: Vec::new(),
-            _phantom: std::marker::PhantomData,
-        }
-    }
-
-    pub fn for_capability(name: &'static str, default_kind: EffectKind) -> Self {
-        Self::new(CapabilityMeta::new::<C>(name, default_kind))
-    }
-
-    pub fn chain<H>(mut self, handler: H) -> Self
-    where
-        H: Handler<C> + 'static,
-        C::Request: Any + Send + Sync + Clone,
-        C::Response: Any + Send + Sync,
-    {
-        self.handlers.push(Arc::new(HandlerAdapter::new(handler)));
-        self
-    }
-
-    pub fn chain_erased(mut self, handler: Arc<dyn ErasedHandler>) -> Self {
-        self.handlers.push(handler);
-        self
-    }
-
-    pub fn len(&self) -> usize {
-        self.handlers.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.handlers.is_empty()
-    }
-
-    pub fn into_list(self) -> HandlerList {
-        HandlerList {
-            meta: self.meta,
-            handlers: self.handlers,
-        }
-    }
-
-    pub fn meta(&self) -> &CapabilityMeta {
-        &self.meta
-    }
-}
-
+/// 只持有一个构建期安装的 LMDB 句柄；运行期没有注册表查表、编解码或
+/// Actor 邮箱往返。
+#[derive(Default)]
 pub struct CapabilityRuntime {
-    layers: DashMap<TypeId, HandlerList>,
-    metas: RwLock<Vec<CapabilityMeta>>,
-    codecs: DashMap<TypeId, Arc<dyn CapabilityCodec>>,
-    actor_system: parking_lot::RwLock<Option<Arc<crate::runtime::actor::ActorSystem>>>,
-    actor_ids: DashMap<TypeId, crate::common::ActorId>,
-}
-
-impl Default for CapabilityRuntime {
-    fn default() -> Self {
-        Self::new()
-    }
+    store: RwLock<Option<LmdbStore>>,
 }
 
 impl CapabilityRuntime {
     pub fn new() -> Self {
-        Self {
-            layers: DashMap::new(),
-            metas: RwLock::new(Vec::new()),
-            codecs: DashMap::new(),
-            actor_system: parking_lot::RwLock::new(None),
-            actor_ids: DashMap::new(),
-        }
+        Self::default()
     }
 
-    /// 绑定 `ActorSystem` 并为所有已注册 codec 的 capability spawn
-    /// `CapabilityActor`。
-    ///
-    /// 关键不变量：Actor 在 spawn 时**从当前 `layers` snapshot handlers**，
-    /// 而非 register 时拿到的副本。因此所有 `register` / `chain` /
-    /// `register_store_handler` 必须在
-    /// `bind_actor_system` **之前**完成；绑定后再调用会返回错误。
-    /// CapabilityRuntime 不持有后台任务或更新通道：handlers 只在 Actor
-    /// spawn 时从 `layers` snapshot，故不存在运行期热更新窗口。
-    ///
-    /// # Errors
-    ///
-    /// 任一 `CapabilityActor` spawn 失败时返回 [`ActantError::Actor`]；
-    /// 绑定视为失败，不会标记为已绑定。调用方（`RuntimeBuilder::build`）
-    /// 应中止启动，而不是让该 capability 在运行期才报 “not bound”。
-    pub async fn bind_actor_system(
-        self: Arc<Self>,
-        actor_system: Arc<crate::runtime::actor::ActorSystem>,
-    ) -> Result<(), ActantError> {
-        // 遍历 layers，为每个已注册 codec 的 capability spawn 一个 CapabilityActor。
-        // handlers 在此时 snapshot，确保 bind 前的覆盖式注册生效。
-        type SpawnTask = (
-            TypeId,
-            crate::common::ActorId,
-            Vec<Arc<dyn ErasedHandler>>,
-            Arc<dyn CapabilityCodec>,
-        );
-        let spawn_tasks: Vec<SpawnTask> = {
-            let mut tasks = Vec::new();
-            for entry in self.layers.iter() {
-                let type_id = *entry.key();
-                let list = entry.value();
-                if let Some(codec) = self.codecs.get(&type_id).map(|e| e.clone()) {
-                    let actor_id = ActorId::capability(list.meta.name);
-                    tasks.push((type_id, actor_id, list.handlers.clone(), codec));
-                }
-            }
-            tasks
-        };
-
-        for (type_id, actor_id, handlers, codec) in spawn_tasks {
-            let actor = crate::runtime::capability::actor::CapabilityActor::new(handlers, codec);
-            match actor_system.spawn(actor_id.clone(), actor).await {
-                Ok(_) => {
-                    self.actor_ids.insert(type_id, actor_id);
-                }
-                Err(e) => {
-                    // 绑定失败必须向上传播：继续运行会让该 capability 的后续
-                    // 调用只能得到 “not bound” 错误，问题被推迟到业务路径。
-                    warn!(
-                        error = %e,
-                        capability = %actor_id.as_str(),
-                        "failed to spawn capability actor"
-                    );
-                    return Err(ActantError::Actor(format!(
-                        "failed to spawn capability actor '{}': {e}",
-                        actor_id.as_str()
-                    )));
-                }
-            }
-        }
-
-        // 全部 spawn 成功后才标记绑定完成（register_codec / chain 的冻结检查
-        // 依赖该字段）。
-        *self.actor_system.write() = Some(actor_system);
-        Ok(())
+    /// 安装本节点 LMDB 句柄。构建期调用一次。
+    pub(crate) fn install_store(&self, store: LmdbStore) {
+        *self.store.write() = Some(store);
     }
 
-    /// 显式注册一个 capability 的序列化 codec。只有注册了 codec 的 capability
-    /// 才会走 Actor 化执行路径。
+    /// 执行一次 `Store` 请求。
     ///
-    /// 必须在 `bind_actor_system` 之前调用；绑定后再注册不会 spawn 新
-    /// `CapabilityActor`，调用会返回错误而不是静默产生一个永远不可达的 codec。
-    pub fn register_codec<C: Capability>(&self) -> Result<(), ActantError>
-    where
-        C::Request: Serialize + for<'de> Deserialize<'de> + Clone + Any + Send + Sync,
-        C::Response: Serialize + for<'de> Deserialize<'de> + Any + Send + Sync,
-    {
-        self.ensure_not_bound()?;
-        let type_id = TypeId::of::<C>();
-        self.codecs
-            .insert(type_id, Arc::new(TypedCodec::<C>::new()));
-        Ok(())
-    }
-
-    fn ensure_not_bound(&self) -> Result<(), ActantError> {
-        if self.actor_system.read().is_some() {
-            return Err(ActantError::Internal(
-                "CapabilityRuntime already bound to ActorSystem: register/chain must be called before bind_actor_system".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// 注册一个 capability layer。
-    ///
-    /// 必须在 `bind_actor_system` 之前调用；绑定后再调用会返回错误。
-    pub fn register<C: Capability>(&self, layer: Layer<C>) -> Result<(), ActantError> {
-        self.ensure_not_bound()?;
-        let type_id = layer.meta().type_id;
-        let meta = layer.meta().clone();
-        let list = layer.into_list();
-        debug!(
-            capability = meta.name,
-            handlers = list.len(),
-            "registering capability layer"
-        );
-        self.metas.write().push(meta);
-
-        self.layers.insert(type_id, list);
-        Ok(())
-    }
-
-    /// 确保 capability 有 layer entry，无则创建空 layer（无 handler）。
-    ///
-    /// 与 `register` 不同，此方法：
-    /// - 幂等：已存在 layer 时不覆盖
-    /// - 无 `ensure_not_bound` 检查：可在 `bind_actor_system` 后调用
-    ///
-    /// 用于 `register_defaults` 确保所有内置 capability 都有 layer，
-    /// 使 `bind_actor_system` 为它们 spawn CapabilityActor（即使无 handler）。
-    pub fn ensure_layer<C: Capability>(&self, meta: CapabilityMeta) {
-        let type_id = meta.type_id;
-        if self.layers.contains_key(&type_id) {
-            return;
-        }
-        self.metas.write().push(meta.clone());
-        self.layers.entry(type_id).or_insert(HandlerList::new(meta));
-    }
-
-    /// 向已注册的 capability 追加一个 handler。
-    ///
-    /// 必须在 `bind_actor_system` 之前调用；绑定后再调用会返回错误。
-    pub fn chain<C: Capability>(&self, handler: Arc<dyn ErasedHandler>) -> Result<(), ActantError> {
-        self.ensure_not_bound()?;
-        let type_id = TypeId::of::<C>();
-        let mut entry = self.layers.get_mut(&type_id).ok_or_else(|| {
-            ActantError::Internal(format!(
-                "capability {:?} not registered",
-                std::any::type_name::<C>()
-            ))
-        })?;
-        entry.push(handler);
-        Ok(())
-    }
-
-    /// 取某个 capability 的 actor 通道：actor id、codec 与 actor system 三件套。
-    ///
-    /// `ask`/`perform`/`emit` 的前导逐行相同（查 actor 绑定 → 查 codec → 克隆
-    /// actor system），只有错误文案里的动词不同。三处各抄一遍意味着任何绑定
-    /// 语义调整都要改三处，且容易漏。
-    fn channel<C: Capability>(&self, verb: &str) -> Result<CapabilityChannel, ActantError> {
-        let type_id = TypeId::of::<C>();
-        let actor_id = self
-            .actor_ids
-            .get(&type_id)
-            .map(|e| e.clone())
-            .ok_or_else(|| {
-                ActantError::Internal(format!(
-                    "{verb}: capability {:?} not bound to actor system \
-                     (register codec + bind_actor_system first)",
-                    std::any::type_name::<C>()
-                ))
+    /// 返回 `Ok(None)` 表示 put/delete 成功，`Ok(Some(bytes))` 为 get 结果。
+    /// 未安装 store（独立构造的测试用 runtime）时返回 [`ActantError::InvalidState`]。
+    pub async fn perform_store(&self, req: StoreReq) -> Result<Option<Vec<u8>>, ActantError> {
+        let store =
+            self.store.read().clone().ok_or_else(|| {
+                ActantError::InvalidState("Store capability is not installed".into())
             })?;
-        let codec = self
-            .codecs
-            .get(&type_id)
-            .map(|e| e.clone())
-            .ok_or_else(|| {
-                ActantError::Internal(format!(
-                    "{verb}: capability {:?} has no codec",
-                    std::any::type_name::<C>()
-                ))
-            })?;
-        let actor_system = self
-            .actor_system
-            .read()
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| ActantError::Internal("actor system not bound".into()))?;
-        Ok((actor_id, codec, actor_system))
-    }
-
-    pub async fn perform<C: Capability>(&self, req: C::Request) -> Result<C::Response, ActantError>
-    where
-        C::Request: Any + Clone + Send + Sync,
-        C::Response: Any + Send + Sync,
-    {
-        let (actor_id, codec, actor_system) = self.channel::<C>("perform")?;
-
-        let req_arc: Arc<dyn Any + Send + Sync> = Arc::new(req);
-        let req_bytes = codec
-            .serialize_request(req_arc)
-            .map_err(|e| ActantError::Internal(format!("perform codec: {}", e)))?;
-
-        let envelope = CapabilityEnvelope {
-            kind: EffectKind::Perform,
-            payload: req_bytes,
-        };
-        let bytes = postcard::to_allocvec(&envelope)
-            .map_err(|e| ActantError::Serialization(e.to_string()))?;
-        let result = actor_system
-            .call(&actor_id, "perform", bytes)
-            .await
-            .map_err(|e| ActantError::Actor(e.to_string()))?;
-        if let Some(err) = result.error {
-            return Err(ActantError::from(err));
-        }
-        let Some(response_bytes) = decode_handled(&result.payload) else {
-            return Err(ActantError::Internal(
-                "perform: response payload missing handled tag".into(),
-            ));
-        };
-
-        let resp = codec
-            .deserialize_response(response_bytes)
-            .map_err(|e| ActantError::Internal(format!("perform decode: {}", e)))?;
-        let resp = resp
-            .downcast::<C::Response>()
-            .map_err(|_| ActantError::Internal("perform: response type mismatch".into()))?;
-        Ok(*resp)
-    }
-
-    pub async fn emit<C: Capability>(&self, req: C::Request) -> Result<(), ActantError>
-    where
-        C::Request: Any + Clone + Send + Sync,
-    {
-        let (actor_id, codec, actor_system) = self.channel::<C>("emit")?;
-        let local_handlers = self
-            .handler_count_by_type_id(TypeId::of::<C>())
-            .unwrap_or(0);
-
-        let req_arc: Arc<dyn Any + Send + Sync> = Arc::new(req);
-        let req_bytes = codec
-            .serialize_request(req_arc)
-            .map_err(|e| ActantError::Internal(format!("emit codec: {}", e)))?;
-
-        if local_handlers > 0 {
-            let envelope = CapabilityEnvelope {
-                kind: EffectKind::Emit,
-                payload: req_bytes,
+        // LMDB 事务是同步阻塞调用（`Sync` 模式下每次提交都 fsync）。直接在
+        // async fn 里做会让一个 tokio worker 全程停在磁盘 IO 上，因此整体挪到
+        // 阻塞线程池；用 `spawn_blocking` 而不是自建线程，才能复用池化的
+        // 线程与取消语义。
+        tokio::task::spawn_blocking(move || {
+            // 键以严格 UTF-8 校验而非 lossy 改写：from_utf8_lossy 会把非法
+            // 字节替换成 U+FFFD，写入与读取各自改写后落在被篡改的键上，
+            // 造成静默数据错位；此处显式拒绝，由调用方修正键。
+            let key = |bytes: &[u8]| -> Result<String, ActantError> {
+                String::from_utf8(bytes.to_vec()).map_err(|_| {
+                    ActantError::Config(format!(
+                        "store key is not valid UTF-8 ({} bytes)",
+                        bytes.len()
+                    ))
+                })
             };
-            let bytes = postcard::to_allocvec(&envelope)
-                .map_err(|e| ActantError::Serialization(e.to_string()))?;
-            let result = actor_system
-                .call(&actor_id, "emit", bytes)
-                .await
-                .map_err(|e| ActantError::Actor(e.to_string()))?;
-            if let Some(err) = result.error {
-                return Err(ActantError::from(err));
+            match req {
+                StoreReq::Put { key: k, value } => {
+                    let k = key(&k)?;
+                    store.put(&k, &value).map(|_| None)
+                }
+                StoreReq::Get { key: k } => {
+                    let k = key(&k)?;
+                    store.get(&k)
+                }
+                StoreReq::Delete { key: k } => {
+                    let k = key(&k)?;
+                    store.delete(&k).map(|_| None)
+                }
+                StoreReq::PutBatch { entries } => {
+                    let mut converted: Vec<(String, Vec<u8>)> = Vec::with_capacity(entries.len());
+                    for (k, v) in entries {
+                        converted.push((key(&k)?, v));
+                    }
+                    store.put_batch(&converted).map(|_| None)
+                }
             }
-        }
-        Ok(())
-    }
-
-    pub fn capability_count(&self) -> usize {
-        self.layers.len()
-    }
-
-    pub fn handler_count<C: Capability>(&self) -> usize {
-        self.layers
-            .get(&TypeId::of::<C>())
-            .map(|e| e.handlers.len())
-            .unwrap_or(0)
-    }
-
-    pub fn handler_count_by_type_id(&self, type_id: TypeId) -> Option<usize> {
-        self.layers.get(&type_id).map(|e| e.handlers.len())
-    }
-
-    pub fn capabilities(&self) -> Vec<CapabilityMeta> {
-        self.metas.read().clone()
+        })
+        .await
+        // 阻塞任务 panic 说明 LMDB 封装层出错，按内部错误上抛而不是让
+        // capability 调用悬挂。
+        .map_err(|e| ActantError::Internal(format!("store handler task failed: {e}")))?
     }
 }
-
-pub mod actor;
-pub mod builtins;
-
-pub use builtins::*;
 
 #[cfg(test)]
 #[path = "../../../../tests/rust/unit/runtime/capability.rs"]

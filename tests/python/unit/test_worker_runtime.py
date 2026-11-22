@@ -22,10 +22,19 @@ from typing import Any
 import pytest
 
 from actant._internal.tasks import worker as w
-from actant._internal.tasks.helpers import _build_v2_envelope, _ensure_picklable
+from actant._internal.tasks.helpers import (
+    RESULT_FLAG_SUCCESS,
+    _build_v2_envelope,
+    _ensure_picklable,
+)
 from actant.exceptions import ActantError, TaskCancelledError
 
 # ───────────────────────── 辅助 ─────────────────────────
+
+
+def _decode_frame(frame: bytes) -> tuple[bool, Any]:
+    """按结果帧约定解码 ``[1B 成功标志][cloudpickle(payload)]``。"""
+    return frame[:1] == RESULT_FLAG_SUCCESS, w._reuse_unpack(frame[1:])
 
 
 @contextlib.contextmanager
@@ -194,27 +203,45 @@ def test_emit_task_log_empty_message_still_emits_one_line() -> None:
 def test_cancel_holder_sets_current_event() -> None:
     holder = w._CancelHolder()
     evt = threading.Event()
-    holder.set_current(evt)
-    holder.cancel()
+    holder.set_current(evt, "t1")
+    holder.cancel("t1")
     assert evt.is_set()
+
+
+def test_cancel_holder_ignores_cancel_for_other_task() -> None:
+    """迟到的 Cancel（属于已结束的上一任务）不得置位当前任务。"""
+    holder = w._CancelHolder()
+    evt = threading.Event()
+    holder.set_current(evt, "t2")
+    holder.cancel("t1")
+    assert not evt.is_set()
 
 
 def test_cancel_holder_defers_cancel_arriving_before_dispatch() -> None:
     """Rust 派发后立刻取消、而 worker 尚未取帧：预取消必须落到该任务上。"""
     holder = w._CancelHolder()
-    holder.cancel()
+    holder.cancel("t1")
     evt = threading.Event()
-    holder.set_current(evt)
+    holder.set_current(evt, "t1")
     assert evt.is_set()
+
+
+def test_cancel_holder_does_not_defer_cancel_for_finished_task() -> None:
+    """任务边界上迟到的 Cancel 属于已结束任务：pending 不得落到下一任务。"""
+    holder = w._CancelHolder()
+    holder.cancel("t1")
+    evt = threading.Event()
+    holder.set_current(evt, "t2")
+    assert not evt.is_set()
 
 
 def test_cancel_holder_does_not_touch_settled_task() -> None:
     """任务结算后到达的 Cancel 不得回写已完成任务的取消事件。"""
     holder = w._CancelHolder()
     evt = threading.Event()
-    holder.set_current(evt)
+    holder.set_current(evt, "t1")
     holder.clear_current()
-    holder.cancel()
+    holder.cancel("t1")
     assert not evt.is_set()
 
 
@@ -342,23 +369,29 @@ def test_task_log_scope_exit_tolerates_replaced_stdout() -> None:
 
 def test_run_dispatch_packs_success_result() -> None:
     with _sideband():
-        result = w._run_dispatch(_dispatch_body(lambda: 41 + 1), threading.Event())
-    assert w._reuse_unpack(result) == (True, 42)
+        result = w._run_dispatch(
+            _dispatch_body(lambda: 41 + 1), threading.Event(), w._CancelHolder()
+        )
+    assert _decode_frame(result) == (True, 42)
 
 
 def test_run_dispatch_passes_args_and_kwargs() -> None:
     with _sideband():
         result = w._run_dispatch(
-            _dispatch_body(lambda a, b=0: a * b, (6,), {"b": 7}), threading.Event()
+            _dispatch_body(lambda a, b=0: a * b, (6,), {"b": 7}),
+            threading.Event(),
+            w._CancelHolder(),
         )
-    assert w._reuse_unpack(result) == (True, 42)
+    assert _decode_frame(result) == (True, 42)
 
 
 def test_run_dispatch_reports_deserialization_failure() -> None:
     """头解析失败必须转成可序列化的 serialization 错误，而不是抛出中断协议循环。"""
     with _sideband():
-        result = w._run_dispatch(b"\x02\x00\x00", threading.Event())
-    success, payload = w._reuse_unpack(result)
+        result = w._run_dispatch(
+            b"\x02\x00\x00", threading.Event(), w._CancelHolder()
+        )
+    success, payload = _decode_frame(result)
     assert success is False
     assert isinstance(payload, ActantError)
     assert payload.kind == "serialization"
@@ -369,8 +402,10 @@ def test_run_dispatch_rejects_unknown_payload_version() -> None:
     body = bytearray(_dispatch_body(lambda: None))
     body[0] = 0x7F  # 破坏 version 字节
     with _sideband():
-        result = w._run_dispatch(bytes(body), threading.Event())
-    success, payload = w._reuse_unpack(result)
+        result = w._run_dispatch(
+            bytes(body), threading.Event(), w._CancelHolder()
+        )
+    success, payload = _decode_frame(result)
     assert success is False
     assert isinstance(payload, ActantError)
 
@@ -381,8 +416,8 @@ def test_run_dispatch_honours_pre_cancel() -> None:
     called: list[int] = []
     body = _dispatch_body(lambda: called.append(1))
     with _sideband():
-        result = w._run_dispatch(body, evt)
-    success, payload = w._reuse_unpack(result)
+        result = w._run_dispatch(body, evt, w._CancelHolder())
+    success, payload = _decode_frame(result)
     assert success is False
     assert isinstance(payload, TaskCancelledError)
     assert called == []
@@ -392,9 +427,11 @@ def test_run_dispatch_retries_before_succeeding() -> None:
     _RETRY_CALLS.clear()
     with _sideband():
         result = w._run_dispatch(
-            _dispatch_body(_flaky_until_three_calls, retries=2), threading.Event()
+            _dispatch_body(_flaky_until_three_calls, retries=2),
+            threading.Event(),
+            w._CancelHolder(),
         )
-    assert w._reuse_unpack(result) == (True, "ok")
+    assert _decode_frame(result) == (True, "ok")
     assert len(_RETRY_CALLS) == 3
 
 
@@ -403,15 +440,21 @@ def test_run_dispatch_returns_last_error_after_retries_exhausted() -> None:
         raise ValueError("always")
 
     with _sideband():
-        result = w._run_dispatch(_dispatch_body(always_fails, retries=1), threading.Event())
-    success, payload = w._reuse_unpack(result)
+        result = w._run_dispatch(
+            _dispatch_body(always_fails, retries=1),
+            threading.Event(),
+            w._CancelHolder(),
+        )
+    success, payload = _decode_frame(result)
     assert success is False
     assert isinstance(payload, ValueError)
 
 
 def test_run_dispatch_emits_handler_metric() -> None:
     with _sideband() as err:
-        w._run_dispatch(_dispatch_body(lambda: None), threading.Event())
+        w._run_dispatch(
+            _dispatch_body(lambda: None), threading.Event(), w._CancelHolder()
+        )
     assert "actant_metric: task.handler_ms=" in err.getvalue()
 
 
@@ -422,7 +465,9 @@ def test_run_dispatch_routes_task_stdout_to_sideband() -> None:
         print("hello from task")
 
     with _sideband() as err:
-        w._run_dispatch(_dispatch_body(noisy), threading.Event())
+        w._run_dispatch(
+            _dispatch_body(noisy), threading.Event(), w._CancelHolder()
+        )
     assert "STDOUT" in err.getvalue()
     assert "hello from task" in err.getvalue()
 
@@ -431,12 +476,12 @@ def test_run_dispatch_routes_task_stdout_to_sideband() -> None:
 
 
 def test_pack_result_roundtrips_plain_payload() -> None:
-    assert w._reuse_unpack(w._pack_result(True, {"n": 1})) == (True, {"n": 1})
+    assert _decode_frame(w._pack_result(True, {"n": 1})) == (True, {"n": 1})
 
 
 def test_pack_result_degrades_when_payload_unserializable() -> None:
     """结果不可序列化时退化为 RuntimeError，而不是让结果帧写不出去。"""
-    success, payload = w._reuse_unpack(w._pack_result(True, threading.Lock()))
+    success, payload = _decode_frame(w._pack_result(True, threading.Lock()))
     assert success is False
     assert isinstance(payload, RuntimeError)
     assert "unserializable result" in str(payload)
@@ -468,8 +513,8 @@ def _run_reader(
     return q, shutdown
 
 
-def test_reader_loop_queues_dispatch_then_stops_on_shutdown() -> None:
-    stdin = io.BytesIO(_frame(w.FRAME_DISPATCH, b"body") + _frame(w.FRAME_SHUTDOWN))
+def test_reader_loop_queues_dispatch_then_stops_on_eof() -> None:
+    stdin = io.BytesIO(_frame(w.FRAME_DISPATCH, b"body"))
     q, shutdown = _run_reader(stdin)
     assert q.get() == b"body"
     assert q.get() is None
@@ -479,10 +524,23 @@ def test_reader_loop_queues_dispatch_then_stops_on_shutdown() -> None:
 def test_reader_loop_routes_cancel_frame_to_current_task() -> None:
     evt = threading.Event()
     holder = w._CancelHolder()
-    holder.set_current(evt)
-    stdin = io.BytesIO(_frame(w.FRAME_CANCEL) + _frame(w.FRAME_SHUTDOWN))
+    holder.set_current(evt, "t1")
+    # Cancel 正文：force_after u32 + task_id_len u16 + task_id。
+    cancel_body = (0).to_bytes(4, "little") + (2).to_bytes(2, "little") + b"t1"
+    stdin = io.BytesIO(_frame(w.FRAME_CANCEL, cancel_body))
     _run_reader(stdin, holder)
     assert evt.is_set()
+
+
+def test_reader_loop_ignores_cancel_frame_for_other_task() -> None:
+    """task_id 不匹配的迟到取消帧不得置位当前任务。"""
+    evt = threading.Event()
+    holder = w._CancelHolder()
+    holder.set_current(evt, "t2")
+    cancel_body = (0).to_bytes(4, "little") + (2).to_bytes(2, "little") + b"t1"
+    stdin = io.BytesIO(_frame(w.FRAME_CANCEL, cancel_body))
+    _run_reader(stdin, holder)
+    assert not evt.is_set()
 
 
 def test_reader_loop_treats_eof_as_shutdown() -> None:
@@ -492,11 +550,10 @@ def test_reader_loop_treats_eof_as_shutdown() -> None:
 
 
 def test_reader_loop_skips_unknown_frame_type() -> None:
-    """未知类型既不改变状态也不终止循环：只有三种已知帧参与状态机。"""
+    """未知类型既不改变状态也不终止循环：只有两种已知帧参与状态机。"""
     stdin = io.BytesIO(
         _frame(0x7F, b"ignored")
         + _frame(w.FRAME_DISPATCH, b"body")
-        + _frame(w.FRAME_SHUTDOWN)
     )
     q, shutdown = _run_reader(stdin)
     assert q.get() == b"body"  # 未知帧没有入队
@@ -575,37 +632,32 @@ def _run_main(
 def test_main_writes_one_result_frame_per_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    frames = _frame(w.FRAME_DISPATCH, _dispatch_body(lambda: 7)) + _frame(
-        w.FRAME_SHUTDOWN
-    )
+    frames = _frame(w.FRAME_DISPATCH, _dispatch_body(lambda: 7))
     code, out, _ = _run_main(monkeypatch, frames)
     assert code == 0
     parsed = _parse_frames(out)
     assert len(parsed) == 1
     assert parsed[0][0] == w.FRAME_RESULT
-    assert w._reuse_unpack(parsed[0][1]) == (True, 7)
+    assert _decode_frame(parsed[0][1]) == (True, 7)
 
 
 def test_main_handles_several_dispatches_in_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    frames = (
-        b"".join(
-            _frame(w.FRAME_DISPATCH, _dispatch_body(lambda n=n: n, (n,)))
-            for n in range(3)
-        )
-        + _frame(w.FRAME_SHUTDOWN)
+    frames = b"".join(
+        _frame(w.FRAME_DISPATCH, _dispatch_body(lambda n=n: n, (n,)))
+        for n in range(3)
     )
     code, out, _ = _run_main(monkeypatch, frames)
     assert code == 0
-    results = [w._reuse_unpack(body) for _, body in _parse_frames(out)]
+    results = [_decode_frame(body) for _, body in _parse_frames(out)]
     assert results == [(True, 0), (True, 1), (True, 2)]
 
 
-def test_main_exits_zero_on_immediate_shutdown(
+def test_main_exits_zero_on_immediate_eof(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    code, out, _ = _run_main(monkeypatch, _frame(w.FRAME_SHUTDOWN))
+    code, out, _ = _run_main(monkeypatch, b"")
     assert code == 0
     assert out == b""
 
@@ -615,15 +667,20 @@ def test_main_converts_unexpected_exception_to_failure_frame(
 ) -> None:
     """执行路径抛出的任何异常都必须变成失败结果帧，不能让协议循环断掉。"""
 
-    def boom(payload: bytes, cancel_event: threading.Event) -> bytes:
+    def boom(
+        payload: bytes,
+        cancel_event: threading.Event,
+        cancel_holder: Any,
+        task_id: str = "",
+    ) -> bytes:
         raise RuntimeError("kaboom")
 
     monkeypatch.setattr(w, "_run_dispatch", boom)
-    frames = _frame(w.FRAME_DISPATCH, b"x") + _frame(w.FRAME_SHUTDOWN)
+    frames = _frame(w.FRAME_DISPATCH, b"x")
     code, out, _ = _run_main(monkeypatch, frames)
     assert code == 0
     parsed = _parse_frames(out)
-    success, payload = w._reuse_unpack(parsed[0][1])
+    success, payload = _decode_frame(parsed[0][1])
     assert success is False
     assert isinstance(payload, RuntimeError)
     assert "kaboom" in str(payload)
@@ -655,16 +712,14 @@ def test_main_restores_cwd_after_task_changes_it(
         os.chdir(target)
         return os.getcwd()
 
-    frames = (
-        _frame(w.FRAME_DISPATCH, _dispatch_body(sneaky))
-        + _frame(w.FRAME_DISPATCH, _dispatch_body(os.getcwd))
-        + _frame(w.FRAME_SHUTDOWN)
+    frames = _frame(w.FRAME_DISPATCH, _dispatch_body(sneaky)) + _frame(
+        w.FRAME_DISPATCH, _dispatch_body(os.getcwd)
     )
     try:
         code, out, _ = _run_main(monkeypatch, frames)
     finally:
         os.chdir(before)
     assert code == 0
-    first, second = [w._reuse_unpack(body) for _, body in _parse_frames(out)]
+    first, second = [_decode_frame(body) for _, body in _parse_frames(out)]
     assert first == (True, target)
     assert second == (True, before)

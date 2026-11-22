@@ -2,13 +2,12 @@
 //! Compiled via `#[path]` attribute — retains `super::` access to private items.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::*;
-use crate::common::{ActorId, NodeId, RetryPolicy};
+use crate::common::ActorId;
 use crate::runtime::actor::ActorSystem;
-use crate::runtime::network::Transport;
 use crate::runtime::workflow::DagNode;
-use crate::test_support::MockTransport;
 
 fn make_node(id: &str, name: &str) -> DagNode {
     DagNode {
@@ -18,7 +17,6 @@ fn make_node(id: &str, name: &str) -> DagNode {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        metadata: HashMap::new(),
         tags: Vec::new(),
         quota: None,
     }
@@ -72,232 +70,10 @@ async fn workflow_actor_submit_shell_and_incremental_start_roundtrip() {
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].id.as_str(), "a");
 
-    system.stop(&actor_id).await.unwrap();
-}
-
-#[tokio::test]
-async fn scheduler_actor_enqueue_and_dequeue() {
-    let system = ActorSystem::new();
-    let actor_id = ActorId::from("sched-actor-1");
     system
-        .spawn(actor_id.clone(), SchedulerActor::fifo())
+        .stop_timeout(&actor_id, std::time::Duration::from_secs(5))
         .await
         .unwrap();
-
-    let tasks = vec![TaskDefinition {
-        tags: Vec::new(),
-        quota: None,
-        pinned_target: false,
-        id: TaskId::from("t1"),
-        name: "task1".into(),
-        payload: vec![1, 2, 3],
-        workflow_id: None,
-        target_node: None,
-        origin_node: None,
-        retry_policy: Some(RetryPolicy::default()),
-        priority: 0,
-        timeout_ms: None,
-        attempt: 0,
-        enqueued_at_ms: 0,
-        target_endpoint_addr: None,
-        origin_endpoint_addr: None,
-        lease_deadline_ms: 0,
-    }];
-
-    system
-        .call(
-            &actor_id,
-            scheduler_methods::ENQUEUE_BATCH,
-            encode(&tasks).unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let result = system
-        .call(
-            &actor_id,
-            scheduler_methods::DEQUEUE_BATCH,
-            encode(&1usize).unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(result.error.is_none());
-    let out: Vec<TaskDefinition> = decode(&result.payload).unwrap();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].id.as_str(), "t1");
-
-    system.stop(&actor_id).await.unwrap();
-}
-
-#[tokio::test]
-async fn failover_actor_update_capacity_and_get_peers() {
-    let system = Arc::new(ActorSystem::new());
-    let node_id = NodeId::from("node-1");
-    let network: Arc<dyn Transport> = Arc::new(MockTransport::new("node-1"));
-    let wf_actor_id = ActorId::workflow(&node_id);
-    let manager = FailoverManager::new(node_id.clone(), network, system.clone(), wf_actor_id);
-    let actor = FailoverActor::new(Arc::new(manager));
-    let actor_id = ActorId::failover(&node_id);
-    system.spawn(actor_id.clone(), actor).await.unwrap();
-
-    system
-        .call(
-            &actor_id,
-            failover_methods::UPDATE_LOCAL_CAPACITY,
-            encode(&(2u32, 8u32)).unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let result = system
-        .call(&actor_id, failover_methods::GET_PEER_INFOS, vec![])
-        .await
-        .unwrap();
-    assert!(result.error.is_none());
-    // 返回类型是 HashMap，可能为空（本地节点不把自己加入 peers）。
-    let peers: std::collections::HashMap<NodeId, crate::runtime::workflow::failover::PeerInfo> =
-        decode(&result.payload).unwrap();
-    assert!(peers.is_empty() || peers.contains_key(&node_id));
-
-    system.stop(&actor_id).await.unwrap();
-}
-
-#[tokio::test]
-async fn scheduler_actor_close_rejects_late_enqueue() {
-    let system = ActorSystem::new();
-    let actor_id = ActorId::from("sched-actor-2");
-    system
-        .spawn(actor_id.clone(), SchedulerActor::priority())
-        .await
-        .unwrap();
-
-    system
-        .call(
-            &actor_id,
-            scheduler_methods::ENQUEUE,
-            encode(&TaskDefinition {
-                tags: Vec::new(),
-                quota: None,
-                pinned_target: false,
-                id: TaskId::from("t1"),
-                name: "task1".into(),
-                payload: Vec::new(),
-                workflow_id: None,
-                target_node: None,
-                origin_node: None,
-                retry_policy: None,
-                priority: 0,
-                timeout_ms: None,
-                attempt: 0,
-                enqueued_at_ms: 0,
-                target_endpoint_addr: None,
-                origin_endpoint_addr: None,
-                lease_deadline_ms: 0,
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    // 队列非空以出队行为观察（IS_EMPTY 消息已随接口收缩删除）。
-    let dequeued = system
-        .call(&actor_id, scheduler_methods::TRY_DEQUEUE, vec![])
-        .await
-        .unwrap();
-    let got: Option<TaskDefinition> = decode(&dequeued.payload).unwrap();
-    assert!(got.is_some(), "enqueued task must be dequeueable");
-
-    // 出队后再入队一个任务供 close 保留语义验证。
-    system
-        .call(
-            &actor_id,
-            scheduler_methods::ENQUEUE,
-            encode(&TaskDefinition {
-                tags: Vec::new(),
-                quota: None,
-                pinned_target: false,
-                id: TaskId::from("t1b"),
-                name: "task1b".into(),
-                payload: Vec::new(),
-                workflow_id: None,
-                target_node: None,
-                origin_node: None,
-                retry_policy: None,
-                priority: 0,
-                timeout_ms: None,
-                attempt: 0,
-                enqueued_at_ms: 0,
-                target_endpoint_addr: None,
-                origin_endpoint_addr: None,
-                lease_deadline_ms: 0,
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    system
-        .call(&actor_id, scheduler_methods::CLOSE, vec![])
-        .await
-        .unwrap();
-
-    // close 之后的入队必须被 Actor 侧拒绝（closed 状态经 ENQUEUE 观察）。
-    let rejected = system
-        .call(
-            &actor_id,
-            scheduler_methods::ENQUEUE,
-            encode(&TaskDefinition {
-                tags: Vec::new(),
-                quota: None,
-                pinned_target: false,
-                id: TaskId::from("t2"),
-                name: "task2".into(),
-                payload: Vec::new(),
-                workflow_id: None,
-                target_node: None,
-                origin_node: None,
-                retry_policy: None,
-                priority: 0,
-                timeout_ms: None,
-                attempt: 0,
-                enqueued_at_ms: 0,
-                target_endpoint_addr: None,
-                origin_endpoint_addr: None,
-                lease_deadline_ms: 0,
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        rejected.error.is_some(),
-        "closed scheduler must reject enqueue at the actor"
-    );
-
-    system.stop(&actor_id).await.unwrap();
-}
-
-#[tokio::test]
-async fn failover_actor_unknown_method_returns_error() {
-    let system = Arc::new(ActorSystem::new());
-    let node_id = NodeId::from("node-3");
-    let network: Arc<dyn Transport> = Arc::new(MockTransport::new("node-3"));
-    let wf_actor_id = ActorId::workflow(&node_id);
-    let manager = FailoverManager::new(node_id.clone(), network, system.clone(), wf_actor_id);
-    let actor = FailoverActor::new(Arc::new(manager));
-    let actor_id = ActorId::failover(&node_id);
-    system.spawn(actor_id.clone(), actor).await.unwrap();
-
-    let result = system
-        .call(&actor_id, "unknown_method", vec![])
-        .await
-        .unwrap();
-    assert!(
-        result.error.is_some(),
-        "unknown method should set error field"
-    );
-
-    system.stop(&actor_id).await.unwrap();
 }
 
 // ───────────────────────── 结果回灌单路化 ─────────────────────────
@@ -451,7 +227,10 @@ async fn task_result_three_paths_idempotent() {
     let exec = exec.expect("workflow state should exist");
     assert!(!exec.is_terminal());
     assert_eq!(exec.tasks[&task_id].state, Phase::Completed);
-    assert_eq!(exec.tasks[&task_id].result, Some(vec![1u8, 2, 3]));
+    assert_eq!(
+        exec.tasks[&task_id].result.as_deref().cloned(),
+        Some(vec![1u8, 2, 3])
+    );
 
     // 历史：完成事件恰好一次，无失败事件（终态守卫拒绝不追加历史）。
     let counts = count_events(&event_log, &wf_id);
@@ -484,7 +263,10 @@ async fn task_result_three_paths_idempotent() {
     let counts = count_events(&event_log, &wf_id);
     assert_eq!(counts.get("Completed"), Some(&1), "{counts:?}");
 
-    system.stop(&actor_id).await.unwrap();
+    system
+        .stop_timeout(&actor_id, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
 }
 
 /// 失败语义（WorkflowLevel 统一）：远端直连的失败结果在 fail-fast
@@ -540,7 +322,10 @@ async fn remote_failure_fail_fast_fails_workflow() {
     assert_eq!(counts.get("TaskFailed"), Some(&1), "{counts:?}");
     assert_eq!(counts.get("Failed"), Some(&1), "{counts:?}");
 
-    system.stop(&actor_id).await.unwrap();
+    system
+        .stop_timeout(&actor_id, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
 }
 
 /// continue 策略下，gossip 失败结果仅标记任务失败、工作流保持非终态；
@@ -638,7 +423,10 @@ async fn gossip_failure_continue_strategy_consistent_across_paths() {
     // Failed（不记 TaskCompleted / Completed）。
     assert_eq!(counts.get("Failed"), Some(&1), "{counts:?}");
 
-    system.stop(&actor_id).await.unwrap();
+    system
+        .stop_timeout(&actor_id, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
 }
 
 /// 迟到结果守卫：工作流按 retention 淘汰后，再经 ON_TASK_RESULT 回灌的
@@ -716,7 +504,74 @@ async fn late_result_for_evicted_workflow_settles_without_error() {
         "淘汰工作流的迟到结果不得上抛 NotFound: {:?}",
         resp.error
     );
-    let retry: Option<(crate::common::TaskDefinition, u64)> = decode(&resp.payload).unwrap();
-    assert!(retry.is_none(), "淘汰工作流的迟到结果不得产生重试裁决");
-    system.stop(&actor_id).await.unwrap();
+    let verdict: crate::runtime::workflow::FailureOutcome = decode(&resp.payload).unwrap();
+    assert!(
+        matches!(verdict, crate::runtime::workflow::FailureOutcome::Settled),
+        "淘汰工作流的迟到结果不得产生重试裁决"
+    );
+    system
+        .stop_timeout(&actor_id, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+}
+
+/// 过期派发代数的结果必须返回 `Superseded`（而非 `Settled`）：Python 句柄
+/// 据此区分「新代结果在途」与「不会再有结果帧」，避免用陈旧结果结算。
+#[tokio::test]
+async fn stale_result_verdict_is_superseded_not_settled() {
+    let system = ActorSystem::new();
+    let actor_id = ActorId::from("wf-actor-superseded");
+    let event_log = Arc::new(MemoryEventLog::default());
+    let orchestrator = spawn_workflow_actor(&system, &actor_id, event_log).await;
+
+    let wf_id = WorkflowId::from("wf-superseded");
+    let mut dag = Dag::new();
+    dag.add_node(make_node("a", "task_a")).unwrap();
+    orchestrator.submit(wf_id.clone(), dag).await.unwrap();
+    let roots = orchestrator.start(&wf_id).unwrap();
+    let task_id = roots[0].id.clone();
+    // 模拟崩溃恢复：Running → Pending 且 attempt 递增到 1。
+    orchestrator.mark_task_running(&wf_id, &task_id).unwrap();
+    orchestrator.reschedule_incomplete_tasks(&wf_id).unwrap();
+
+    let verdict_of = |attempt: u32| {
+        let system = &system;
+        let actor_id = &actor_id;
+        let wf_id = wf_id.clone();
+        let task_id = task_id.clone();
+        async move {
+            let response = system
+                .call(
+                    actor_id,
+                    workflow_methods::ON_TASK_RESULT,
+                    encode(&(
+                        wf_id,
+                        task_id,
+                        TaskResultOutcome::Completed(b"payload".to_vec()),
+                        attempt,
+                        ResultSource::Local,
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            crate::runtime::workflow::messaging::decode::<crate::runtime::workflow::FailureOutcome>(
+                &response.payload,
+            )
+            .unwrap()
+        }
+    };
+
+    assert!(
+        matches!(
+            verdict_of(0).await,
+            crate::runtime::workflow::FailureOutcome::Superseded
+        ),
+        "stale attempt must yield Superseded, not Settled"
+    );
+    // 新一代结果被受理（Completed 在线上映射为 Settled）。
+    assert!(matches!(
+        verdict_of(1).await,
+        crate::runtime::workflow::FailureOutcome::Settled
+    ));
 }

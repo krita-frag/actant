@@ -131,21 +131,19 @@ def assert_rejected(
     action: Callable[[], Any],
     *,
     description: str = "operation",
-    timeout_s: float = 5.0,
 ) -> BaseException:
-    """断言 ``action`` 在超时内抛出异常。
+    """断言 ``action`` 抛出异常。
 
     返回捕获的异常供进一步检查（如异常类型/kind）。若正常返回，则断言失败。
+    ``action`` 同步直调：需要超时保护的调用方应在 action 内自行约束，本函数
+    不提供异步超时（避免制造"参数存在但无实现"的假承诺）。
     """
-    started = time.monotonic()
     try:
         action()
     except Exception as exc:
         return exc
-    elapsed = time.monotonic() - started
     raise AssertionError(
-        f"{description} was expected to be rejected but returned normally "
-        f"after {elapsed:.3f}s (timeout budget {timeout_s}s)"
+        f"{description} was expected to be rejected but returned normally"
     )
 
 

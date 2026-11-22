@@ -15,7 +15,6 @@ import contextlib
 import json
 import os
 import queue
-import shutil
 import signal
 import subprocess
 import sys
@@ -30,7 +29,7 @@ from typing import Any
 from actant import metrics_text
 from actant import testkit as _testkit
 
-from .contract import ClockMode, EventCodec, ResourceLimits
+from .contract import EventCodec, ResourceLimits
 
 
 class NodeError(RuntimeError):
@@ -150,7 +149,7 @@ class InProcessNode:
         name: str,
         runtime: Any,
         *,
-        codec: EventCodec | None = None,
+        codec: EventCodec,
     ) -> None:
         self.name = name
         self._runtime: Any | None = runtime
@@ -209,8 +208,6 @@ class InProcessNode:
     def delay_heartbeat(self, ms: int) -> None:
         _testkit.delay_heartbeat(self._require_runtime(), ms)
 
-    def inject_hlc_drift(self, ms: int) -> None:
-        _testkit.inject_hlc_drift(self._require_runtime(), ms)
 
     def set_max_concurrent_tasks(self, new_max: int) -> None:
         self._require_runtime().set_max_concurrent_tasks(new_max)
@@ -229,9 +226,9 @@ class InProcessNode:
         """
         runtime = self._require_runtime()
         codec = self._codec
-        lifecycle_codec = codec.lifecycle if codec else _default_lifecycle
-        log_codec = codec.log if codec else _default_log
-        worker_codec = codec.worker if codec else _default_worker
+        lifecycle_codec = codec.lifecycle
+        log_codec = codec.log
+        worker_codec = codec.worker
         try:
             runtime.layer("TaskLifecycle").chain(
                 lambda raw: _emit(sink, lifecycle_codec(raw))
@@ -248,7 +245,7 @@ class InProcessNode:
             f"node {self.name!r} is in-process; use mode='process' for a real crash"
         )
 
-    def stop(self, *, timeout_s: float = 30.0) -> None:
+    def stop(self) -> None:
         with self._lock:
             if not self._alive or self._runtime is None:
                 self._alive = False
@@ -256,7 +253,7 @@ class InProcessNode:
             self._alive = False
             runtime = self._runtime
             self._runtime = None
-        runtime.stop(timeout=timeout_s)
+        runtime.stop()
 
     def kill(self) -> None:
         with self._lock:
@@ -266,7 +263,7 @@ class InProcessNode:
             self._alive = False
             runtime = self._runtime
             self._runtime = None
-        _testkit.kill_node(runtime)
+        _testkit.stop_node(runtime)
 
     def freeze(self) -> None:
         raise NodeError(
@@ -316,8 +313,6 @@ class ProcessNode:
         cwd: str | Path | None = None,
         command: Sequence[str] | None = None,
         cleanup_command: Sequence[str] | None = None,
-        clock_mode: ClockMode | None = None,
-        clock_offset_ms: int = 0,
     ) -> None:
         self.name = name
         self.runtime_name = runtime_name or name
@@ -341,8 +336,6 @@ class ProcessNode:
             list(cleanup_command) if cleanup_command is not None else None
         )
         self._cleanup_ran = False
-        self._clock_mode = clock_mode
-        self._clock_offset_ms = clock_offset_ms
         self._proc: subprocess.Popen[str] | None = None
         self._stderr_file: Any = None
         self._ready = threading.Event()
@@ -383,15 +376,6 @@ class ProcessNode:
                 "--config",
                 str(self._config_path),
             ]
-        if self._clock_mode == ClockMode.REAL:
-            faketime = shutil.which("faketime")
-            if faketime is None:
-                raise NodeError(
-                    "clock_mode='real' requires the 'faketime' binary on PATH; "
-                    "install libfaketime or use clock_mode='hlc'"
-                )
-            offset = f"{self._clock_offset_ms / 1000:+.3f}s"
-            return [faketime, "-f", offset, *base]
         return base
 
     def _start(self) -> None:
@@ -427,6 +411,15 @@ class ProcessNode:
                 f"node {self.name!r} did not become ready within "
                 f"{self._startup_timeout_s}s; stderr tail:\n{tail}"
             )
+        fatal = self._handshake.get("type")
+        if fatal == "fatal":
+            # 子进程启动期致命错误（如事件订阅失败）：不再等 startup 超时，
+            # 直接带错误文本失败，否则真实原因会被吞成一条超时消息。
+            self.kill()
+            raise NodeError(
+                f"node {self.name!r} failed during startup: "
+                f"{self._handshake.get('error')}"
+            )
 
     def _read_stdout(self) -> None:
         proc = self._proc
@@ -443,6 +436,12 @@ class ProcessNode:
                 except json.JSONDecodeError:
                     continue
                 if message.get("type") == "ready":
+                    self._handshake = dict(message)
+                    self._ready.set()
+                elif message.get("type") == "fatal":
+                    # 启动期致命消息：写入握手字段并放行等待方，由 _start
+                    # 检查 type 后快速失败。落入 _replies 会被按 id 过滤
+                    # 永久跳过，调用方只能等到 startup 超时且丢失原因。
                     self._handshake = dict(message)
                     self._ready.set()
                 elif message.get("type") == "event":
@@ -600,8 +599,6 @@ class ProcessNode:
     def delay_heartbeat(self, ms: int) -> None:
         self._call("delay_heartbeat", ms=ms)
 
-    def inject_hlc_drift(self, ms: int) -> None:
-        self._call("inject_hlc_drift", ms=ms)
 
     def set_max_concurrent_tasks(self, new_max: int) -> None:
         self._call("set_max_concurrent_tasks", new_max=new_max)
@@ -611,12 +608,12 @@ class ProcessNode:
             return ""
         return str(self._call("metrics_text") or "")
 
-    def stop(self, *, timeout_s: float = 30.0) -> None:
+    def stop(self) -> None:
         if not self.alive:
             self._cleanup_process(force=False)
             return
         with contextlib.suppress(NodeError):
-            self._call("stop", timeout_s=timeout_s + 5.0, timeout_s_arg=timeout_s)
+            self._call("stop", timeout_s=35.0)
         self._alive = False
         proc = self._proc
         if proc is not None:
@@ -724,9 +721,6 @@ class ProcessNode:
             "endpoint_addr": self.listen_addresses().get("endpoint_addr", ""),
             "config": self.config.redacted(),
             "resources": self._resources.to_dict() if self._resources else None,
-            "clock_mode": (
-                self._clock_mode.value if self._clock_mode is not None else ClockMode.SHARED.value
-            ),
         }
 
 
@@ -736,47 +730,6 @@ def _emit(
 ) -> None:
     if event is not None:
         sink(event)
-
-
-def _default_lifecycle(raw: Any) -> dict[str, Any] | None:
-    if isinstance(raw, dict):
-        data = dict(raw)
-        payload = data.get("result_payload", b"")
-    else:
-        data = {
-            "kind": getattr(raw, "kind", ""),
-            "task_id": getattr(raw, "task_id", ""),
-            "workflow_id": getattr(raw, "workflow_id", ""),
-            "attempt": getattr(raw, "attempt", 0),
-            "next_attempt": getattr(raw, "next_attempt", 0),
-            "error": getattr(raw, "error", ""),
-        }
-        payload = getattr(raw, "result_payload", b"")
-    data["payload_size"] = len(payload) if isinstance(payload, (bytes, bytearray)) else 0
-    return data
-
-
-def _default_log(raw: Any) -> dict[str, Any] | None:
-    data = raw if isinstance(raw, dict) else {}
-    return {
-        "kind": "log",
-        "task_id": str(data.get("task_id", "")),
-        "data": {
-            "level": data.get("level", ""),
-            "message": data.get("message", ""),
-        },
-    }
-
-
-def _default_worker(raw: Any) -> dict[str, Any] | None:
-    data = raw if isinstance(raw, dict) else {}
-    return {
-        "kind": "worker",
-        "data": {
-            "state": data.get("state", ""),
-            "node_id": data.get("node_id", ""),
-        },
-    }
 
 
 def _validate_limits(limits: ResourceLimits) -> None:

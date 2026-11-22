@@ -246,45 +246,33 @@ pub enum NetworkEvent {
 ///
 /// 实现接收一个最小配置的 iroh `Builder`（已设置 crypto provider），
 /// 返回应用了发现机制的 builder。
-pub trait Discovery: std::fmt::Debug + Send + Sync + 'static {
+pub(crate) trait Discovery: std::fmt::Debug + Send + Sync + 'static {
     /// 将此发现机制应用到 iroh endpoint builder。
     fn apply(&self, builder: Builder) -> Builder;
-
-    /// 此发现策略的可读名称。
-    fn name(&self) -> &'static str;
 }
 
 /// 无自动发现。
 #[derive(Debug, Clone, Copy, Default)]
-pub struct NoDiscovery;
+pub(crate) struct NoDiscovery;
 
 impl Discovery for NoDiscovery {
     #[tracing::instrument(name = "discovery.none", level = "debug", skip_all)]
     fn apply(&self, builder: Builder) -> Builder {
         iroh::endpoint::presets::Minimal.apply(builder)
     }
-
-    fn name(&self) -> &'static str {
-        discovery_mode::NONE
-    }
 }
 
-/// 使用 iroh n0 preset 的本地发现。
+/// 本地发现（iroh n0 接入点预设：N0 relay / DNS 发现；`discovery_mode="local"`）。
 #[derive(Debug, Clone, Copy, Default)]
-pub struct LocalDiscovery;
+pub(crate) struct LocalDiscovery;
 
 impl Discovery for LocalDiscovery {
     #[tracing::instrument(name = "discovery.local", level = "debug", skip_all)]
     fn apply(&self, builder: Builder) -> Builder {
         iroh::endpoint::presets::N0.apply(builder)
     }
-
-    fn name(&self) -> &'static str {
-        discovery_mode::LOCAL
-    }
 }
 
-/// 基于 mDNS 的本地网络发现。
 /// DNS endpoint 发现策略。
 ///
 /// 启用 iroh 的 `DnsAddressLookup` + `PkarrPublisher`，禁用 relay。
@@ -293,7 +281,7 @@ impl Discovery for LocalDiscovery {
 ///
 /// 若 `dns_origin_domain` 为空，使用 n0 默认域 `iroh.link`。
 #[derive(Debug, Clone, Default)]
-pub struct DnsDiscovery {
+pub(crate) struct DnsDiscovery {
     /// 自定义 DNS 起源域。空表示使用 n0 默认域。
     pub origin_domain: String,
 }
@@ -307,21 +295,21 @@ impl Discovery for DnsDiscovery {
         } else {
             iroh::address_lookup::DnsAddressLookup::builder(self.origin_domain.clone())
         };
-        builder = builder
-            .address_lookup(iroh::address_lookup::PkarrPublisher::n0_dns())
-            .address_lookup(lookup)
-            .relay_mode(iroh::RelayMode::Disabled);
+        // 自定义起源域只影响查询；iroh 的 PkarrPublisher 只能发布到 pkarr
+        // relay，无法写入自建 DNS。此时不向 n0 发布，避免把端点信息泄漏到
+        // 与查询域无关的公共 relay；自建 DNS 的 TXT 记录由运维侧维护。
+        if self.origin_domain.is_empty() {
+            builder = builder.address_lookup(iroh::address_lookup::PkarrPublisher::n0_dns());
+        }
         builder
-    }
-
-    fn name(&self) -> &'static str {
-        discovery_mode::DNS
+            .address_lookup(lookup)
+            .relay_mode(iroh::RelayMode::Disabled)
     }
 }
 
 /// 装箱的类型擦除发现策略。
 #[derive(Debug, Clone)]
-pub struct BoxedDiscovery(Arc<dyn Discovery>);
+pub(crate) struct BoxedDiscovery(Arc<dyn Discovery>);
 
 impl BoxedDiscovery {
     pub fn new<D: Discovery>(discovery: D) -> Self {
@@ -333,17 +321,13 @@ impl Discovery for BoxedDiscovery {
     fn apply(&self, builder: Builder) -> Builder {
         self.0.apply(builder)
     }
-
-    fn name(&self) -> &'static str {
-        self.0.name()
-    }
 }
 
 /// 从字符串名创建发现策略。
 ///
 /// `dns` 模式下 `config.dns_origin_domain` 非空时使用自定义 DNS 起源域，
 /// 否则回退到 n0 默认 `iroh.link`。
-pub fn discovery_from_name(
+pub(crate) fn discovery_from_name(
     name: &str,
     config: &NetworkConfig,
 ) -> Result<BoxedDiscovery, ActantError> {
@@ -423,7 +407,7 @@ const LEN_PREFIX_SIZE: usize = 4;
 /// `NetworkManager` 同时维护 gossip 订阅和直连协议。gossip 用于 topic 广播
 /// （任务分发、心跳、DAG 状态、取消），直连协议用于需要确认的请求响应
 /// （远端任务结果投递、Actor call 等）。
-pub struct NetworkManager {
+pub(crate) struct NetworkManager {
     endpoint: Endpoint,
     gossip: Gossip,
     router: Router,
@@ -436,10 +420,10 @@ pub struct NetworkManager {
     gossip_bootstrap_peers: Arc<Vec<EndpointId>>,
     /// 已知的 gossip 邻居（由 `dial` / `add_gossip_peer` 登记）。
     ///
-    /// 新话题必须把它们一并 join：iroh gossip 的 `subscribe` 只在创建时接收
-    /// 引导集，**不会**把"已建连接但当时未加入该话题"的邻居自动补进来。
-    /// 缺了这一步，运行期新建的话题（如按对端节点命名的 `wf-state-req:<node>`）
-    /// 在本节点看来订阅成功、`broadcast` 也返回 `Ok`，但一个接收方都没有。
+    /// 新话题必须把它们一并 join：iroh gossip 的 `subscribe` 只在创建时接收引导
+    /// 集，不会补进「已建连接但当时未加入该话题」的邻居；缺了这一步，运行期新建
+    /// 的话题在本节点看来订阅成功、`broadcast` 也返回 `Ok`，却一个接收方都没有。
+    /// 详见 `docs/architecture/failover.md`「状态副本：接管的前提」。
     /// 已知 gossip 邻居端点集，**只增不减**（刻意延后淘汰）：节点退出后仍会
     /// 留在运行期新建话题的引导集里，代价是新话题建订时的无效拨号；既有话题
     /// 内的死邻居由 iroh 自行清理。规模化边界与裁定见
@@ -448,53 +432,70 @@ pub struct NetworkManager {
     max_message_size: usize,
     allowed_peer_ids: Arc<HashSet<String>>,
     direct_request_timeout: Duration,
+    /// 直连 QUIC 连接复用缓存（拨号地址 → 连接）。
+    ///
+    /// 每次 `Endpoint::connect` 都是完整 QUIC 握手；远端任务结果/直连请求在
+    /// 高吞吐下若每条都重新握手，延迟与 CPU 都会被放大一个量级。服务端
+    /// `DirectProtocolHandler` 本就循环 `accept_bi`，同一连接可承载多次请求。
+    direct_conns: Arc<parking_lot::Mutex<HashMap<String, Connection>>>,
+    /// 按 peer 的拨号锁（single-flight）。
+    ///
+    /// 缓存 miss 时若 N 个并发调用各自 `endpoint.connect()`，会对同一 peer
+    /// 做 N 次完整 QUIC 握手并互相覆盖缓存。这里按 peer 串行化"检查 → 拨号 →
+    /// 回填"：首个持有者拨通并写入 `direct_conns`，其余等待者拿到锁后命中缓存
+    /// 直接复用。用 `Weak` 存锁，无等待者时条目自动失效。
+    direct_dials: Arc<parking_lot::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     /// blob 原语 facade；`None` = 未启用（`blob_store` 返回明确错误）。
     blobs: Option<Arc<BlobStore>>,
+}
+
+/// 直连连接缓存上限：与集群规模同阶，避免恶意/异常拨号地址导致无界增长。
+const DIRECT_CONN_CACHE_LIMIT: usize = 256;
+
+/// 缓存满时的逐出：弹出单个条目（HashMap 迭代序，近似随机）而非整体清空
+/// ——整体清空会让超过上限的集群反复全量重握手。
+fn evict_direct_cache(cache: &mut HashMap<String, Connection>) {
+    while cache.len() >= DIRECT_CONN_CACHE_LIMIT {
+        let Some(key) = cache.keys().next().cloned() else {
+            break;
+        };
+        cache.remove(&key);
+    }
 }
 
 impl NetworkManager {
     /// 创建 iroh endpoint、gossip router 和 direct request 处理循环。
     ///
-    /// 不启用 blob 原语；生产装配走 [`Self::with_blob_store`]（RuntimeBuilder）。
+    /// 不启用 blob 原语；需要 blob 与稳定身份时用 [`Self::connect`]。
     ///
     /// # Errors
     ///
     /// 如果配置校验失败、发现策略未知、endpoint bind 失败、router 启动失败，
     /// 或 bootstrap peer 解析失败，返回错误。
-    pub async fn new(node_id: NodeId, config: NetworkConfig) -> crate::common::Result<Self> {
-        Self::build(node_id, config, None, None, None).await
+    /// 无 blob、临时身份的测试便捷构造；生产路径一律走 [`Self::connect`]。
+    #[cfg(test)]
+    pub(crate) async fn new(node_id: NodeId, config: NetworkConfig) -> crate::common::Result<Self> {
+        Self::build(node_id, config, None, None).await
     }
 
-    /// 创建启用了 blob 原语的 [`NetworkManager`]。
+    /// 创建 [`NetworkManager`]，可选择性启用 blob 原语与稳定身份。
     ///
-    /// blob 存储由调用方打开（生产装配为 `data_dir/blobs` 下的 FsStore），
-    /// 并与 gossip / 直连协议在同一个 Router 上 accept `iroh_blobs::ALPN`。
+    /// `blobs` 为 `Some` 时与 gossip / 直连协议在同一个 Router 上 accept
+    /// `iroh_blobs::ALPN`；`secret_key` 为 `Some` 时 endpoint id 由该 keypair
+    /// 决定（跨重启稳定），`None` 时由 iroh 生成临时密钥。发现策略由
+    /// `discovery_mode` 在内置实现中选择，没有自定义注入缝——见
+    /// `docs/architecture/framework-contract.md` 第二节（扩展缝）。
     ///
     /// # Errors
     ///
     /// 同 [`Self::new`]。
-    pub async fn with_blob_store(
+    pub(crate) async fn connect(
         node_id: NodeId,
         config: NetworkConfig,
-        blobs: Arc<BlobStore>,
-    ) -> crate::common::Result<Self> {
-        Self::build(node_id, config, Some(blobs), None, None).await
-    }
-
-    /// 同 [`Self::with_blob_store`]，另注入节点身份密钥（identity）。
-    ///
-    /// `Some(key)` 时 endpoint 以该 keypair 构造——endpoint id 由密钥决定，
-    /// 跨重启稳定；`None`（默认）时由 iroh 生成临时密钥。
-    /// `discovery_override` 非 `None` 时替换 `discovery_mode` 字符串
-    /// 选择的内置策略。
-    pub async fn with_identity(
-        node_id: NodeId,
-        config: NetworkConfig,
-        blobs: Arc<BlobStore>,
+        blobs: Option<Arc<BlobStore>>,
         secret_key: Option<iroh::SecretKey>,
-        discovery_override: Option<Arc<dyn Discovery>>,
     ) -> crate::common::Result<Self> {
-        Self::build(node_id, config, Some(blobs), secret_key, discovery_override).await
+        Self::build(node_id, config, blobs, secret_key).await
     }
 
     async fn build(
@@ -502,7 +503,6 @@ impl NetworkManager {
         config: NetworkConfig,
         blobs: Option<Arc<BlobStore>>,
         secret_key: Option<iroh::SecretKey>,
-        discovery_override: Option<Arc<dyn Discovery>>,
     ) -> crate::common::Result<Self> {
         let _span = tracing::info_span!("network.new", node = %node_id).entered();
         tracing::info!(
@@ -510,13 +510,7 @@ impl NetworkManager {
             listen_port = config.listen_port,
             "network.new: enter"
         );
-        let discovery: Arc<dyn Discovery> = match discovery_override {
-            Some(d) => d,
-            None => Arc::new(discovery_from_name(
-                config.discovery_mode.as_str(),
-                &config,
-            )?),
-        };
+        let discovery = discovery_from_name(config.discovery_mode.as_str(), &config)?;
         tracing::info!("network.new: discovery resolved");
 
         let builder = Endpoint::builder(iroh::endpoint::presets::Minimal);
@@ -600,6 +594,12 @@ impl NetworkManager {
         let mut router_builder = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
             .accept(ACTANT_DIRECT_ALPN, direct_handler.clone());
+        // 已知安全边界：blob 通道（iroh_blobs ALPN）不做 accept 级白名单。
+        // 包装 handler 的三种实现（立即 Err / close+委托 / gate 禁用）均使
+        // Router shutdown 死锁（leases_persist_and_expire 回归三次钉住），
+        // 根因疑在 BlobsProtocol 与 Router drain 的生命周期交互。当前防线：
+        // 部署层网络隔离（blob 内容寻址 + 网络可达性控制），见
+        // deployment.md 信任边界表。
         router_builder = match &blobs {
             Some(store) => router_builder.accept(iroh_blobs::ALPN, store.protocol_handler()),
             None => router_builder,
@@ -611,8 +611,20 @@ impl NetworkManager {
             && config.discovery_mode.as_str() == discovery_mode::LOCAL
         {
             tracing::info!("network.new: calling endpoint.online() (LOCAL + bootstrap)");
-            endpoint.online().await;
-            tracing::info!("iroh endpoint online: endpoint_id={}", endpoint_id_str);
+            // iroh local preset 依赖 relay/pkarr 可达：离线环境下 online() 可能
+            // 永不完成。不包裹超时会让节点启动永久阻塞在 block_on 且无诊断输出，
+            // 因此超时后降级继续——与下方 bootstrap 连接失败仅告警的处理同口径。
+            let online_timeout = Duration::from_millis(config.direct_request_timeout_ms);
+            match tokio::time::timeout(online_timeout, endpoint.online()).await {
+                Ok(()) => {
+                    tracing::info!("iroh endpoint online: endpoint_id={}", endpoint_id_str)
+                }
+                Err(_) => tracing::warn!(
+                    timeout_ms = config.direct_request_timeout_ms,
+                    "iroh endpoint not online within timeout (relay/pkarr unreachable?); \
+                     continuing with bootstrap connect"
+                ),
+            }
         }
 
         // bootstrap_nodes 只解析一次：同一份地址同时用于 gossip 引导与直连。
@@ -656,6 +668,8 @@ impl NetworkManager {
             max_message_size,
             allowed_peer_ids,
             direct_request_timeout,
+            direct_conns: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            direct_dials: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             blobs,
         };
 
@@ -674,7 +688,7 @@ impl NetworkManager {
     ///
     /// 如果 topic 未订阅、消息超过 `max_message_size`，或底层 gossip 广播失败，
     /// 返回错误。
-    pub async fn broadcast(&self, topic: &str, data: Vec<u8>) -> crate::common::Result<()> {
+    pub(crate) async fn broadcast(&self, topic: &str, data: Vec<u8>) -> crate::common::Result<()> {
         if data.len() > self.max_message_size {
             return Err(ActantError::Network(format!(
                 "gossip broadcast to '{topic}' rejected: {} bytes exceeds max_message_size \
@@ -683,8 +697,14 @@ impl NetworkManager {
                 self.max_message_size
             )));
         }
-        let subs = self.topic_subscriptions.read().await;
-        if let Some((_topic_id, sender)) = subs.get(topic) {
+        // 读守卫内只克隆 sender（GossipSender 为廉价克隆），锁外再 await：
+        // broadcast 逐邻居发送可挂秒级（对端停滞），持锁横跨会与 pending
+        // writer 一起头阻塞所有 topic 的订阅与广播。
+        let sender = {
+            let subs = self.topic_subscriptions.read().await;
+            subs.get(topic).map(|(_, sender)| sender.clone())
+        };
+        if let Some(sender) = sender {
             sender
                 .broadcast(Bytes::from(data))
                 .await
@@ -697,23 +717,21 @@ impl NetworkManager {
         }
     }
 
-    /// 订阅 gossip topic 并启动对应的接收任务。
+    /// 订阅 gossip topic 并启动对应的接收任务；重复订阅同一 topic 是 no-op。
     ///
-    /// 重复订阅同一 topic 是 no-op。检查与插入在同一把写锁内完成，
-    /// 并发订阅同一 topic 时严格只执行一次 gossip.subscribe，不会产生
-    /// 被覆盖插入后泄漏的 sender/receiver。
+    /// 检查与插入在同一把写锁内完成，并发订阅同一 topic 时严格只执行一次
+    /// `gossip.subscribe`，不会产生被覆盖插入后泄漏的 sender/receiver。
     ///
-    /// 新话题的初始成员 = 静态引导集 ∪ [`Self::known_gossip_peers`]，
-    /// 因此运行期才建立的话题同样有邻居；否则订阅成功也没有接收方。
+    /// 新话题的初始成员 = 静态引导集 ∪ [`Self::known_gossip_peers`]；为何少了
+    /// 后者会让「订阅成功但无人接收」见 `docs/architecture/failover.md`
+    /// 「状态副本：接管的前提」。
     ///
     /// # Errors
     ///
     /// 如果 iroh gossip 订阅失败，返回错误。
-    pub async fn subscribe(&self, topic: &str) -> crate::common::Result<()> {
-        // 写锁覆盖整个 check-then-insert：iroh gossip.subscribe 内部不回调
-        // topic_subscriptions，持锁跨该 await 不会构成环，仅串行化并发订阅。
-        let mut subs = self.topic_subscriptions.write().await;
-        if subs.contains_key(topic) {
+    pub(crate) async fn subscribe(&self, topic: &str) -> crate::common::Result<()> {
+        // 读锁快查：已订阅直接返回。未命中才走网络订阅。
+        if self.topic_subscriptions.read().await.contains_key(topic) {
             return Ok(());
         }
 
@@ -730,6 +748,9 @@ impl NetworkManager {
                 }
             }
         }
+        // gossip.subscribe 是网络等待，绝不持 topic_subscriptions 锁横跨：
+        // 同锁的 broadcast 取读锁，tokio RwLock 写优先——pending writer 会
+        // 阻塞所有 topic 的广播，bootstrap 不可达时会按秒级拖住心跳分发。
         let (sender, mut receiver) = self
             .gossip
             .subscribe(topic_id, bootstrap)
@@ -737,8 +758,22 @@ impl NetworkManager {
             .map_err(|e| ActantError::Network(format!("gossip subscribe failed: {e}")))?
             .split();
 
-        subs.insert(topic.to_string(), (topic_id, sender));
-        drop(subs);
+        // 双检插入：并发 subscribe 同一 topic 时只有先拿到写锁者登记自己的
+        // 流；败者不 spawn 接收循环（否则其流会把每条控制面消息双份投递进
+        // 事件通道），sender/receiver 一并丢弃，多余的 iroh 订阅随 Drop 关闭。
+        let inserted = {
+            let mut subs = self.topic_subscriptions.write().await;
+            if subs.contains_key(topic) {
+                false
+            } else {
+                subs.insert(topic.to_string(), (topic_id, sender));
+                true
+            }
+        };
+        if !inserted {
+            // 败者：sender/receiver 随作用域 drop（关闭多余订阅），不 spawn。
+            return Ok(());
+        }
 
         let event_tx = self.event_tx.clone();
         let topic_name = topic.to_string();
@@ -806,7 +841,7 @@ impl NetworkManager {
     }
 
     /// 返回当前已发现的 peer。
-    pub async fn discover_peers(&self) -> crate::common::Result<Vec<PeerId>> {
+    pub(crate) async fn discover_peers(&self) -> crate::common::Result<Vec<PeerId>> {
         let counts = self.peer_neighbor_count.read().await;
         let peers = counts.keys().map(|id| PeerId(id.clone())).collect();
         Ok(peers)
@@ -818,7 +853,7 @@ impl NetworkManager {
     /// 当前为单消费者模型（Worker 仅启动一个 `start_network_event_loop`），
     /// 故不会成为瓶颈。若未来改为多 worker 共享 `event_rx`，需重构为
     /// `broadcast`/`mpsc` 分发，否则多消费者会在此互斥锁上排队。
-    pub async fn recv_event(&self) -> Option<NetworkEvent> {
+    pub(crate) async fn recv_event(&self) -> Option<NetworkEvent> {
         let mut guard = self.event_rx.lock().await;
         guard.recv().await
     }
@@ -828,7 +863,7 @@ impl NetworkManager {
     /// # Errors
     ///
     /// 如果 address 解码或 iroh 连接失败，返回错误。
-    pub async fn dial(&self, addr: &str) -> crate::common::Result<()> {
+    pub(crate) async fn dial(&self, addr: &str) -> crate::common::Result<()> {
         let endpoint_addr = parse_endpoint_addr(addr)
             .map_err(|e| ActantError::Network(format!("invalid endpoint address: {e}")))?;
         let conn = self
@@ -843,6 +878,16 @@ impl NetworkManager {
             remote_id
         );
 
+        // 回填直连缓存：dial 已完成 QUIC 握手，后续 send_direct_request
+        // 以同一地址串或 endpoint id 串作为键命中即可免去二次握手。
+        {
+            let mut cache = self.direct_conns.lock();
+            cache.retain(|_, c| c.close_reason().is_none());
+            evict_direct_cache(&mut cache);
+            cache.insert(addr.to_string(), conn.clone());
+            cache.insert(remote_id.to_string(), conn.clone());
+        }
+
         self.join_gossip_peer(remote_id).await;
 
         Ok(())
@@ -855,7 +900,7 @@ impl NetworkManager {
     /// # Errors
     ///
     /// 如果 peer id 不是合法 endpoint id，返回错误。
-    pub async fn add_gossip_peer(&self, peer_id_str: &str) -> crate::common::Result<()> {
+    pub(crate) async fn add_gossip_peer(&self, peer_id_str: &str) -> crate::common::Result<()> {
         let peer_id: EndpointId = peer_id_str.parse().map_err(|e| {
             ActantError::Network(format!("invalid endpoint id '{peer_id_str}': {e}"))
         })?;
@@ -871,12 +916,19 @@ impl NetworkManager {
                 known.push(peer_id);
             }
         }
-        let subs = self.topic_subscriptions.read().await;
-        if subs.is_empty() {
+        // 读守卫内收集克隆、锁外逐个 await（失效模式同 broadcast：逐 topic
+        // join_peers 的网络等待会与 pending writer 一起阻塞广播）。
+        let senders: Vec<(String, _)> = {
+            let subs = self.topic_subscriptions.read().await;
+            subs.iter()
+                .map(|(name, (_tid, sender))| (name.clone(), sender.clone()))
+                .collect()
+        };
+        if senders.is_empty() {
             return;
         }
         let peer_str = peer_id.to_string();
-        for (topic_name, (_topic_id, sender)) in subs.iter() {
+        for (topic_name, sender) in senders {
             match sender.join_peers(vec![peer_id]).await {
                 Ok(()) => {
                     tracing::debug!(
@@ -911,7 +963,7 @@ impl NetworkManager {
     /// # Errors
     ///
     /// 如果 endpoint address 不能序列化，返回错误。
-    pub fn listen_addresses(&self) -> crate::common::Result<ListenAddresses> {
+    pub(crate) fn listen_addresses(&self) -> crate::common::Result<ListenAddresses> {
         let addr = self.endpoint.addr();
         let endpoint_id = addr.id.to_string();
         let relay_url = addr.addrs.iter().find_map(|a| match a {
@@ -938,12 +990,14 @@ impl NetworkManager {
     }
 
     /// 返回本 Actant 节点 ID。
-    pub fn node_id(&self) -> &NodeId {
+    /// 测试便捷入口；生产读取节点 id 经 `Transport::node_id` trait 方法。
+    #[cfg(test)]
+    pub(crate) fn node_id(&self) -> &NodeId {
         &self.node_id
     }
 
     /// blob 存储 facade 句柄；未启用时返回 `None`。
-    pub fn blobs(&self) -> Option<&Arc<BlobStore>> {
+    pub(crate) fn blobs(&self) -> Option<&Arc<BlobStore>> {
         self.blobs.as_ref()
     }
 
@@ -953,7 +1007,7 @@ impl NetworkManager {
     ///
     /// 节点未启用 blob 存储（直连 [`Self::new`] 构造）时返回
     /// [`ActantError::Config`]；存储写入失败时返回 [`ActantError::Storage`]。
-    pub async fn blob_store(&self, data: Vec<u8>) -> crate::common::Result<BlobHash> {
+    pub(crate) async fn blob_store(&self, data: Vec<u8>) -> crate::common::Result<BlobHash> {
         let Some(blobs) = self.blobs.as_ref() else {
             return Err(ActantError::Config(
                 "blob store not enabled on this node: construct NetworkManager with \
@@ -972,7 +1026,7 @@ impl NetworkManager {
     ///
     /// 节点地址无效或不可达（[`ActantError::Network`]）、hash 不存在
     /// （[`ActantError::NotFound`]）时返回错误。
-    pub async fn blob_fetch(
+    pub(crate) async fn blob_fetch(
         &self,
         node: &NodeId,
         hash: BlobHash,
@@ -980,21 +1034,64 @@ impl NetworkManager {
         let addr = parse_endpoint_addr(node.as_str()).map_err(|e| {
             ActantError::Network(format!("invalid blob source node '{}': {e}", node.as_str()))
         })?;
-        // 连接 + fsm 握手必须有界：不可达或故意不响应的 provider 否则会让
-        // 取值线程永久阻塞（Python `_blob_fetch` 直接 await 此调用）。
-        let timeout = self.direct_request_timeout;
-        tokio::time::timeout(
-            timeout,
-            BlobFetch::start(&self.endpoint, addr, hash, timeout),
-        )
-        .await
-        .map_err(|_| {
-            ActantError::Timeout(format!(
-                "blob fetch handshake to '{}' timed out after {:?}",
-                node.as_str(),
-                timeout
-            ))
-        })?
+        // 连接 + fsm 握手的有界性由 `BlobFetch::start` 内部闭环保证
+        // （超时路径显式关连接，不依赖外层 timeout——那会把已建立的
+        // Connection 连同 conn 句柄一起 drop，滞留到 QUIC idle timeout）。
+        // 不可达或故意不响应的 provider 否则会让取值线程永久阻塞
+        // （Python `_blob_fetch` 直接 await 此调用）。
+        BlobFetch::start(&self.endpoint, addr, hash, self.direct_request_timeout).await
+    }
+
+    /// 取一条可用直连连接：命中缓存则复用，对端已关闭时重拨并回填。
+    async fn direct_connection(
+        &self,
+        peer_id_str: &str,
+        addr: EndpointAddr,
+    ) -> crate::common::Result<Connection> {
+        if let Some(conn) = self.cached_direct(peer_id_str) {
+            return Ok(conn);
+        }
+        let dial = self.dial_lock(peer_id_str);
+        let _guard = dial.lock().await;
+        // 等锁期间可能已有别的调用拨通并回填：二次检查避免重复握手。
+        if let Some(conn) = self.cached_direct(peer_id_str) {
+            return Ok(conn);
+        }
+        let conn = self
+            .endpoint
+            .connect(addr, ACTANT_DIRECT_ALPN)
+            .await
+            .map_err(|e| ActantError::Network(format!("connect to {peer_id_str} failed: {e}")))?;
+        {
+            let mut cache = self.direct_conns.lock();
+            cache.retain(|_, c| c.close_reason().is_none());
+            evict_direct_cache(&mut cache);
+            cache.insert(peer_id_str.to_string(), conn.clone());
+        }
+        Ok(conn)
+    }
+
+    /// 缓存命中且连接未关闭时返回连接。
+    fn cached_direct(&self, peer_id_str: &str) -> Option<Connection> {
+        self.direct_conns
+            .lock()
+            .get(peer_id_str)
+            .filter(|conn| conn.close_reason().is_none())
+            .cloned()
+    }
+
+    /// 取该 peer 的拨号锁（无等待者时条目可被后续插入清理）。
+    fn dial_lock(&self, peer_id_str: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut dials = self.direct_dials.lock();
+        if let Some(existing) = dials.get(peer_id_str).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if dials.len() >= DIRECT_CONN_CACHE_LIMIT {
+            dials.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let fresh = Arc::new(tokio::sync::Mutex::new(()));
+        dials.insert(peer_id_str.to_string(), Arc::downgrade(&fresh));
+        fresh
     }
 
     /// 发送一次直连请求并等待响应。
@@ -1004,7 +1101,7 @@ impl NetworkManager {
     /// 如果 peer address 无效、连接失败、请求或响应序列化失败、读取超过大小上限、
     /// 或超过 `direct_request_timeout`，返回错误。
     #[tracing::instrument(level = "debug", skip(self, request), fields(peer = %peer_id_str))]
-    pub async fn send_direct_request(
+    pub(crate) async fn send_direct_request(
         &self,
         peer_id_str: &str,
         request: DirectRequest,
@@ -1017,15 +1114,9 @@ impl NetworkManager {
         let timeout = self.direct_request_timeout;
         let peer_for_timeout = peer_id_str.to_string();
         let max_message_size = self.max_message_size;
-        let endpoint = self.endpoint.clone();
 
         let result = tokio::time::timeout(timeout, async {
-            let conn = endpoint
-                .connect(endpoint_addr, ACTANT_DIRECT_ALPN)
-                .await
-                .map_err(|e| {
-                    ActantError::Network(format!("connect to {peer_id_str} failed: {e}"))
-                })?;
+            let conn = self.direct_connection(peer_id_str, endpoint_addr).await?;
 
             let (mut send, mut recv) = conn
                 .open_bi()
@@ -1040,11 +1131,19 @@ impl NetworkManager {
                 .map_err(|e| ActantError::Network(format!("finish send stream: {e}")))?;
 
             let response_bytes = read_length_prefixed(&mut recv, max_message_size).await?;
-            let response: DirectResponse = crate::common::decode_postcard(&response_bytes)?;
+            let response: DirectResponse =
+                crate::common::decode_postcard_with_limit(&response_bytes, max_message_size)?;
 
             Ok::<_, ActantError>(response)
         })
         .await;
+
+        // 失败后丢弃缓存连接：半死连接（对端已重启/流被重置）只会在下一次
+        // 请求再失败一次；重拨交给下一条请求，不在本路径重试——转发类请求
+        // 重试可能让任务被执行两次。
+        if !matches!(result, Ok(Ok(_))) {
+            self.direct_conns.lock().remove(peer_id_str);
+        }
 
         match result {
             Ok(inner_result) => {
@@ -1072,7 +1171,7 @@ impl NetworkManager {
     /// # Errors
     ///
     /// 如果 response channel 写入失败，返回错误。
-    pub async fn send_direct_response(
+    pub(crate) async fn send_direct_response(
         &self,
         channel: DirectResponseChannel,
         response: DirectResponse,
@@ -1085,7 +1184,7 @@ impl NetworkManager {
     /// # Errors
     ///
     /// 如果 router shutdown 失败，返回错误。
-    pub async fn shutdown(&self) -> crate::common::Result<()> {
+    pub(crate) async fn shutdown(&self) -> crate::common::Result<()> {
         self.router
             .shutdown()
             .await
@@ -1216,6 +1315,40 @@ enum DirectRouteOutcome {
     Forwarded,
     /// network event channel 已满，请求被丢弃。
     ChannelFull,
+    /// network event channel 已关闭（事件循环已退出），请求被丢弃。
+    ChannelClosed,
+}
+
+/// 直连请求被拒时回给对端的稳定原因文案（协议可见）。两条投递腿共用：
+/// 各写一份会让对端可观测面无谓分化；改动即改协议，两侧同步收紧。
+const DIRECT_REJECT_BUSY: &str = "node busy: event channel full";
+const DIRECT_REJECT_SHUTDOWN: &str = "node shutting down: event channel closed";
+
+/// 直连请求投递失败（事件通道满 / 事件循环已退出）的统一回错腿。
+///
+/// 满与关闭都必须回错：请求未被投递，静默丢弃会让对端干等自身
+/// `direct_request_timeout`（默认 30s）。`channel` 从 try_send 原样返回的
+/// 失败事件中收回；`source` 供 warn 区分投递腿（route / 直连 handler）。
+async fn reject_direct_request(
+    channel: DirectResponseChannel,
+    full: bool,
+    source: impl std::fmt::Display,
+) {
+    if full {
+        tracing::warn!(
+            source = %source,
+            "event channel full, rejecting direct request with error response"
+        );
+        channel.send_error(DIRECT_REJECT_BUSY).await;
+    } else {
+        // 事件循环已退出（仅发生在 shutdown/panic）：请求未投递也无法处理，
+        // 必须回错并如实上报，否则对端干等自身超时、调用方误判已转发。
+        tracing::warn!(
+            source = %source,
+            "event channel closed (event loop exited), rejecting direct request"
+        );
+        channel.send_error(DIRECT_REJECT_SHUTDOWN).await;
+    }
 }
 
 /// 将单个直连请求路由到 network event channel。
@@ -1238,17 +1371,23 @@ async fn route_direct_request(
         request: Box::new(request),
         channel,
     };
-    if let Err(mpsc::error::TrySendError::Full(event)) = event_tx.try_send(event) {
-        tracing::warn!("network event channel full, rejecting direct request with error response");
-        // try_send 满时把事件（连同 channel 所有权）原样返回，借此收回 channel 回错。
-        if let NetworkEvent::DirectRequest { channel, .. } = event {
-            channel
-                .send_error("node busy: network event channel full")
-                .await;
+    match event_tx.try_send(event) {
+        Ok(()) => DirectRouteOutcome::Forwarded,
+        // try_send 失败时把事件（连同 channel 所有权）原样返回，借此收回
+        // channel 交给统一回错腿（`reject_direct_request`）。
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            if let NetworkEvent::DirectRequest { channel, .. } = event {
+                reject_direct_request(channel, true, "route_direct_request").await;
+            }
+            DirectRouteOutcome::ChannelFull
         }
-        return DirectRouteOutcome::ChannelFull;
+        Err(mpsc::error::TrySendError::Closed(event)) => {
+            if let NetworkEvent::DirectRequest { channel, .. } = event {
+                reject_direct_request(channel, false, "route_direct_request").await;
+            }
+            DirectRouteOutcome::ChannelClosed
+        }
     }
-    DirectRouteOutcome::Forwarded
 }
 
 /// Gossip 事件处理结果，将 ``subscribe`` 中的后台循环逻辑抽出为可单元测试的纯函数。
@@ -1409,9 +1548,9 @@ impl DirectProtocolHandler {
                 }
             };
 
-            // 尺寸上限在解码前用原始字节判定（零成本）：旧实现在此之后的
-            // route_direct_request 里重新序列化整个请求仅为测大小——每个
-            // 入站直连请求多一次与载荷等大的序列化。
+            // 尺寸上限在解码前用原始字节判定（零成本）：后续
+            // route_direct_request 直接复用已解码消息，不再为测大小
+            // 重新序列化整个请求。
             if request_bytes.len() > self.max_message_size {
                 tracing::warn!(
                     peer = %remote_id,
@@ -1429,7 +1568,10 @@ impl DirectProtocolHandler {
                 continue;
             }
 
-            let request: DirectRequest = match crate::common::decode_postcard(&request_bytes) {
+            let request: DirectRequest = match crate::common::decode_postcard_with_limit(
+                &request_bytes,
+                self.max_message_size,
+            ) {
                 Ok(req) => req,
                 Err(e) => {
                     tracing::warn!(
@@ -1445,22 +1587,22 @@ impl DirectProtocolHandler {
             };
 
             let channel = DirectResponseChannel::new(send);
-            if let Err(mpsc::error::TrySendError::Full(event)) =
-                self.event_tx.try_send(DirectEvent::Request {
-                    peer_id: remote_id.clone(),
-                    request,
-                    channel,
-                })
-            {
-                tracing::warn!(
-                    "direct event channel full, rejecting request from {} with error response",
-                    remote_id
-                );
-                // try_send 满时原样返回事件，收回 channel 回错，避免对端等超时。
+            if let Err(err) = self.event_tx.try_send(DirectEvent::Request {
+                peer_id: remote_id.clone(),
+                request,
+                channel,
+            }) {
+                // try_send 失败时原样返回事件，收回 channel 交给统一回错腿。
                 // DirectEvent 当前仅 Request 一个变体，直接解构。
-                let DirectEvent::Request { channel, .. } = event;
-                channel
-                    .send_error("node busy: direct event channel full")
+                let (channel, full) = match err {
+                    mpsc::error::TrySendError::Full(DirectEvent::Request { channel, .. }) => {
+                        (channel, true)
+                    }
+                    mpsc::error::TrySendError::Closed(DirectEvent::Request { channel, .. }) => {
+                        (channel, false)
+                    }
+                };
+                reject_direct_request(channel, full, format!("direct handler from {remote_id}"))
                     .await;
             }
 

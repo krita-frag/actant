@@ -5,8 +5,10 @@
 //!
 //! # 环境变量
 //!
-//! - `ACTANT_TRACING=1` — 安装 `tracing-subscriber`（带 `env-filter`）。
-//! - `ACTANT_TOKIO_CONSOLE=1` — 启用 `console-subscriber`（需 `tokio-console` feature）。
+//! - `ACTANT_TRACING` — 设为非 `0` 值（惯例 `1`）时安装
+//!   `tracing-subscriber`（带 `env-filter`）；设 `0` 或不设置则关闭。
+//! - `ACTANT_TOKIO_CONSOLE` — 设为非 `0` 值（惯例 `1`）时启用
+//!   `console-subscriber`（需 `tokio-console` feature）。
 
 #[cfg(feature = "tokio-console")]
 use tracing_subscriber::prelude::*;
@@ -30,12 +32,22 @@ pub fn init() {
 }
 
 fn tracing_requested() -> bool {
-    std::env::var_os("ACTANT_TRACING").is_some()
+    std::env::var_os("ACTANT_TRACING").is_some_and(|v| v != "0")
 }
 
 #[cfg(feature = "tokio-console")]
 fn console_requested() -> bool {
-    std::env::var_os("ACTANT_TOKIO_CONSOLE").is_some()
+    std::env::var_os("ACTANT_TOKIO_CONSOLE").is_some_and(|v| v != "0")
+}
+
+/// 构造 fmt + env-filter subscriber；两个 init 入口共用同一构造。
+fn build_subscriber() -> impl tracing::Subscriber + Send + Sync + 'static {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .finish()
 }
 
 fn init_tracing() {
@@ -48,16 +60,9 @@ fn init_tracing() {
         return;
     }
 
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .finish();
-
     // set_global_default 在进程生命周期内只能成功一次；后续调用返回 Err 是
     // 已被初始化的正常情况（如多 Runtime 实例依次调用 init_logger）。
-    if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
+    if let Err(e) = tracing::subscriber::set_global_default(build_subscriber()) {
         tracing::debug!(error = %e, "tracing subscriber already installed");
     }
 }
@@ -68,15 +73,8 @@ fn init_console_subscriber() {
         return;
     }
 
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .finish();
-
     let console_layer = console_subscriber::spawn();
-    let layered = subscriber.with(console_layer);
+    let layered = build_subscriber().with(console_layer);
 
     // set_global_default 在进程生命周期内只能成功一次；后续调用返回 Err 是
     // 已被初始化的正常情况（如多 Runtime 实例依次调用 init_logger）。

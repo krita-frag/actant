@@ -1,8 +1,8 @@
 //! Unit tests extracted from `src/runtime/workflow/runtime.rs`.
 //! Compiled via `#[path]` attribute — retains `super::` access to private items.
 
-use super::result_delivery::try_enqueue_pending_result;
-use super::DispatchResult;
+use super::completion::DispatchResult;
+use super::result_delivery::{start_pending_result_loop, try_enqueue_pending_result};
 use super::*;
 
 #[tokio::test]
@@ -45,7 +45,6 @@ async fn pending_results_channel_rejects_when_full() {
 // ───────────────────────── Worker 纯逻辑测试 ─────────────────────────
 
 use crate::common::{NodeHeartbeat, WorkerConfig};
-use crate::runtime::dispatcher::WorkerLaunchSpec;
 use crate::runtime::events::TaskLifecycleEvent;
 use crate::runtime::network::NetworkEvent;
 use crate::runtime::workflow::Scheduler;
@@ -79,16 +78,8 @@ fn make_worker_with_channels(
 ) -> Worker {
     let network: Arc<dyn Transport> = Arc::new(MockTransport::new(node_id));
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
-    let dispatcher = Arc::new(
-        crate::runtime::dispatcher::ProcessTaskDispatcher::new(
-            0,
-            WorkerLaunchSpec::default(),
-            1,
-            Vec::new(),
-            None,
-        )
-        .expect("ProcessTaskDispatcher init"),
-    );
+    let dispatcher =
+        Arc::new(crate::runtime::dispatcher::ProcessTaskDispatcher::without_workers(Vec::new()));
     let handle = tokio::runtime::Handle::current();
     Worker::new(
         NodeId::from(node_id.to_string()),
@@ -101,6 +92,7 @@ fn make_worker_with_channels(
         scheduler,
         dispatcher,
         &WorkerConfig::default(),
+        Vec::new(),
         handle,
     )
 }
@@ -116,14 +108,12 @@ fn worker_state_as_str_returns_canonical_strings() {
 async fn worker_getters_return_configured_values() {
     let worker = make_worker("node-A");
     assert_eq!(worker.node_id().as_str(), "node-A");
-    assert_eq!(worker.network().node_id().as_str(), "node-A");
     assert_eq!(worker.state(), WorkerState::Running);
     assert_eq!(
         worker.max_concurrent_tasks(),
         WorkerConfig::default().max_concurrent_tasks
     ); // 进程池模型默认并发度 = num_cpus
     assert_eq!(worker.running_task_count(), 0);
-    assert!(worker.scheduler_actor_id().is_none());
 }
 
 #[tokio::test]
@@ -132,9 +122,6 @@ async fn worker_builder_methods_update_state() {
         .with_max_concurrent_tasks(4)
         .with_task_timeout(Duration::from_millis(7500))
         .with_drain_timeout(Duration::from_secs(10))
-        .with_scheduler_actor_id(crate::common::ActorId::scheduler(&NodeId::from(
-            "node-A".to_string(),
-        )))
         .with_workflow_actor_id(crate::common::ActorId::workflow(&NodeId::from(
             "node-A".to_string(),
         )))
@@ -145,7 +132,6 @@ async fn worker_builder_methods_update_state() {
 
     assert_eq!(worker.max_concurrent_tasks(), 4);
     assert_eq!(worker.running_task_count(), 0);
-    assert!(worker.scheduler_actor_id().is_some());
 }
 
 #[tokio::test]
@@ -160,44 +146,14 @@ async fn worker_shutdown_sends_cancel_signal() {
 }
 
 #[tokio::test]
-async fn worker_drain_transitions_state_to_draining() {
+async fn worker_mark_draining_transitions_state_to_draining() {
     let worker = make_worker("node-A");
     let rx = worker.subscribe_state();
     assert_eq!(worker.state(), WorkerState::Running);
-    worker.drain();
-    // drain 通过 state watch 发送 Draining
+    worker.mark_draining();
+    // mark_draining 通过 state watch 发送 Draining
     assert_eq!(*rx.borrow(), WorkerState::Draining);
     assert_eq!(worker.state(), WorkerState::Draining);
-}
-
-#[tokio::test]
-async fn worker_schedule_task_sets_target_node() {
-    let worker = make_worker("node-A");
-    let mut task = TaskDefinition {
-        tags: Vec::new(),
-        quota: None,
-        pinned_target: false,
-        id: TaskId::from("t-1".to_string()),
-        name: "echo".to_string(),
-        payload: Vec::new(),
-        workflow_id: None,
-        target_node: None,
-        origin_node: None,
-        retry_policy: None,
-        priority: 0,
-        timeout_ms: None,
-        attempt: 0,
-        enqueued_at_ms: 0,
-        target_endpoint_addr: None,
-        origin_endpoint_addr: None,
-        lease_deadline_ms: 0,
-    };
-    let result = worker
-        .schedule_task(task.clone(), NodeId::from("node-B".to_string()))
-        .await;
-    assert!(result.is_ok());
-    // 验证 schedule_task 内部将 target_node 写入 task（MockScheduler.enqueue 接受任意 task）。
-    task.target_node = Some(NodeId::from("node-B".to_string()));
 }
 
 #[test]
@@ -253,13 +209,6 @@ async fn clear_task_tracking_removes_defer_and_reroute_state() {
     assert!(worker.reroute_counts.lock().is_empty());
 }
 
-#[tokio::test]
-async fn worker_discover_peers_returns_empty_with_mock_transport() {
-    let worker = make_worker("node-A");
-    let peers = worker.discover_peers().await.expect("discover_peers ok");
-    assert!(peers.is_empty());
-}
-
 // ───────────────────────── NetworkEventRouter 测试 ─────────────────────────
 
 use crate::runtime::events::TapEvent as BusTapEvent;
@@ -271,6 +220,7 @@ async fn router_handle_peer_connected_publishes_event() {
     let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network,
         tap: tap.clone(),
         result_feed: result_feed.clone(),
@@ -308,6 +258,7 @@ async fn router_handle_peer_disconnected_publishes_event() {
     let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network,
         tap: tap.clone(),
         result_feed: result_feed.clone(),
@@ -344,6 +295,7 @@ async fn router_handle_message_unknown_topic_is_noop() {
     let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network,
         tap: tap.clone(),
         result_feed: result_feed.clone(),
@@ -368,13 +320,16 @@ async fn router_handle_message_heartbeat_dispatches_to_failover() {
     let network: Arc<dyn Transport> = Arc::new(MockTransport::new("node-A"));
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let node_id = NodeId::from("node-A".to_string());
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         node_id.clone(),
         network.clone(),
         Arc::new(crate::runtime::actor::ActorSystem::new()),
         crate::common::ActorId::workflow(&node_id),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network,
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -388,6 +343,7 @@ async fn router_handle_message_heartbeat_dispatches_to_failover() {
     });
 
     let hb = NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: std::collections::BTreeMap::new(),
         platform: None,
@@ -428,6 +384,7 @@ async fn router_handle_task_result_returns_false_without_actor_system() {
     let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network,
         tap,
         result_feed,
@@ -462,7 +419,10 @@ async fn router_handle_task_result_returns_false_without_actor_system() {
 async fn worker_set_max_concurrent_tasks_expands_capacity() {
     let worker = make_worker("node-expand").with_max_concurrent_tasks(2);
     assert_eq!(worker.max_concurrent_tasks(), 2);
-    worker.set_max_concurrent_tasks(4);
+    assert!(
+        worker.set_max_concurrent_tasks(4),
+        "expand must report applied"
+    );
     assert_eq!(worker.max_concurrent_tasks(), 4);
     assert_eq!(worker.running_task_count(), 0);
 }
@@ -471,14 +431,17 @@ async fn worker_set_max_concurrent_tasks_expands_capacity() {
 async fn worker_set_max_concurrent_tasks_shrink_ignored() {
     let worker = make_worker("node-shrink").with_max_concurrent_tasks(8);
     assert_eq!(worker.max_concurrent_tasks(), 8);
-    worker.set_max_concurrent_tasks(2);
+    assert!(
+        !worker.set_max_concurrent_tasks(2),
+        "shrink must be reported as unsupported, not applied"
+    );
     assert_eq!(worker.max_concurrent_tasks(), 8, "shrink should be ignored");
 }
 
 #[tokio::test]
 async fn worker_cancel_task_returns_false_for_unknown_task() {
     let worker = make_worker("node-cancel");
-    assert!(!worker.cancel_task("nonexistent-task"));
+    assert!(!worker.cancel_task("nonexistent-task", 0));
 }
 
 /// 本地取消必须登记「派发前取消」注册表。
@@ -490,7 +453,7 @@ async fn worker_cancel_task_returns_false_for_unknown_task() {
 async fn worker_cancel_task_registers_pre_dispatch_cancellation() {
     let worker = make_worker("node-cancel-pending");
     assert!(
-        !worker.cancel_task("queued-task"),
+        !worker.cancel_task("queued-task", 0),
         "无运行中任务时仍返回 false（契约不变）"
     );
     assert!(
@@ -551,11 +514,13 @@ async fn worker_capacity_callback_invoked_on_notify() {
 #[tokio::test]
 async fn worker_with_failover_manager_stores_arc() {
     let network: Arc<dyn Transport> = Arc::new(MockTransport::new("node-fo"));
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         NodeId::from("node-fo".to_string()),
         network.clone(),
         Arc::new(crate::runtime::actor::ActorSystem::new()),
         crate::common::ActorId::workflow(&NodeId::from("node-fo".to_string())),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
     let worker = make_worker("node-fo").with_failover_manager(failover);
     // select_remote_target 返回 None（无 peers / 无心跳）
@@ -566,75 +531,9 @@ async fn worker_with_failover_manager_stores_arc() {
 #[tokio::test]
 async fn worker_scheduler_and_dispatcher_accessors() {
     let worker = make_worker("node-acc");
-    let _sched = worker.scheduler();
     let _sched_arc = worker.scheduler_clone();
     let _disp = worker.task_dispatcher();
     // 不 panic 即通过
-}
-
-#[tokio::test]
-async fn worker_schedule_task_with_real_scheduler() {
-    use crate::runtime::workflow::scheduler::ActorScheduler;
-    use crate::runtime::workflow::SchedulerActor;
-    let system = Arc::new(crate::runtime::actor::ActorSystem::new());
-    let actor_id = crate::common::ActorId::from("sched-test".to_string());
-    system
-        .spawn(actor_id.clone(), SchedulerActor::fifo())
-        .await
-        .unwrap();
-    let scheduler: Arc<dyn Scheduler> = Arc::new(ActorScheduler::new(actor_id, system.clone()));
-
-    let network: Arc<dyn Transport> = Arc::new(MockTransport::new("node-sched"));
-    let tap = crate::runtime::events::EventTap::new();
-    let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
-    let dispatcher = Arc::new(
-        crate::runtime::dispatcher::ProcessTaskDispatcher::new(
-            0,
-            WorkerLaunchSpec::default(),
-            1,
-            Vec::new(),
-            None,
-        )
-        .expect("ProcessTaskDispatcher init"),
-    );
-    let handle = tokio::runtime::Handle::current();
-    let worker = Worker::new(
-        NodeId::from("node-sched".to_string()),
-        network,
-        crate::runtime::workflow::runtime::WorkerChannels {
-            tap,
-            result_feed,
-            task_notify: Arc::new(tokio::sync::Notify::new()),
-        },
-        scheduler,
-        dispatcher,
-        &WorkerConfig::default(),
-        handle,
-    );
-
-    let task = TaskDefinition {
-        tags: Vec::new(),
-        quota: None,
-        pinned_target: false,
-        id: TaskId::from("t-sched".to_string()),
-        name: "test_task".to_string(),
-        payload: Vec::new(),
-        workflow_id: None,
-        target_node: None,
-        origin_node: None,
-        retry_policy: None,
-        priority: 0,
-        timeout_ms: None,
-        attempt: 0,
-        enqueued_at_ms: 0,
-        target_endpoint_addr: None,
-        origin_endpoint_addr: None,
-        lease_deadline_ms: 0,
-    };
-    worker
-        .schedule_task(task, NodeId::from("node-target".to_string()))
-        .await
-        .expect("schedule_task ok");
 }
 
 // ───────────────────────── NetworkEventRouter 扩展测试 ─────────────────────────
@@ -678,6 +577,7 @@ fn make_router(
     let (result_feed, result_rx) = crate::runtime::events::TaskResultFeed::new();
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: network.clone() as Arc<dyn Transport>,
         tap: tap.clone(),
         result_feed: result_feed.clone(),
@@ -707,6 +607,7 @@ async fn router_handle_message_cancel_broadcast_sets_cancel_flag() {
         let cancelled_tasks: Arc<parking_lot::Mutex<HashMap<String, Instant>>> =
             Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let router2 = NetworkEventRouter::new(NetworkEventRouterConfig {
+            signing_key: Vec::new(),
             network: Arc::new(MockTransport::new("node-cancel")),
             tap: crate::runtime::events::EventTap::new(),
             result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -733,63 +634,30 @@ async fn router_handle_message_cancel_broadcast_sets_cancel_flag() {
             crate::common::Topic::from(crate::common::wire::constants::TOPIC_CANCEL).to_string();
         router2.handle_message(&topic, &payload).await;
 
+        assert!(flag.is_cancelled(), "cancel flag should be set");
         assert!(
-            flag.load(std::sync::atomic::Ordering::Acquire),
-            "cancel flag should be set"
-        );
-        assert!(
-            cancelled_tasks.lock().contains_key(task_id),
-            "task should be in cancelled_tasks"
+            !cancelled_tasks.lock().contains_key(task_id),
+            "running tasks are cancelled via flag only; a pre-dispatch entry would leak the gauge"
         );
     }
     drop(_router);
 }
 
 #[tokio::test]
-async fn router_handle_message_task_dispatch_enqueues_to_scheduler() {
-    let (router, _tap, _result_rx, _network) = make_router("node-dispatch");
-
-    let task = TaskDefinition {
-        tags: Vec::new(),
-        quota: None,
-        pinned_target: false,
-        id: TaskId::from("t-dispatch".to_string()),
-        name: "dispatch_test".to_string(),
-        payload: vec![1, 2, 3],
-        workflow_id: None,
-        target_node: None,
-        origin_node: None,
-        retry_policy: None,
-        priority: 0,
-        timeout_ms: None,
-        attempt: 0,
-        enqueued_at_ms: 0,
-        target_endpoint_addr: None,
-        origin_endpoint_addr: None,
-        lease_deadline_ms: 0,
-    };
-    let envelope =
-        crate::common::WireEnvelope::wrap(crate::common::WireMessage::TaskDispatch(task.clone()))
-            .expect("wire envelope wrap");
-    let topic = crate::common::Topic::task(&NodeId::from("node-dispatch".to_string())).to_string();
-    let payload = crate::runtime::workflow::messaging::encode(&envelope).expect("encode");
-
-    // MockScheduler.enqueue 总是返回 Ok，不 panic 即通过。
-    router.handle_message(&topic, &payload).await;
-}
-
-#[tokio::test]
 async fn router_handle_message_failover_claim_dispatches_to_failover() {
     let network: Arc<dyn Transport> = Arc::new(MockTransport::new("node-failover"));
     let node_id = NodeId::from("node-failover".to_string());
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         node_id.clone(),
         network.clone(),
         Arc::new(crate::runtime::actor::ActorSystem::new()),
         crate::common::ActorId::workflow(&node_id),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network,
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -808,8 +676,13 @@ async fn router_handle_message_failover_claim_dispatches_to_failover() {
         timestamp_ms: 12345,
     };
     let envelope =
-        crate::common::WireEnvelope::wrap(crate::common::WireMessage::OrchestratorClaim(claim))
-            .expect("wire envelope wrap");
+        crate::common::WireEnvelope::wrap(crate::common::WireMessage::SignedOrchestratorClaim(
+            crate::common::SignedOrchestratorClaim {
+                claim,
+                signature: vec![],
+            },
+        ))
+        .expect("wire envelope wrap");
     let topic = crate::common::Topic::failover().to_string();
     let payload = crate::runtime::workflow::messaging::encode(&envelope).expect("encode");
 
@@ -893,7 +766,7 @@ async fn router_handle_direct_request_task_result_publishes_event() {
         })
         .await;
 
-    // handle_task_result 无 actor_system 时走 publish_remote_completion 路径。
+    // handle_task_result 无 actor_system 时走 publish_completion 路径。
     let event = tokio::time::timeout(Duration::from_millis(500), result_rx.recv())
         .await
         .expect("event published in time")
@@ -906,11 +779,13 @@ async fn router_fences_standalone_task_results_by_attempt() {
     let network = Arc::new(MockTransport::new("node-fence"));
     let tap = crate::runtime::events::EventTap::new();
     let (result_feed, mut result_rx) = crate::runtime::events::TaskResultFeed::new();
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         NodeId::from("node-fence".to_string()),
         network.clone() as Arc<dyn Transport>,
         Arc::new(crate::runtime::actor::ActorSystem::new()),
         crate::common::ActorId::workflow(&NodeId::from("node-fence".to_string())),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
     let mut task = unrouted_task();
     task.id = TaskId::from("t-fence");
@@ -918,6 +793,7 @@ async fn router_fences_standalone_task_results_by_attempt() {
     failover.record_outbound(&task, &NodeId::from("node-peer".to_string()), None);
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: network.clone() as Arc<dyn Transport>,
         tap: tap.clone(),
         result_feed: result_feed.clone(),
@@ -977,7 +853,7 @@ async fn router_fences_standalone_task_results_by_attempt() {
 async fn router_handle_message_empty_workflow_id_routes_to_result_feed() {
     let (router, _tap, mut result_rx, _network) = make_router("node-empty-wf");
 
-    // handle_task_result with empty workflow_id goes through publish_remote_completion
+    // handle_task_result with empty workflow_id goes through publish_completion
     let accepted = router
         .handle_task_result(
             WorkflowId::from("".to_string()),
@@ -1050,23 +926,15 @@ impl Scheduler for RejectingScheduler {
         Ok(())
     }
 
-    async fn dequeue(&self) -> Option<TaskDefinition> {
-        None
+    async fn try_dequeue(&self) -> crate::common::Result<Option<TaskDefinition>> {
+        Ok(None)
     }
 
-    async fn try_dequeue(&self) -> Option<TaskDefinition> {
-        None
-    }
-
-    async fn dequeue_batch(&self, _limit: usize) -> Vec<TaskDefinition> {
-        Vec::new()
+    async fn dequeue_batch(&self, _limit: usize) -> crate::common::Result<Vec<TaskDefinition>> {
+        Ok(Vec::new())
     }
 
     fn close(&self) {}
-
-    fn is_closed(&self) -> bool {
-        true
-    }
 
     async fn remove_workflow_tasks(&self, _workflow_id: &crate::common::WorkflowId) -> usize {
         0
@@ -1080,6 +948,7 @@ async fn router_handle_direct_request_dispatch_task_ack_rejected() {
     let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
     let scheduler: Arc<dyn Scheduler> = Arc::new(RejectingScheduler);
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network: network.clone(),
         tap,
         result_feed,
@@ -1123,6 +992,7 @@ async fn router_handle_message_heads_exchange_dispatches_to_dag_gossip_actor() {
         .unwrap();
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
+        signing_key: Vec::new(),
         network,
         tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
@@ -1403,16 +1273,8 @@ fn make_worker_with_transport(node_id: &str, transport: Arc<dyn Transport>) -> W
     let scheduler: Arc<dyn Scheduler> = Arc::new(MockScheduler::new());
     let tap = crate::runtime::events::EventTap::new();
     let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
-    let dispatcher = Arc::new(
-        crate::runtime::dispatcher::ProcessTaskDispatcher::new(
-            0,
-            WorkerLaunchSpec::default(),
-            1,
-            Vec::new(),
-            None,
-        )
-        .expect("ProcessTaskDispatcher init"),
-    );
+    let dispatcher =
+        Arc::new(crate::runtime::dispatcher::ProcessTaskDispatcher::without_workers(Vec::new()));
     let handle = tokio::runtime::Handle::current();
     Worker::new(
         NodeId::from(node_id.to_string()),
@@ -1425,6 +1287,7 @@ fn make_worker_with_transport(node_id: &str, transport: Arc<dyn Transport>) -> W
         scheduler,
         dispatcher,
         &WorkerConfig::default(),
+        Vec::new(),
         handle,
     )
 }
@@ -1467,11 +1330,13 @@ async fn select_remote_target_without_failover_returns_none() {
 async fn select_remote_target_filters_unavailable_peers() {
     let transport = Arc::new(ConfigurableMockTransport::new("node-A"));
     let network: Arc<dyn Transport> = transport.clone();
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         NodeId::from("node-A".to_string()),
         network,
         Arc::new(crate::runtime::actor::ActorSystem::new()),
         crate::common::ActorId::workflow(&NodeId::from("node-A".to_string())),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
     let worker = make_worker_with_transport("node-A", transport)
         .with_max_concurrent_tasks(4)
@@ -1479,6 +1344,7 @@ async fn select_remote_target_filters_unavailable_peers() {
 
     // 注册一个 available_slots=0 的 peer
     let hb = NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: std::collections::BTreeMap::new(),
         platform: None,
@@ -1504,11 +1370,13 @@ async fn select_remote_target_filters_unavailable_peers() {
 async fn select_remote_target_returns_peer_with_more_available_slots() {
     let transport = Arc::new(ConfigurableMockTransport::new("node-A"));
     let network: Arc<dyn Transport> = transport.clone();
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         NodeId::from("node-A".to_string()),
         network,
         Arc::new(crate::runtime::actor::ActorSystem::new()),
         crate::common::ActorId::workflow(&NodeId::from("node-A".to_string())),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
     let worker = make_worker_with_transport("node-A", transport)
         .with_max_concurrent_tasks(4)
@@ -1516,6 +1384,7 @@ async fn select_remote_target_returns_peer_with_more_available_slots() {
 
     // 本地有 4 个可用槽位，peer 有 8 个，应被选中
     let hb = NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: std::collections::BTreeMap::new(),
         platform: None,
@@ -1566,6 +1435,7 @@ async fn select_remote_target_skips_stale_heartbeat() {
         .with_failover_manager(failover.clone());
 
     let hb = NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: std::collections::BTreeMap::new(),
         platform: None,
@@ -1594,11 +1464,13 @@ async fn select_remote_target_skips_stale_heartbeat() {
 async fn select_remote_target_peer_not_better_than_local_returns_none() {
     let transport = Arc::new(ConfigurableMockTransport::new("node-A"));
     let network: Arc<dyn Transport> = transport.clone();
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         NodeId::from("node-A".to_string()),
         network,
         Arc::new(crate::runtime::actor::ActorSystem::new()),
         crate::common::ActorId::workflow(&NodeId::from("node-A".to_string())),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
     // 本地 4 个槽位，peer 也 4 个，不应被选中
     let worker = make_worker_with_transport("node-A", transport)
@@ -1606,6 +1478,7 @@ async fn select_remote_target_peer_not_better_than_local_returns_none() {
         .with_failover_manager(failover.clone());
 
     let hb = NodeHeartbeat {
+        inventory_version: 1,
         signature: None,
         labels: std::collections::BTreeMap::new(),
         platform: None,
@@ -1803,6 +1676,7 @@ async fn publish_task_completion_local_completed_publishes_event() {
         &*Arc::new(ConfigurableMockTransport::new("node-A")),
         &result_feed,
         &tx,
+        &[],
     )
     .await;
 
@@ -1838,6 +1712,7 @@ async fn publish_task_completion_remote_ack_accepted_succeeds() {
         &*transport,
         &result_feed,
         &tx,
+        &[],
     )
     .await;
 
@@ -1871,6 +1746,7 @@ async fn publish_task_completion_remote_ack_rejected_enqueues_retry() {
         &*transport,
         &result_feed,
         &tx,
+        &[],
     )
     .await;
 
@@ -1903,6 +1779,7 @@ async fn publish_task_completion_remote_unexpected_response_enqueues_retry() {
         &*transport,
         &result_feed,
         &tx,
+        &[],
     )
     .await;
 
@@ -1939,6 +1816,7 @@ async fn publish_task_completion_remote_network_error_enqueues_retry() {
         &*transport,
         &result_feed,
         &tx,
+        &[],
     )
     .await;
 
@@ -1974,8 +1852,15 @@ async fn publish_task_completion_remote_waits_for_queue_capacity() {
         target_node: Some(NodeId::from("node-A".to_string())),
     };
 
-    let publish =
-        publish_task_completion(completion, &task, &node_id, &*transport, &result_feed, &tx);
+    let publish = publish_task_completion(
+        completion,
+        &task,
+        &node_id,
+        &*transport,
+        &result_feed,
+        &tx,
+        &[],
+    );
     tokio::pin!(publish);
 
     assert!(
@@ -2252,98 +2137,6 @@ async fn workspace_crash_failover_config_defaults() {
     assert_eq!(cfg.crash_failover_max_attempts, 3);
     assert_eq!(worker.crash_failover_max_attempts, 3);
 }
-
-// ───────────────────────── wait_for_task ─────────────────────────
-
-struct SequenceScheduler {
-    tasks: parking_lot::Mutex<Vec<Option<TaskDefinition>>>,
-}
-
-impl SequenceScheduler {
-    fn new(tasks: Vec<Option<TaskDefinition>>) -> Self {
-        Self {
-            tasks: parking_lot::Mutex::new(tasks),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Scheduler for SequenceScheduler {
-    async fn enqueue(&self, _task: TaskDefinition) -> crate::common::Result<()> {
-        Ok(())
-    }
-
-    async fn enqueue_batch(&self, _tasks: Vec<TaskDefinition>) -> crate::common::Result<()> {
-        Ok(())
-    }
-
-    async fn dequeue(&self) -> Option<TaskDefinition> {
-        None
-    }
-
-    async fn try_dequeue(&self) -> Option<TaskDefinition> {
-        self.tasks.lock().pop().flatten()
-    }
-
-    async fn dequeue_batch(&self, _limit: usize) -> Vec<TaskDefinition> {
-        Vec::new()
-    }
-
-    fn close(&self) {}
-
-    fn is_closed(&self) -> bool {
-        false
-    }
-
-    async fn remove_workflow_tasks(&self, _workflow_id: &crate::common::WorkflowId) -> usize {
-        0
-    }
-}
-
-#[tokio::test]
-async fn wait_for_task_returns_task_immediately_when_available() {
-    let task = make_task_for_completion("t-wait", "wait_task");
-    let scheduler: Arc<dyn Scheduler> = Arc::new(SequenceScheduler::new(vec![Some(task.clone())]));
-    let notify = Arc::new(tokio::sync::Notify::new());
-
-    let result = tokio::time::timeout(
-        Duration::from_millis(100),
-        wait_for_task(&scheduler, None, &notify),
-    )
-    .await
-    .expect("should return quickly");
-
-    assert_eq!(result.id.as_str(), "t-wait");
-}
-
-#[tokio::test]
-async fn wait_for_task_wakes_on_notify_after_empty_dequeue() {
-    let task = make_task_for_completion("t-wait-event", "wait_event_task");
-    let scheduler: Arc<dyn Scheduler> =
-        Arc::new(SequenceScheduler::new(vec![None, None, Some(task.clone())]));
-    let notify = Arc::new(tokio::sync::Notify::new());
-
-    // 模拟 SchedulerActor 触发 notify_task_enqueued 唤醒 wait_for_task
-    let notify_clone = Arc::clone(&notify);
-    tokio::spawn(async move {
-        // 第一次 notify：唤醒后 try_dequeue 返回 None
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        notify_clone.notify_waiters();
-        // 第二次 notify：唤醒后 try_dequeue 返回 Some(task)
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        notify_clone.notify_waiters();
-    });
-
-    let result = tokio::time::timeout(
-        Duration::from_millis(500),
-        wait_for_task(&scheduler, None, &notify),
-    )
-    .await
-    .expect("should return within timeout");
-
-    assert_eq!(result.id.as_str(), "t-wait-event");
-}
-
 // ───────────────────────── Worker background loops ─────────────────────────
 
 #[tokio::test]
@@ -2391,15 +2184,11 @@ impl Scheduler for RecordingScheduler {
         Ok(())
     }
 
-    async fn dequeue(&self) -> Option<TaskDefinition> {
-        self.queue.lock().pop_front()
+    async fn try_dequeue(&self) -> crate::common::Result<Option<TaskDefinition>> {
+        Ok(self.queue.lock().pop_front())
     }
 
-    async fn try_dequeue(&self) -> Option<TaskDefinition> {
-        self.queue.lock().pop_front()
-    }
-
-    async fn dequeue_batch(&self, limit: usize) -> Vec<TaskDefinition> {
+    async fn dequeue_batch(&self, limit: usize) -> crate::common::Result<Vec<TaskDefinition>> {
         let mut out = Vec::new();
         let mut q = self.queue.lock();
         for _ in 0..limit {
@@ -2408,7 +2197,7 @@ impl Scheduler for RecordingScheduler {
                 None => break,
             }
         }
-        out
+        Ok(out)
     }
 
     async fn remove_workflow_tasks(&self, _workflow_id: &crate::common::WorkflowId) -> usize {
@@ -2423,7 +2212,7 @@ struct CrashDispatcher;
 impl crate::runtime::dispatcher::TaskDispatcher for CrashDispatcher {
     async fn dispatch(
         &self,
-        _name: &str,
+        _task_id: &str,
         _payload: Vec<u8>,
         _cancel_flag: crate::runtime::dispatcher::CancelFlag,
         _timeout: Duration,
@@ -2455,6 +2244,7 @@ async fn worker_crash_reenqueues_task_for_failover() {
         scheduler_trait,
         dispatcher,
         &WorkerConfig::default(),
+        Vec::new(),
         handle,
     );
 
@@ -2478,7 +2268,12 @@ async fn worker_crash_reenqueues_task_for_failover() {
         lease_deadline_ms: 0,
     });
 
-    let pending_tx = worker.start_pending_result_loop();
+    let pending_tx = start_pending_result_loop(
+        worker.network.clone(),
+        worker.cancel_rx.clone(),
+        worker.result_retry_base_delay,
+        worker.pending_result_channel_capacity,
+    );
     let notify = Arc::new(tokio::sync::Notify::new());
     let loop_fut = worker.run_task_execution_loop(&pending_tx, &notify);
     tokio::pin!(loop_fut);
@@ -2525,11 +2320,16 @@ async fn worker_crash_reenqueues_task_for_failover() {
 #[tokio::test]
 async fn run_task_execution_loop_enters_drain_and_stops() {
     let worker = make_worker("node-run-loop");
-    let pending_tx = worker.start_pending_result_loop();
+    let pending_tx = start_pending_result_loop(
+        worker.network.clone(),
+        worker.cancel_rx.clone(),
+        worker.result_retry_base_delay,
+        worker.pending_result_channel_capacity,
+    );
 
     let handle = tokio::spawn(async move {
-        // 先 drain 再进入 loop，loop 开头检测到 Draining 会直接退出。
-        worker.drain();
+        // 先置 Draining 再进入 loop，loop 开头检测到 Draining 会直接退出。
+        worker.mark_draining();
         let notify = worker.task_notify.clone();
         worker
             .run_task_execution_loop(&pending_tx, &notify)
@@ -2546,7 +2346,12 @@ async fn run_task_execution_loop_enters_drain_and_stops() {
 #[tokio::test]
 async fn run_task_execution_loop_cancel_signal_triggers_drain() {
     let worker = make_worker("node-cancel-loop");
-    let pending_tx = worker.start_pending_result_loop();
+    let pending_tx = start_pending_result_loop(
+        worker.network.clone(),
+        worker.cancel_rx.clone(),
+        worker.result_retry_base_delay,
+        worker.pending_result_channel_capacity,
+    );
 
     let handle = tokio::spawn(async move {
         // 让 loop 先运行一小段时间，然后 cancel。
@@ -2698,6 +2503,7 @@ async fn publish_drained_task_cancellation_publishes_local_cancelled_event() {
             network: network.as_ref(),
             result_feed: &result_feed,
             pending_results: &pending_tx,
+            signing_key: &[],
         },
     )
     .await;
@@ -2750,6 +2556,7 @@ async fn publish_drained_task_cancellation_enqueues_remote_result_for_origin() {
             network: network.as_ref(),
             result_feed: &result_feed,
             pending_results: &pending_tx,
+            signing_key: &[],
         },
     )
     .await;
@@ -2810,6 +2617,9 @@ fn reenqueue_ctx(
         result_feed: result_feed.clone(),
         pending_results: pending_tx,
         state,
+        defer_starts: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        reroute_counts: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        signing_key: Vec::new(),
     }
 }
 
@@ -2836,6 +2646,15 @@ async fn reenqueue_publishes_failed_after_scheduler_keeps_rejecting() {
     let (result_feed, mut result_rx) = crate::runtime::events::TaskResultFeed::new();
     let (_state_tx, state_rx) = tokio::sync::watch::channel(WorkerState::Running);
     let ctx = reenqueue_ctx(&result_feed, state_rx);
+    // 终态发布必须清理饥饿/弹跳跟踪表：detached 重入队路径补发终态时
+    // 任务已离开调度循环，遗留条目既泄漏内存，也会在 task_id 复用时把
+    // 新任务误判为早已 starvation。
+    ctx.defer_starts
+        .lock()
+        .insert("t-requeue-fail".to_string(), std::time::Instant::now());
+    ctx.reroute_counts
+        .lock()
+        .insert("t-requeue-fail".to_string(), 2);
     let scheduler: Arc<dyn Scheduler> = Arc::new(RejectingScheduler);
     let mut task = unrouted_task();
     task.id = TaskId::from("t-requeue-fail".to_string());
@@ -2847,6 +2666,14 @@ async fn reenqueue_publishes_failed_after_scheduler_keeps_rejecting() {
         .expect("failure must be published after retries")
         .expect("event present");
     assert!(matches!(event, TaskLifecycleEvent::TaskFailed(_)));
+    assert!(
+        ctx.defer_starts.lock().is_empty(),
+        "terminal publish must clear the defer-start tracking entry"
+    );
+    assert!(
+        ctx.reroute_counts.lock().is_empty(),
+        "terminal publish must clear the reroute tracking entry"
+    );
 }
 
 /// 工作流已让位给对端时，已出队（`inflight`）的任务不得派发。
@@ -2867,7 +2694,7 @@ async fn dispatch_gate_drops_task_when_workflow_lease_held_by_peer() {
     impl crate::runtime::dispatcher::TaskDispatcher for CountingDispatcher {
         async fn dispatch(
             &self,
-            _name: &str,
+            _task_id: &str,
             _payload: Vec<u8>,
             _cancel_flag: crate::runtime::dispatcher::CancelFlag,
             _timeout: Duration,
@@ -2889,11 +2716,13 @@ async fn dispatch_gate_drops_task_when_workflow_lease_held_by_peer() {
         });
     let handle = tokio::runtime::Handle::current();
 
-    let failover = Arc::new(crate::runtime::workflow::FailoverManager::new(
+    let failover = Arc::new(crate::runtime::workflow::FailoverManager::with_config(
         NodeId::from("node-A".to_string()),
         network.clone(),
         Arc::new(crate::runtime::actor::ActorSystem::new()),
         crate::common::ActorId::workflow(&NodeId::from("node-A".to_string())),
+        crate::common::FailoverConfig::default(),
+        None,
     ));
 
     let worker = Worker::new(
@@ -2907,6 +2736,7 @@ async fn dispatch_gate_drops_task_when_workflow_lease_held_by_peer() {
         scheduler_trait,
         dispatcher,
         &WorkerConfig::default(),
+        Vec::new(),
         handle,
     )
     .with_failover_manager(failover.clone());
@@ -2942,7 +2772,12 @@ async fn dispatch_gate_drops_task_when_workflow_lease_held_by_peer() {
         lease_deadline_ms: 0,
     });
 
-    let pending_tx = worker.start_pending_result_loop();
+    let pending_tx = start_pending_result_loop(
+        worker.network.clone(),
+        worker.cancel_rx.clone(),
+        worker.result_retry_base_delay,
+        worker.pending_result_channel_capacity,
+    );
     let notify = Arc::new(tokio::sync::Notify::new());
     let loop_fut = worker.run_task_execution_loop(&pending_tx, &notify);
     tokio::pin!(loop_fut);

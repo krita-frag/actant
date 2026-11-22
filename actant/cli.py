@@ -24,13 +24,11 @@ from typing import Any
 import actant
 from actant.actant import _ensure_identity, _identity_peer_id, metrics_text
 from actant.capabilities import BUILTIN_CAPABILITIES, TaskEvent
+from actant.driver import EventLoopDriver, shutdown_driver
 from actant.workflow import FLOW_REGISTRY
 
 _logger = logging.getLogger("actant.cli")
 
-# flow host 后台线程重新扫描未完成工作流的间隔；与 ``flow._HOST_IDLE_POLL_INTERVAL_S``
-# 同量级，避免空转扫描成为 CPU 热点。
-_FLOW_HOST_POLL_INTERVAL_S = 0.5
 
 
 class _MetricsHandler(http.server.BaseHTTPRequestHandler):
@@ -205,7 +203,12 @@ def cmd_metrics(args: argparse.Namespace) -> int:
     # start() 会一并拉起 Worker 守护循环；本命令不注册 flow、不投递任务，
     # 循环保持空转即可，进程随后由 stop_event 控制退出。
 
-    server, actual_port = _start_metrics_server(args.port)
+    try:
+        server, actual_port = _start_metrics_server(args.port)
+    except OSError:
+        # bind 失败时 rt 已 start（worker 循环/LMDB 已就绪）——不收尾会泄漏。
+        rt.stop()
+        raise
     print(
         f"actant metrics exporter listening on http://0.0.0.0:{actual_port}/metrics",
         file=sys.stderr,
@@ -222,29 +225,33 @@ def cmd_metrics(args: argparse.Namespace) -> int:
 
     stop_event.wait()
     print("shutting down...", file=sys.stderr)
-    server.shutdown()
-    server.server_close()
-    rt.stop()
+    try:
+        rt.stop()
+    finally:
+        server.shutdown()
+        server.server_close()
     print("stopped", file=sys.stderr)
     return 0
 
 
 def _start_flow_host(rt: actant.Runtime, stop_event: threading.Event) -> threading.Thread:
-    """在后台线程持续驱动未完成 flow，直到 ``stop_event`` 置位。
+    """在后台线程进入常驻 host 服务（``host_flows(once=False)``）。
 
-    ``host_flows(once=True)`` 只扫描一轮；这里以固定间隔重复调用，构成常驻
-    host 服务。单轮异常记录日志后退出线程，不静默重试——否则故障会被
-    总线级别的日志噪声掩盖。
+    轮询节奏、单轮失败续轮与停止判据由 ``host_flows`` 内部统一管理
+    （``stop_check``）。驱动实例在此创建并复用；host loop 退出后在同一线程
+    收尾驱动，不在途任务不残留。
     """
+    driver = EventLoopDriver()
 
     def _loop() -> None:
-        while not stop_event.is_set():
+        try:
+            rt.host_flows(once=False, driver=driver, stop_check=stop_event.is_set)
+        finally:
             try:
-                rt.host_flows(once=True)
+                shutdown_driver(driver)
             except Exception:
-                _logger.exception("flow host loop failed; stopping")
-                return
-            stop_event.wait(_FLOW_HOST_POLL_INTERVAL_S)
+                _logger.warning("flow host driver shutdown failed", exc_info=True)
+            _logger.info("flow host stopped")
 
     thread = threading.Thread(target=_loop, name="actant-flow-host", daemon=True)
     thread.start()
@@ -300,8 +307,17 @@ def cmd_worker(args: argparse.Namespace) -> int:
     # 可选：启动 Prometheus HTTP exporter（CLI 自有托管，见 _start_metrics_server）。
     metrics_server: http.server.ThreadingHTTPServer | None = None
     metrics_port = None
-    if args.metrics_port:
-        metrics_server, metrics_port = _start_metrics_server(args.metrics_port)
+    # `--metrics-port 0` 合法（OS 分配端口），必须用 is None 判定而非真值。
+    if args.metrics_port is not None:
+        try:
+            metrics_server, metrics_port = _start_metrics_server(args.metrics_port)
+        except OSError:
+            # bind 失败收尾：runtime 与 flow host 一并停止后再上抛。
+            if flow_host is not None:
+                stop_event.set()
+                flow_host.join(timeout=5.0)
+            rt.stop()
+            raise
 
     node_id = rt.node_id
     print(f"actant worker started: node_id={node_id}", file=sys.stderr)
@@ -347,10 +363,14 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 "flow host thread did not stop within 5s; "
                 "an in-flight flow replay will be aborted by shutdown"
             )
-    rt.stop()
-    if metrics_server is not None:
-        metrics_server.shutdown()
-        metrics_server.server_close()
+    try:
+        rt.stop()
+    finally:
+        # stop 失败（shutdown 错误上抛）时 metrics server 仍须关闭，退出码
+        # 由调用方的异常处理决定；跳过关闭会残留监听 socket。
+        if metrics_server is not None:
+            metrics_server.shutdown()
+            metrics_server.server_close()
     print("worker stopped", file=sys.stderr)
     return 0
 
@@ -370,8 +390,6 @@ def cmd_status(args: argparse.Namespace) -> int:
     data_dir = getattr(args, "data_dir", None)
     if data_dir:
         print(f"data_dir: {data_dir}")
-        import os
-
         meta_path = os.path.join(data_dir, "node_meta.json")
         if os.path.exists(meta_path):
             try:
@@ -490,7 +508,10 @@ def _add_worker_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "P2P payload 签名密钥（也可用 ACTANT_PAYLOAD_KEY 环境变量）；"
-            "集群内所有节点必须一致，未提供则禁用签名"
+            "集群内所有节点必须一致，未提供则禁用签名。注意：CLI 是通用工具"
+            "定位，只设置密钥本身，不强制 Runtime.production() 的生产安全"
+            "硬约束（非空 allowed_peer_ids 白名单、强制心跳记录签名）——"
+            "生产部署请用 Runtime.production()"
         ),
     )
     p.add_argument(
@@ -514,7 +535,7 @@ def _add_worker_args(p: argparse.ArgumentParser) -> None:
         default=None,
         choices=["none", "local", "dns"],
         help=(
-            "节点发现 preset（默认 local）。纯内网/离线用 none；"
+            "节点发现 preset（默认 none；显式 --data-dir 时为 local）。纯内网/离线用 none；"
             "也可用 ACTANT_DISCOVERY 环境变量覆盖"
         ),
     )

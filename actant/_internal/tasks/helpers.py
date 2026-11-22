@@ -7,10 +7,7 @@
 from __future__ import annotations
 
 import asyncio
-import functools
-import inspect
 import logging
-import pickle
 import struct
 import threading
 import time
@@ -19,8 +16,15 @@ from typing import Any, Literal, cast
 
 import cloudpickle
 
+from actant._internal.async_dispatch import cancel_pending_loop_tasks, is_async_fn
 from actant._internal.tasks.context import get_task_context
-from actant.exceptions import ActantError, SerializationError, TaskCancelledError
+from actant.capabilities import TASK_LIFECYCLE, TaskEvent
+from actant.exceptions import (
+    ActantError,
+    PayloadTooLargeError,
+    SerializationError,
+    TaskCancelledError,
+)
 
 CallbackErrorPolicy = Literal["log", "raise", "collect"]
 
@@ -47,9 +51,69 @@ _DEFAULT_EVENT_FLUSH_INTERVAL_MS = 25
 # v2：控制元数据内联为紧凑二进制头部，载荷仅序列化 (func, args, kwargs)。
 _PAYLOAD_VERSION = 0x02
 
+#: v2 头部固定前缀（小端）：version u8 + retries u32 + retry_delay_ms u32 +
+#: task_id_len u16。worker 侧解析与 `_peek_task_id` 共用同一结构，避免偏移漂移。
+V2_HEADER_STRUCT = struct.Struct("<BIIH")
+V2_TASK_ID_LEN_OFFSET = V2_HEADER_STRUCT.size - 2
+V2_TASK_ID_OFFSET = V2_HEADER_STRUCT.size
+
 # worker 帧协议上限。超限只可能是长度字段被腐蚀或载荷失控膨胀；
 # 提交侧与 worker 读帧侧共用此上限。单点定义，worker.py 从这里导入。
 MAX_FRAME_BYTES = 256 * 1024 * 1024
+
+#: 结果帧标志位（worker → 父进程）。帧布局为 ``[1B 成功标志][cloudpickle(payload)]``。
+#:
+#: 成功标志独立于序列化载荷，使父进程能**不反序列化结果对象**就判定成败：
+#: 大结果（> ``REF_INLINE_THRESHOLD``）只需把原始字节落 blob 并保留 Ref，不应
+#: 为分类先在父进程物化一份完整对象（32MB 结果约 4ms + 32MB 额外堆）。
+RESULT_FLAG_SUCCESS = b"\x01"
+RESULT_FLAG_FAILURE = b"\x00"
+
+#: 结果引用帧标志位：``[1B 引用标志][BlobRef wire bytes]``。
+#:
+#: 控制面（actor 消息 / journal / wire）只承载引用，不承载大结果正文——大结果
+#: 落本节点 blob store，结果位放引用帧；消费侧按需 ``ValueStore`` 拉取后还原为
+#: 原始的 ``[1B 成功标志][payload]`` 帧。Rust 结算路径（远端执行节点回传）与
+#: Python 本地结算共用同一字节格式（见 ``runtime/workflow/runtime/completion.rs``
+#: 的 ``RESULT_REF_FLAG``）。
+RESULT_FLAG_REF = b"\x02"
+
+
+def _is_result_ref(frame: bytes) -> bool:
+    """帧是否为结果引用帧（``[1B 引用标志][BlobRef]``）。"""
+    return frame[0:1] == RESULT_FLAG_REF
+
+
+def _make_result_ref(ref_bytes: bytes) -> bytes:
+    """把 ``BlobRef`` wire 编码包装为结果引用帧。"""
+    return RESULT_FLAG_REF + ref_bytes
+
+
+def _decode_result_value(frame: bytes) -> Any:
+    """解码成功结果帧中的返回值（跳过 1 字节标志）。"""
+    if not frame:
+        raise ValueError("empty result frame")
+    if frame[0:1] != RESULT_FLAG_SUCCESS:
+        raise ValueError(f"result frame is not a success frame (flag={frame[0:1]!r})")
+    return cloudpickle.loads(frame[1:])
+
+
+#: 独立任务重试的退避参数，与 Rust ``RetryPolicy::default()`` 保持一致。
+#: flow 节点走 orchestrator 的 RetryPolicy；这里让 worker 内重试使用同一曲线，
+#: 避免同一 ``@task(retries=..., retry_delay_ms=...)`` 在 flow 内外行为不同。
+RETRY_BACKOFF_MULTIPLIER = 2.0
+RETRY_MAX_DELAY_MS = 60_000
+
+
+def _retry_delay_ms(base_ms: int, retry_index: int) -> int:
+    """第 ``retry_index`` 次重试的延迟（与 Rust ``retry_delay_ms`` 同公式）。"""
+    if base_ms <= 0:
+        return 0
+    # 指数上限防止 2.0 ** 超大 retry_index 变成 inf 后 int() 抛 OverflowError；
+    # Rust 侧用 `as u64` 的饱和转换，这里用等价的提前钳制。
+    factor = max(1.0, RETRY_BACKOFF_MULTIPLIER) ** min(retry_index, 62)
+    delay = int(base_ms * factor)
+    return min(delay, RETRY_MAX_DELAY_MS) if RETRY_MAX_DELAY_MS > 0 else delay
 
 
 class _EventBatcher:
@@ -84,11 +148,18 @@ class _EventBatcher:
         # (kind, task_id, workflow_id, kwargs) 四元组列表。
         self._buffer: list[tuple[str, str, str, dict[str, Any]]] = []
         self._lock = threading.Lock()
+        # 串行化「取批 + 派发」：只保护 buffer 的 `_lock` 覆盖不到派发，
+        # 两个 flush 并发时后取走的批次可能先 emit，订阅者看到的事件顺序
+        # 与入队顺序相反。用 RLock 而非 Lock：渲染器里若回调本对象
+        # （例如 handler 里又提交任务触发 flush），同线程重入不会死锁。
+        self._flush_lock = threading.RLock()
         self._closed = False
         # 后台 flush 线程：周期性触发 flush，避免低吞吐场景下事件滞留。
         # 仅在 flush_interval > 0 时启动；interval=0 表示仅按 threshold flush。
         self._flush_thread: threading.Thread | None = None
-        self._wakeup = threading.Event()
+        # 后台线程的"有活干 / 该退出"信号：add() 达到阈值与 close() 都置位，
+        # 线程醒来后先清位、再判断是否已关闭，避免信号残留导致忙等。
+        self._flush_request = threading.Event()
         if self._flush_interval > 0:
             self._flush_thread = threading.Thread(
                 target=self._flush_loop,
@@ -98,11 +169,12 @@ class _EventBatcher:
             self._flush_thread.start()
 
     def _flush_loop(self) -> None:
-        """后台线程：按 flush_interval 周期触发 flush。"""
-        while not self._closed:
-            # 用 wait 而非 sleep，使 close() 能立即唤醒退出。
-            # 被 set() 唤醒且 _closed=True 时退出循环（close 信号）。
-            if self._wakeup.wait(timeout=self._flush_interval) and self._closed:
+        """后台线程：周期到期或收到阈值 flush 请求时派发缓冲。"""
+        while True:
+            # 用 wait 而非 sleep：阈值 flush 请求与 close() 都能立即唤醒。
+            self._flush_request.wait(timeout=self._flush_interval)
+            self._flush_request.clear()
+            if self._closed:
                 return
             try:
                 self.flush()
@@ -119,7 +191,11 @@ class _EventBatcher:
         workflow_id: str,
         **kwargs: Any,
     ) -> None:
-        """添加一个事件到 buffer。若 buffer 达到 threshold，立即 flush。"""
+        """添加一个事件到 buffer；达到 threshold 时请求后台线程 flush。
+
+        有后台线程时只置位信号，不把 N 个订阅者回调搬到提交路径上；没有后台
+        线程（``flush_interval_ms=0``）时退回同步 flush，否则事件永远不会派发。
+        """
         do_flush = False
         with self._lock:
             if self._closed:
@@ -127,24 +203,33 @@ class _EventBatcher:
             self._buffer.append((kind, task_id, workflow_id, kwargs))
             if len(self._buffer) >= self._flush_threshold:
                 do_flush = True
-        if do_flush:
-            # 在锁外 flush，避免 flush 持有锁时间过长阻塞 add。
-            try:
-                self.flush()
-            except Exception:
-                _logger.debug(
-                    "EventBatcher: threshold flush raised",
-                    exc_info=True,
-                )
+        if not do_flush:
+            return
+        if self._flush_thread is not None:
+            self._flush_request.set()
+            return
+        try:
+            self.flush()
+        except Exception:
+            _logger.debug(
+                "EventBatcher: threshold flush raised",
+                exc_info=True,
+            )
 
     def flush(self) -> None:
-        """立即派发 buffer 中所有事件。"""
+        """立即派发 buffer 中所有事件（跨线程保持入队顺序）。"""
+        with self._flush_lock:
+            self._drain_and_render()
+
+    def _drain_and_render(self) -> None:
+        """取走当前批次并逐条派发。调用方必须持有 ``_flush_lock``。"""
         with self._lock:
             if not self._buffer:
                 return
             events = list(self._buffer)
             self._buffer.clear()
-        # 在锁外派发，避免 emit 失败导致 buffer 锁死。
+        # 在 `_lock` 外派发，避免 emit 期间阻塞 add()；`_flush_lock` 仍由
+        # 调用方持有，使两个并发 flush 不会交错派发。
         # 渲染器负责在正确的运行时上下文中 emit（本方法可能在后台线程执行，
         # 线程局部没有 Runtime）。
         for kind, task_id, workflow_id, kwargs in events:
@@ -177,7 +262,7 @@ class _EventBatcher:
                 return
             self._closed = True
         # 唤醒 flush 线程使其看到 _closed=True 并退出。
-        self._wakeup.set()
+        self._flush_request.set()
         # 显式 join：带超时防止 flush 线程卡死导致调用方永久阻塞。
         # 超时后放弃 join——daemon 线程会在主进程退出时由 OS 回收。
         if self._flush_thread is not None and self._flush_thread.is_alive():
@@ -190,7 +275,21 @@ class _EventBatcher:
                 )
             self._flush_thread = None
         # 派发剩余事件（包括 flush 线程未处理完的）。
-        self.flush()
+        #
+        # 抢锁带超时：`_flush_lock` 可能仍被那个卡在 emit 上的 flush 线程持有，
+        # 无界等待会让 close() 挂死——正是本方法前面放弃 join 要避免的情形。
+        # 抢不到就跳过收尾派发，残余事件随进程退出丢失（与「渲染器卡死」同一
+        # 降级口径）。
+        if self._flush_lock.acquire(timeout=_EVENT_BATCHER_CLOSE_JOIN_TIMEOUT):
+            try:
+                self._drain_and_render()
+            finally:
+                self._flush_lock.release()
+        else:
+            _logger.warning(
+                "EventBatcher: flush lock still held by a stuck flush; "
+                "skipping final flush"
+            )
 
 
 # 进程级复用的 asyncio 事件循环：worker 子进程主线程首个 async 任务懒创建，
@@ -206,60 +305,13 @@ def _get_worker_reuse_loop() -> asyncio.AbstractEventLoop:
     return _worker_reuse_loop
 
 
-def _cancel_pending_loop_tasks(loop: asyncio.AbstractEventLoop) -> None:
-    """取消 loop 中遗留的 pending 任务并等待其结束，供下次复用前清理。
+def _run_coro(coro: Any) -> Any:
+    """在 worker 子进程主线程执行 coroutine，返回结果或向上抛出异常。
 
-    复用 loop 前必须取消宿主 ``run_until_complete`` 未能 await 的后台任务，
-    否则它们会残留到下一次执行，造成 "Task was destroyed but it is pending"
-    告警或意外的并发。
-    """
-    try:
-        pending = asyncio.all_tasks(loop)
-        for task in pending:
-            task.cancel()
-        if pending:
-            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-    except Exception:
-        # 清理失败不应向任务执行路径传播（coro 本身的结果/异常优先），但不可静默。
-        _logger.debug(
-            "_cancel_pending_loop_tasks: cleanup raised",
-            exc_info=True,
-        )
-
-
-def _is_coroutine_function(func: Any) -> bool:
-    """检测 ``func`` 是否为 ``async def`` 函数。
-
-    使用 ``asyncio.iscoroutinefunction``，覆盖原生 coroutine 与
-    ``functools.partial`` 包裹的 coroutine（后者需手动 unwrap）。
-    """
-
-    # asyncio.iscoroutinefunction 检测原生 async def
-    if asyncio.iscoroutinefunction(func):
-        return True
-    # unwrap functools.partial / decorate 包装层
-    unwrapped = inspect.unwrap(func) if hasattr(func, "__wrapped__") else func
-    if unwrapped is not func and asyncio.iscoroutinefunction(unwrapped):
-        return True
-    # functools.partial 包装的 coroutine function
-    if isinstance(func, functools.partial):
-        return asyncio.iscoroutinefunction(func.func)
-    return False
-
-
-def _run_coroutine_on_worker_thread(coro: Any) -> Any:
-    """在 worker 子进程主线程上同步执行 coroutine，返回结果或抛出异常。
-
-    worker 子进程是纯 Python 解释器，主线程无运行中的 asyncio event loop，
-    因此可创建临时 loop 并 ``run_until_complete``。
-
-    **性能：** 标准路径复用一条懒创建的进程级 loop（``_get_worker_reuse_loop``），
-    避免每个 async 任务都 ``new_event_loop`` + 清理 + ``close`` 的重复开销；
-    每次执行后由 ``_cancel_pending_loop_tasks`` 取消宿主 task 遗留的后台任务，
-    保证下次复用前 loop 干净。
-
-    若当前线程已有运行中的 loop（防御性处理，worker 主线程正常不会发生），
-    在独立线程中执行 coroutine，避免嵌套 ``run_until_complete`` 报错。
+    复用懒创建的进程级 loop，省掉每任务的 ``new_event_loop`` + ``close``；
+    worker 是单线程解释器，复用是安全的。执行后调用
+    ``cancel_pending_loop_tasks`` 清掉宿主协程遗留的后台任务，避免污染下一次
+    复用。
 
     Args:
         coro: 已创建的 coroutine 对象（如 ``async_func(*args)`` 的返回值）。
@@ -270,41 +322,11 @@ def _run_coroutine_on_worker_thread(coro: Any) -> Any:
     Raises:
         coroutine 内部抛出的任何异常原样向上传播。
     """
-    # 检测当前线程是否已有运行中的 loop（如嵌套 dispatch 场景）
+    loop = _get_worker_reuse_loop()
     try:
-        running_loop = asyncio.get_running_loop()
-    except RuntimeError:
-        running_loop = None
-
-    if running_loop is None:
-        # 标准路径：worker 主线程无运行 loop，复用懒创建的进程级 loop。
-        loop = _get_worker_reuse_loop()
-        try:
-            return loop.run_until_complete(coro)
-        finally:
-            # 取消宿主 task 遗留的后台任务并等待其结束，避免污染下一次复用。
-            _cancel_pending_loop_tasks(loop)
-    else:
-        # 已有运行 loop：在独立线程中执行，避免嵌套 run_until_complete
-        # 此路径不应在 worker 主线程触发，仅为防御性处理
-        result_box: list[Any] = [None]
-        error_box: list[BaseException] = []
-
-        def _runner() -> None:
-            new_loop = asyncio.new_event_loop()
-            try:
-                result_box[0] = new_loop.run_until_complete(coro)
-            except BaseException as e:
-                error_box.append(e)
-            finally:
-                new_loop.close()
-
-        t = threading.Thread(target=_runner, name="actant-async-task-runner")
-        t.start()
-        t.join()
-        if error_box:
-            raise error_box[0]
-        return result_box[0]
+        return loop.run_until_complete(coro)
+    finally:
+        cancel_pending_loop_tasks(loop)
 
 
 def _execute_with_cancellation(
@@ -339,12 +361,11 @@ def _execute_with_cancellation(
     ctx = get_task_context()
     if ctx is not None and ctx.is_cancelled():
         raise TaskCancelledError(f"task {ctx.task_id!r} was cancelled before start")
-    if _is_coroutine_function(func):
+    if is_async_fn(func):
         # async def 函数：复用进程级 event loop 在当前 worker 主线程执行（见
-        # _run_coroutine_on_worker_thread）；loop 不关闭、本函数不做超时，
-        # 硬超时由 Rust 进程池强杀实施。
+        # _run_coro）；loop 不关闭、本函数不做超时，硬超时由 Rust 进程池强杀实施。
         coro = func(*args, **kwargs)
-        result = _run_coroutine_on_worker_thread(coro)
+        result = _run_coro(coro)
     else:
         result = func(*args, **kwargs)
     if ctx is not None and ctx.is_cancelled():
@@ -387,21 +408,20 @@ def _execute_with_retries(
     retries: int,
     retry_delay_ms: int,
     task_id: str,
-    workflow_id: str,
     cancel_token: Any,
-    *,
-    silent: bool = False,
 ) -> tuple[bool, Any]:
-    """执行任务函数并处理重试/取消/超时。
+    """执行任务函数并处理重试/取消。
 
     重试循环：每次尝试前检查取消，调用 ``_execute_with_cancellation`` 执行函数。
-    失败时若仍有重试次数，则等待可中断的 ``retry_delay_ms`` 后重试；
-    否则返回异常对象。成功时返回结果对象。
+    失败时若仍有重试次数，则等待可中断的指数退避（基值 ``retry_delay_ms``，
+    与 Rust ``RetryPolicy`` 默认倍率/上限一致）后重试；否则返回异常对象。
+    成功时返回结果对象。
+
+    不发布任何 TaskLifecycle 事件：本函数运行在 worker 子进程，子进程独立于
+    父 runtime，事件由父进程侧在结果回调与重试裁决处发布（见
+    ``Runtime._on_task_result`` / ``_finalize_failed``）。
 
     执行位置：worker 子进程主线程（``actant._internal.tasks.worker`` 的唯一执行路径）。
-
-    Args:
-        silent: ``True`` 时跳过所有 TaskLifecycle 事件发布。
 
     Returns:
         ``(success, payload)`` 元组：
@@ -416,27 +436,11 @@ def _execute_with_retries(
         # 协作式取消检查
         if cancel_token.is_cancelled():
             cancel_exc = TaskCancelledError(f"task {task_id!r} was cancelled")
-            _emit_task_event(
-                "cancelled",
-                task_id,
-                workflow_id,
-                attempt=attempt,
-                error=f"{type(cancel_exc).__name__}: {cancel_exc}",
-                silent=silent,
-            )
             return False, _ensure_picklable(cancel_exc)
         try:
             result = _execute_with_cancellation(func, args, kwargs)
         except TaskCancelledError as exc:
             _logger.warning("task %s: cancelled", task_id)
-            _emit_task_event(
-                "cancelled",
-                task_id,
-                workflow_id,
-                attempt=attempt,
-                error=f"{type(exc).__name__}: {exc}",
-                silent=silent,
-            )
             return False, _ensure_picklable(exc)
         except Exception as exc:
             if attempt < retries:
@@ -447,20 +451,12 @@ def _execute_with_retries(
                     type(exc).__name__,
                     exc,
                 )
-                _emit_task_event(
-                    "retried",
-                    task_id,
-                    workflow_id,
-                    attempt=attempt,
-                    next_attempt=attempt + 1,
-                    error=f"{type(exc).__name__}: {exc}",
-                    silent=silent,
-                )
-                if retry_delay_ms > 0:
+                delay_ms = _retry_delay_ms(retry_delay_ms, attempt)
+                if delay_ms > 0:
                     # 可中断的重试延迟：分段轮询 cancel_token，
                     # 避免重试延迟期间无法响应取消请求。
                     _interruptible_sleep(
-                        retry_delay_ms / 1000,
+                        delay_ms / 1000,
                         cancel_token,
                         interval=0.05,
                     )
@@ -469,16 +465,7 @@ def _execute_with_retries(
             _logger.error(
                 "task %s: failed after %d attempt(s)", task_id, attempt + 1, exc_info=True
             )
-            _emit_task_event(
-                "failed",
-                task_id,
-                workflow_id,
-                attempt=attempt,
-                error=f"{type(exc).__name__}: {exc}",
-                silent=silent,
-            )
             return False, _ensure_picklable(exc)
-        _emit_task_event("completed", task_id, workflow_id, attempt=attempt, silent=silent)
         return True, result
 
 
@@ -510,7 +497,7 @@ def _build_v2_envelope(
     wid = str(options.get("workflow_id") or "").encode("utf-8")
     header = b"".join(
         [
-            struct.pack("<BIIH", _PAYLOAD_VERSION, retries, retry_delay_ms, len(tid)),
+            V2_HEADER_STRUCT.pack(_PAYLOAD_VERSION, retries, retry_delay_ms, len(tid)),
             tid,
             struct.pack("<H", len(wid)),
             wid,
@@ -537,40 +524,42 @@ def _safe_serialize(
     返回 v2 envelope：``(_build_v2_envelope)``。控制元数据（retries/retry_delay_ms/
     task_id/workflow_id）内联为紧凑头部，仅 ``(func,args,kwargs)`` 走 cloudpickle。
 
-    envelope 超过 ``MAX_FRAME_BYTES``（worker 帧协议上限）时抛 ``SerializationError``：
+    envelope 超过 ``MAX_FRAME_BYTES``（worker 帧协议上限）时抛 ``PayloadTooLargeError``：
     超限载荷会被 worker 以协议损坏拒绝并触发无意义的 crash-failover 重试，在提交侧
-    快速失败并指明上限更可诊断。大载荷应经 ``Ref``/``ValueStore`` 值引用传递
-    （超过 ``REF_INLINE_THRESHOLD`` 的参数已自动降级，见
-    ``actant/_internal/tasks/ref.py``）。
+    快速失败并指明上限更可诊断。大载荷应自行经 ``Ref``/``ValueStore`` 值引用传递，
+    而不是整体内联进任务参数。
     """
     try:
         envelope = _build_v2_envelope(func, args, kwargs, options, task_id)
-    except (TypeError, AttributeError, ValueError, RecursionError) as overall:
-        # 整体失败：逐个定位不可序列化的项
+    except Exception as overall:
+        # 整体失败：逐个定位不可序列化的项。捕获面取全量 Exception——
+        # cloudpickle 可抛 PicklingError 等非 TypeError 子类，窄捕获会让
+        # 诊断分支漏接、原始堆栈直接穿透。此处不吞错：诊断后统一转
+        # SerializationError 并 `from overall` 保链。
         bad: list[str] = []
         try:
             cloudpickle.dumps(func)
-        except (TypeError, AttributeError, ValueError, RecursionError) as e:
+        except Exception as e:
             bad.append(f"func {func!r}: {e}")
         for i, a in enumerate(args):
             try:
                 cloudpickle.dumps(a)
-            except (TypeError, AttributeError, ValueError, RecursionError) as e:
+            except Exception as e:
                 bad.append(f"args[{i}]={a!r}: {e}")
         for k, v in kwargs.items():
             try:
                 cloudpickle.dumps(v)
-            except (TypeError, AttributeError, ValueError, RecursionError) as e:
+            except Exception as e:
                 bad.append(f"kwargs[{k!r}]={v!r}: {e}")
         detail = "; ".join(bad) if bad else f"unknown component: {overall}"
         raise SerializationError(
             f"task {task_id!r}: cannot serialize payload. Unserializable components: {detail}"
         ) from overall
     if len(envelope) > MAX_FRAME_BYTES:
-        raise SerializationError(
-            f"task {task_id!r}: serialized payload is {len(envelope)} bytes, exceeding the "
-            f"{MAX_FRAME_BYTES} worker frame limit. Pass large data by reference "
-            "(path/URL/object-store key) instead of embedding it in the payload."
+        raise PayloadTooLargeError(
+            len(envelope),
+            MAX_FRAME_BYTES,
+            task_id=task_id,
         )
     return envelope
 
@@ -596,7 +585,7 @@ def _invoke_callback(
 ) -> Exception | None:
     """统一调用用户回调，按 ``policy`` 处理异常。
 
-    - ``log``（默认）：记录 debug 日志并返回异常，不向上抛出。
+    - ``log``（默认）：记录 warning 并返回异常，不向上抛出。
     - ``raise``：立即向上抛出异常。
     - ``collect``：记录并返回异常，由调用方决定是否聚合抛出。
 
@@ -607,7 +596,7 @@ def _invoke_callback(
     except Exception as e:
         if policy == "raise":
             raise
-        _logger.debug("callback %s raised", label, exc_info=True)
+        _logger.warning("callback %s raised", label, exc_info=True)
         if policy == "collect":
             return e
     return None
@@ -632,31 +621,50 @@ def _invoke_callbacks(
         if caught is not None:
             errors.append(caught)
     if policy == "collect" and errors:
-        raise ActantError(f"{label}: {len(errors)} callback(s) failed; first: {errors[0]!r}")
+        # ``from errors[0]`` 保留首个失败的异常链，便于 traceback 排因。
+        raise ActantError(
+            f"{label}: {len(errors)} callback(s) failed; first: {errors[0]!r}"
+        ) from errors[0]
     return errors
 
 
-class _suppress_pickle_errors:
-    """cloudpickle 反序列化失败时静默返回（用于 exception() 的 best-effort 解码）。
+def _emit_capability_event(
+    capability: str,
+    event_factory: Callable[[], Any],
+    *,
+    label: str,
+    on_error: CallbackErrorPolicy = "log",
+) -> Exception | None:
+    """广播 lifecycle 事件的**唯一**策略实现（log / raise / collect）。
 
-    仅抑制 pickle 反序列化相关的异常类型（``pickle.UnpicklingError`` /
-    ``TypeError`` / ``AttributeError`` / ``ValueError``——cloudpickle.loads 对
-    损坏载荷、不可解析的全局引用与错误码流抛出的类型族），其余异常照常抛出，
-    不抑制 ``KeyboardInterrupt`` / ``SystemExit`` 等 ``BaseException``。
+    ``_emit_task_event``（TaskLifecycle）与 flow 侧 ``_safe_emit``
+    （WorkflowLifecycle）的公共底座：两者只在 capability、事件构造与日志文案
+    上不同，错误策略行为必须一致——各写一份必然漂移。
+
+    Args:
+        capability: 目标 capability 名称（如 ``"TaskLifecycle"``）。
+        event_factory: 无参构造事件对象的可调用；延迟构造使 ``raise`` 策略下
+            事件对象只在真正 emit 时创建。
+        label: 日志文案中的场景标签（如 ``"task t1: TaskLifecycle emit (failed)"``）。
+        on_error: ``log``（默认）仅记录 warning；``raise`` 立即抛出；
+            ``collect`` 记录并返回异常。
+
+    Returns:
+        捕获到的异常（仅当 ``on_error="collect"`` 时）。
     """
+    # effects 模块模块级依赖 actant._internal.runtime，而 runtime 模块级导入
+    # 本模块——此处必须保持延迟导入以打破 helpers→effects→runtime→helpers 环。
+    from actant.effects import emit as _emit
 
-    _SUPPRESSED = (
-        pickle.UnpicklingError,
-        TypeError,
-        AttributeError,
-        ValueError,
-    )
-
-    def __enter__(self) -> _suppress_pickle_errors:
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-        return exc_type is not None and issubclass(exc_type, self._SUPPRESSED)
+    try:
+        _emit(capability, event_factory())
+    except Exception as e:
+        if on_error == "raise":
+            raise
+        _logger.warning("%s: emit to %s failed", label, capability, exc_info=True)
+        if on_error == "collect":
+            return e
+    return None
 
 
 def _emit_task_event(
@@ -668,69 +676,40 @@ def _emit_task_event(
     next_attempt: int = 0,
     error: str = "",
     on_error: CallbackErrorPolicy = "log",
-    silent: bool = False,
 ) -> Exception | None:
     """广播 ``TaskLifecycle`` 事件，失败时按 ``on_error`` 策略处理。
 
-    generic handler 在工作线程中执行，``emit`` 需要活跃 Runtime——已由
-    ``Task.submit`` 的 ``use_runtime(rt)`` 传播。若 Runtime 未注册
-    ``TaskLifecycle`` handler，emit 静默失败（``_dispatch_emit`` 对空 handler
-    列表 + Rust-backed capability 会调用 Rust emit，无 Python handler 时不报错）。
+    generic handler 在工作线程中执行，``emit`` 需要活跃 Runtime——
+    ``Runtime._publish_task_event`` 在持有上下文的线程上调用本函数。
+    若 Runtime 未注册 ``TaskLifecycle`` handler，emit 静默失败
+    （``_dispatch_emit`` 对空 handler 列表 + Rust-backed capability 会调用
+    Rust emit，无 Python handler 时不报错）。``@task(silent=True)`` 的
+    事件抑制由 ``Runtime._emit_lifecycle`` 在结果回调中执行，不在本函数。
 
     Args:
         on_error: ``log``（默认）仅记录 warning；``raise`` 立即抛出；
             ``collect`` 记录并返回异常。
-        silent: ``True`` 时跳过事件发布。用于 ``@task(silent=True)`` 等场景，
-            避免每个 task 产生 started/completed 事件造成结果泵噪声。
-            批量提交/低优先级任务可启用此选项以提升吞吐。
-            注意作用范围：worker 子进程内恒传 ``True``（子进程独立于父 runtime，
-            不能依赖其事件通道）；``@task(silent=True)`` 的抑制由提交方在结果
-            回调中执行（``Runtime._emit_lifecycle``）。
 
     Returns:
         捕获到的异常（仅当 ``on_error="collect"`` 时）。
     """
-    if silent:
-        return None
-    try:
-        from actant.capabilities import TASK_LIFECYCLE, TaskEvent
-        from actant.effects import emit as _emit
-
-        _emit(
-            TASK_LIFECYCLE,
-            TaskEvent(
-                kind=kind,  # type: ignore[arg-type]
-                task_id=task_id,
-                workflow_id=workflow_id,
-                attempt=attempt,
-                next_attempt=next_attempt,
-                error=error,
-            ),
-        )
-    except Exception as e:
-        if on_error == "raise":
-            raise
-        _logger.warning(
-            "task %s: TaskLifecycle emit (%s) failed",
-            task_id,
-            kind,
-            exc_info=True,
-        )
-        if on_error == "collect":
-            return e
-    return None
+    return _emit_capability_event(
+        TASK_LIFECYCLE,
+        lambda: TaskEvent(
+            kind=cast(Any, kind),
+            task_id=task_id,
+            workflow_id=workflow_id,
+            attempt=attempt,
+            next_attempt=next_attempt,
+            error=error,
+        ),
+        label=f"task {task_id}: TaskLifecycle emit ({kind})",
+        on_error=on_error,
+    )
 
 
-__all__ = [
-    "CallbackErrorPolicy",
-    "_EventBatcher",
-    "_emit_task_event",
-    "_ensure_picklable",
-    "_execute_with_cancellation",
-    "_execute_with_retries",
-    "_interruptible_sleep",
-    "_invoke_callback",
-    "_invoke_callbacks",
-    "_safe_serialize",
-    "_suppress_pickle_errors",
-]
+
+
+# 说明：本模块全部为 ``_`` 前缀私有实现，刻意不定义 ``__all__``——
+# 命名空间净零冻结（scripts/api_surface.py）只登记公开面，私有名经
+# 显式导入使用，无需公开契约。

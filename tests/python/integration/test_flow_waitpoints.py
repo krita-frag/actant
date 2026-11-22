@@ -366,3 +366,26 @@ class TestWaitPointDurability:
             assert rt_b._wait_wait_point(wf_id, "go", timeout_ms=1000) == b"durable-payload"
         finally:
             rt_b.stop()
+
+
+@pytest.mark.regression
+def test_register_wait_point_after_terminal_is_rejected() -> None:
+    """终态工作流上注册**新**等待点必须显式失败，不能留下永远等不到唤醒的 park。"""
+    with Runtime() as rt:
+        workflow_id = "wf-terminal-register"
+        rt._submit_workflow(workflow_id)
+        rt._fail_workflow(workflow_id, "boom")
+        with pytest.raises(InvalidStateError, match="terminal"):
+            rt._register_wait_point(workflow_id, "late", kind="signal", name="late")
+
+
+@pytest.mark.regression
+def test_park_registered_after_terminal_does_not_hang() -> None:
+    """等待点已存在、工作流随后终态时，无界 park 必须立即返回而不是永久挂起。"""
+    with Runtime() as rt:
+        workflow_id = "wf-terminal-park"
+        rt._submit_workflow(workflow_id)
+        rt._register_wait_point(workflow_id, "go", kind="signal", name="go")
+        rt._fail_workflow(workflow_id, "boom")
+        # 无界等待（timeout_ms=0）：终态后注册的等待者必须被立即释放。
+        assert rt._wait_wait_point(workflow_id, "go", timeout_ms=0) is None

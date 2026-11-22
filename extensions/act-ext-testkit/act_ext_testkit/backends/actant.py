@@ -7,63 +7,32 @@ testkit 的隔离、拓扑与报告能力。
 
 from __future__ import annotations
 
-import shutil
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 from ..contract import (
+    PROCESS_FAULTS,
+    SEMANTIC_FAULTS,
     BackendCapabilities,
     BackendError,
     BackendUnavailable,
     ClockMode,
     EventCodec,
-    FaultKind,
     IsolationLevel,
     LaunchContext,
     NetworkFidelity,
     NodeHandle,
     NodeSpec,
+    task_event_fields,
 )
 from ..node import InProcessNode, NodeConfig, ProcessNode
-
-_PROCESS_FAULTS = frozenset(
-    {
-        FaultKind.KILL,
-        FaultKind.CRASH,
-        FaultKind.FREEZE,
-        FaultKind.THAW,
-        FaultKind.PARTITION,
-        FaultKind.HEAL,
-        FaultKind.ISOLATE,
-        FaultKind.SPLIT,
-        FaultKind.PAUSE_HEARTBEAT,
-        FaultKind.CLOCK_DRIFT,
-    }
-)
-_SEMANTIC_FAULTS = _PROCESS_FAULTS - {FaultKind.CRASH, FaultKind.FREEZE, FaultKind.THAW}
 
 
 class ActantEventCodec:
     """把 Actant 生命周期/日志/Worker 事件归一化为 trace 字典。"""
 
     def lifecycle(self, raw: Any) -> dict[str, Any] | None:
-        if isinstance(raw, dict):
-            data = dict(raw)
-            payload = data.pop("result_payload", None)
-            if payload is None:
-                payload = data.pop("result", None)
-        else:
-            data = {
-                "kind": getattr(raw, "kind", ""),
-                "task_id": getattr(raw, "task_id", ""),
-                "workflow_id": getattr(raw, "workflow_id", ""),
-                "attempt": getattr(raw, "attempt", 0),
-                "next_attempt": getattr(raw, "next_attempt", 0),
-                "error": getattr(raw, "error", ""),
-            }
-            payload = getattr(raw, "result_payload", None)
-        data["payload_size"] = len(payload) if isinstance(payload, (bytes, bytearray)) else 0
+        data = task_event_fields(raw, drop_payload=True)
         data.setdefault("kind", "")
         data.setdefault("task_id", "")
         data.setdefault("workflow_id", "")
@@ -105,7 +74,7 @@ class ActantBackend:
             isolation=IsolationLevel.PROCESS,
             network=NetworkFidelity.SEMANTIC,
             clock=ClockMode.HLC,
-            faults=_PROCESS_FAULTS,
+            faults=PROCESS_FAULTS,
             resources=True,
             black_box=True,
         )
@@ -117,11 +86,9 @@ class ActantBackend:
             return replace(
                 self.capabilities,
                 isolation=IsolationLevel.NONE,
-                faults=_SEMANTIC_FAULTS,
+                faults=SEMANTIC_FAULTS,
                 resources=False,
             )
-        if "container" in modes:
-            return replace(self.capabilities, isolation=IsolationLevel.CONTAINER)
         return self.capabilities
 
     def codec(self) -> EventCodec:
@@ -129,13 +96,10 @@ class ActantBackend:
 
     def launch(self, spec: NodeSpec, context: LaunchContext) -> NodeHandle:
         config = self._resolve_config(spec, context)
-        clock_mode = self._clock_mode(spec, context)
         if spec.mode == "in-process":
             return self._launch_in_process(spec, context, config)
         if spec.mode == "process":
-            return self._launch_process(spec, context, config, clock_mode)
-        if spec.mode == "container":
-            return self._launch_container(spec, context, config, clock_mode)
+            return self._launch_process(spec, context, config)
         raise BackendError(f"unknown Actant node mode: {spec.mode!r}")
 
     # ------------------------------------------------------------------
@@ -158,10 +122,6 @@ class ActantBackend:
             config.max_concurrent_tasks = spec.max_concurrent_tasks
         return config
 
-    def _clock_mode(self, spec: NodeSpec, context: LaunchContext) -> ClockMode:
-        raw = spec.options.get("clock_mode", context.defaults.get("clock_mode", ClockMode.HLC))
-        return raw if isinstance(raw, ClockMode) else ClockMode(str(raw))
-
     # ------------------------------------------------------------------
     # 启动
     # ------------------------------------------------------------------
@@ -181,12 +141,12 @@ class ActantBackend:
             ) from exc
         if spec.resources is not None and not spec.resources.is_empty():
             raise BackendError(
-                "resource limits require mode='process' or mode='container'; "
+                "resource limits require mode='process'; "
                 "in-process nodes share the pytest process"
             )
         if spec.command is not None or spec.image is not None or spec.env:
             raise BackendError(
-                "command/image/env require mode='process' or mode='container'; "
+                "command/env require mode='process'; "
                 "in-process nodes share the pytest environment"
             )
         runtime = Runtime(
@@ -203,7 +163,6 @@ class ActantBackend:
         spec: NodeSpec,
         context: LaunchContext,
         config: NodeConfig,
-        clock_mode: ClockMode,
     ) -> NodeHandle:
         return ProcessNode(
             spec.name,
@@ -216,70 +175,4 @@ class ActantBackend:
             resources=spec.resources,
             cwd=spec.options.get("cwd"),
             command=spec.command,
-            clock_mode=clock_mode,
-            clock_offset_ms=int(spec.options.get("clock_offset_ms", 0)),
-        )
-
-    def _launch_container(
-        self,
-        spec: NodeSpec,
-        context: LaunchContext,
-        config: NodeConfig,
-        clock_mode: ClockMode,
-    ) -> NodeHandle:
-        image = spec.image or spec.options.get("image")
-        if not image:
-            raise BackendError("mode='container' requires spec.image")
-        if clock_mode is ClockMode.REAL:
-            raise BackendError(
-                "clock_mode='real' is not supported for mode='container': "
-                "per-container wall-clock offset requires image-level faketime"
-            )
-        docker = shutil.which("docker")
-        if docker is None:
-            raise BackendUnavailable(
-                "mode='container' requires the docker CLI on PATH"
-            )
-        container_name = f"{context.runtime_name}-{context.node_name}".replace("/", "-")
-        inner = list(spec.command) if spec.command else [
-            "python",
-            "-u",
-            "-m",
-            "act_ext_testkit._node_runner",
-            "--config",
-            "/data/testkit_node_config.json",
-        ]
-        command = [docker, "run", "--rm", "-i", "--init", "--name", container_name]
-        network = spec.options.get("network")
-        if network:
-            command += ["--network", str(network)]
-        resources = spec.resources
-        if resources is not None:
-            if resources.cpu_cores is not None:
-                command += ["--cpus", str(resources.cpu_cores)]
-            if resources.memory_mb is not None:
-                command += ["--memory", f"{resources.memory_mb}m"]
-            if resources.pids is not None:
-                command += ["--pids-limit", str(resources.pids)]
-        for key, value in spec.env.items():
-            command += ["-e", f"{key}={value}"]
-        command += [
-            "-v",
-            f"{Path(context.data_dir)}:/data",
-            "-w",
-            "/data",
-            image,
-            *inner,
-        ]
-        return ProcessNode(
-            spec.name,
-            runtime_name=context.runtime_name,
-            data_dir=context.data_dir,
-            config=config,
-            env=context.sandbox.child_env(),
-            stderr_path=context.sandbox.log_path(spec.name),
-            codec=self._codec,
-            command=command,
-            cleanup_command=[docker, "kill", container_name],
-            clock_mode=ClockMode.HLC,
         )

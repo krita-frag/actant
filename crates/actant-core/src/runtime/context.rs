@@ -3,9 +3,10 @@
 //! 把所有 Rust 子系统句柄聚合到一个结构中，供 PyO3 层和其他第 1 层代码使用。
 //! “统一 Runtime + 薄 PyO3 绑定”架构的核心容器。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::common::wire::{CancelBroadcast, WireEnvelope, WireMessage, TOPIC_CANCEL};
+use crate::common::wire::{CancelBroadcast, WireMessage, TOPIC_CANCEL};
 use crate::common::{ActantConfig, ActantError, ActorId, NodeId};
 use crate::runtime::actor::ActorSystem;
 use crate::runtime::blobs::BlobStore;
@@ -21,6 +22,38 @@ use crate::runtime::workflow::{Orchestrator, Worker};
 /// 使用 `parking_lot::Mutex` 而非 `std::sync::Mutex`，避免持锁线程 panic 后
 /// 传播 poison 错误导致 `shutdown` 路径也 panic。
 type BackgroundCancels = parking_lot::Mutex<Vec<tokio::sync::watch::Sender<bool>>>;
+
+/// 进程级 wire 签名密钥的持有者：最后一个 `Runtime` 句柄释放时注销。
+///
+/// 密钥注册表是进程级的（见 `common::wire::WireSigningKeys`），必须由
+/// `Runtime` 生命周期兜底清理——只依赖显式 `shutdown()` 会在调用方直接
+/// drop 时留下永久条目，污染同进程后续 Runtime 的签名行为。
+/// `Runtime::clone` 共享同一 `Arc`，因此只有全部句柄释放后才注销。
+struct WireKeyOwner {
+    node_id: NodeId,
+    /// 显式 `shutdown()` 已注销本节点密钥。置位后 `Drop` 不再注销：此时进程级
+    /// 注册表里同 node_id 的条目可能已属于后创建的新 Runtime，旧句柄的延迟
+    /// Drop（shutdown 失败时由 GC 兜底）不得把新密钥抹掉。
+    disarmed: AtomicBool,
+}
+
+impl WireKeyOwner {
+    fn disarm(&self) {
+        self.disarmed.store(true, Ordering::Release);
+    }
+
+    fn is_disarmed(&self) -> bool {
+        self.disarmed.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for WireKeyOwner {
+    fn drop(&mut self) {
+        if !self.is_disarmed() {
+            crate::common::register_wire_signing_key(&self.node_id, Vec::new());
+        }
+    }
+}
 
 /// Actant 统一运行时。
 ///
@@ -48,8 +81,10 @@ pub struct Runtime {
     /// 编排器只读句柄（builder 装配后注入）。供绑定层在 actor 之外做
     /// 阻塞式等待点 park，见 [`Runtime::orchestrator_handle`]。
     orchestrator: Option<Orchestrator>,
-    /// 非 Actor 化后台任务（如 capability gossip）的取消句柄集合。
+    /// 非 Actor 化后台任务（如 Failover 心跳 / 故障检测循环）的取消句柄集合。
     background_loop_cancels: Arc<BackgroundCancels>,
+    /// 进程级 wire 签名密钥的注销守卫；所有克隆共享同一所有权。
+    wire_key: Arc<WireKeyOwner>,
 }
 
 impl Clone for Runtime {
@@ -72,18 +107,12 @@ impl Clone for Runtime {
             blobs: self.blobs.clone(),
             orchestrator: self.orchestrator.clone(),
             background_loop_cancels: self.background_loop_cancels.clone(),
+            wire_key: self.wire_key.clone(),
         }
     }
 }
 
 impl Runtime {
-    /// 故障注入：给本节点编排器 HLC 施加时钟偏移（毫秒，可正可负），0 恢复。
-    pub fn inject_hlc_drift_ms(&self, ms: i64) {
-        if let Some(orchestrator) = self.orchestrator.as_ref() {
-            orchestrator.inject_hlc_drift_ms(ms);
-        }
-    }
-
     /// 本节点 Worker 的 FailoverManager（故障注入钩子入口）。
     pub fn failover_manager(
         &self,
@@ -130,6 +159,10 @@ impl Runtime {
         task_dispatcher: Arc<dyn TaskDispatcher>,
         blobs: Option<Arc<BlobStore>>,
     ) -> Self {
+        let wire_key = Arc::new(WireKeyOwner {
+            node_id: node_id.clone(),
+            disarmed: AtomicBool::new(false),
+        });
         Self {
             node_id,
             config,
@@ -146,6 +179,7 @@ impl Runtime {
             blobs,
             orchestrator: None,
             background_loop_cancels: Arc::new(BackgroundCancels::new(Vec::new())),
+            wire_key,
         }
     }
 
@@ -159,10 +193,6 @@ impl Runtime {
 
     pub fn node_id(&self) -> &NodeId {
         &self.node_id
-    }
-
-    pub fn config(&self) -> &ActantConfig {
-        &self.config
     }
 
     pub fn network(&self) -> &Arc<dyn Transport> {
@@ -213,11 +243,6 @@ impl Runtime {
         &self.tap
     }
 
-    /// correctness 通道发布端克隆（Worker / failover / 结果投递接线用）。
-    pub fn result_feed(&self) -> TaskResultFeed {
-        self.result_feed.clone()
-    }
-
     /// 一次性取走 correctness 通道的唯一接收端。
     ///
     /// 绑定层事件泵启动时调用；二次调用返回 `None`（correctness 通道语义上
@@ -254,20 +279,20 @@ impl Runtime {
     ) -> crate::common::Result<()> {
         // 载荷经 `WireEnvelope` 封装：签名集群下随 MAC 验证，与其他控制面
         // 消息同管线（裸 postcard 旁路可被任意 mesh 成员伪造取消）。
-        let envelope = WireEnvelope::wrap(WireMessage::CancelBroadcast(CancelBroadcast {
-            task_id: task_id.into(),
-            workflow_id: workflow_id.into(),
-        }))?;
-        let bytes = postcard::to_allocvec(&envelope)
-            .map_err(|e| ActantError::Serialization(format!("cancel broadcast encode: {e}")))?;
+        let bytes =
+            crate::common::wire::encode_envelope(WireMessage::CancelBroadcast(CancelBroadcast {
+                task_id: task_id.into(),
+                workflow_id: workflow_id.into(),
+            }))?;
         self.network.broadcast(TOPIC_CANCEL, bytes).await
     }
 
     /// 优雅关闭 Runtime：停止所有关键 Actor 并等待其实际退出。
     ///
-    /// 关闭顺序：Worker → SchedulerActor → FailoverActor → DagGossipActor
-    /// → WorkflowActor → CapabilityActor。每个 `stop` 都会 await Actor 任务
-    /// 结束，确保状态落盘与后台循环取消完成。
+    /// 关闭顺序：后台循环 → Worker → DagGossipActor
+    /// → WorkflowActor。每个 `stop` 都会 await Actor 任务结束，确保状态落盘
+    /// 与后台循环取消完成（FailoverManager 无 Actor 消息面，由后台循环
+    /// 取消兜底，不经 Actor 系统停止）。
     pub async fn shutdown(&self) -> crate::common::Result<()> {
         use crate::common::ActorId;
 
@@ -277,8 +302,8 @@ impl Runtime {
         // 控制；endpoint.close() 使卡在网络调用上的 actor 自然失败。
         let stop_timeout = std::time::Duration::from_millis(self.config.actor.stop_timeout_ms);
 
-        // 0. 先取消非 Actor 化的后台循环（如 capability gossip），
-        //    避免在 Actor 系统停止后仍有任务引用 network / capability 句柄。
+        // 0. 先取消非 Actor 化的后台循环（如 Failover 心跳 / 故障检测），
+        //    避免在 Actor 系统停止后仍有任务引用 network / store 句柄。
         let cancels: Vec<tokio::sync::watch::Sender<bool>> = self
             .background_loop_cancels
             .lock()
@@ -306,21 +331,9 @@ impl Runtime {
                 }
             })
             .await;
-            if let Some(sched_id) = worker.scheduler_actor_id() {
-                // 同上：scheduler actor stop 超时由 tokio drop 兜底。
-                let _ = self.actor_system.stop_timeout(sched_id, stop_timeout).await;
-            }
         }
 
-        // 2. 停止 FailoverActor（停止心跳/故障检测循环）。
-        // 超时丢弃：actor 内部 on_stop 已尝试 flush，超时表示卡死，由 tokio drop 收尾。
-        let failover_id = ActorId::failover(&self.node_id);
-        let _ = self
-            .actor_system
-            .stop_timeout(&failover_id, stop_timeout)
-            .await;
-
-        // 3. 停止 DagGossipActor。
+        // 2. 停止 DagGossipActor。
         // 超时丢弃：gossip actor 无持久化状态，卡死由 tokio drop 收尾。
         let dag_gossip_id = ActorId::dag_gossip(&self.node_id);
         let _ = self
@@ -328,35 +341,33 @@ impl Runtime {
             .stop_timeout(&dag_gossip_id, stop_timeout)
             .await;
 
-        // 4. 停止 WorkflowActor（on_stop 取消 timeout/persist 循环）。
+        // 3. 停止 WorkflowActor（on_stop 取消 timeout/persist 循环）。
         // 超时丢弃：on_stop 已尝试 flush_dirty，超时表示 IO 卡死，由 tokio drop 收尾。
         let _ = self
             .actor_system
             .stop_timeout(&self.workflow_actor_id, stop_timeout)
             .await;
 
-        // 5. 停止所有 CapabilityActor（按注册名）。
-        // 超时丢弃：capability actor 通常无副作用，卡死由 tokio drop 收尾。
-        for meta in self.capability.capabilities() {
-            let cap_id = ActorId::capability(meta.name);
-            let _ = self.actor_system.stop_timeout(&cap_id, stop_timeout).await;
-        }
-
-        // 6. 关闭任务分发器线程池（等待在途任务完成或超时放弃 join）。
+        // 4. 关闭任务分发器线程池（等待在途任务完成或超时放弃 join）。
         //    必须在 Actor / 后台循环停止后、网络关闭前执行：线程池中的任务
         //    handler 可能访问 network / capability 等共享资源。
         self.task_dispatcher.shutdown();
 
-        // 7. 关闭网络（iroh endpoint.close()）。必须在所有 Actor / 后台循环停止后
+        // 5. 关闭网络（iroh endpoint.close()）。必须在所有 Actor / 后台循环停止后
         //    执行：否则 Endpoint 被无声 drop 会触发 iroh 的
         //    "Endpoint dropped without calling Endpoint::close. Aborting ungracefully."
         //    警告，并可能中断在途 gossip/直连请求。
         let network_result = self.network.shutdown().await;
 
-        // 8. 释放进程级 wire 签名注册。同进程后续 Runtime 可能禁用签名；
+        // 6. 释放进程级 wire 签名注册。同进程后续 Runtime 可能禁用签名；
         //    若本 Runtime 的 primary 密钥残留，会强制它们出站带 MAC，
         //    而对端（尤其是独立进程）无法验证，导致消息被丢弃。
-        crate::common::register_wire_signing_key(&self.node_id, Vec::new());
+        //    只做一次并解除守卫：重复 shutdown 或后续延迟 Drop 不得清掉同
+        //    node_id 新 Runtime 已注册的密钥。
+        if !self.wire_key.is_disarmed() {
+            crate::common::register_wire_signing_key(&self.node_id, Vec::new());
+            self.wire_key.disarm();
+        }
 
         network_result
             .map_err(|e| ActantError::Network(format!("failed to shutdown network: {e}")))?;

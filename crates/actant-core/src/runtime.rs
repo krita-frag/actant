@@ -8,7 +8,7 @@
 //!
 //! - [`actor`] 提供所有后台组件的执行容器。
 //! - [`state`] 提供持久化与时间戳基础设施。
-//! - [`capability`] 提供 ERH 扩展点和 capability actor 化执行。
+//! - [`capability`] 承载 Python 侧 `perform("Store", ...)` 的 Rust 数据面执行器。
 //! - [`network`] 封装 iroh P2P 传输。
 //! - [`blobs`] 提供内容寻址 blob 存取与流式传输原语。
 //! - [`workflow`] 在上述基础上实现 DAG 编排、Worker 执行、调度与 failover。

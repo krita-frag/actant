@@ -20,7 +20,7 @@
 
 - ``--testkit-backend NAME``：选择已注册的后端（默认 ``actant``）；
 - ``--testkit-app module:factory``：从外部模块加载并注册后端（衍生应用）；
-- ``--testkit-profile``：``dev`` / ``ci`` / ``staging`` / ``prod_like``；
+- ``--testkit-profile``：``dev`` / ``ci``；
 - ``--testkit-require``：追加场景最低要求，如
   ``isolation=process``、``faults=crash,freeze``、``resources``。
 """
@@ -100,7 +100,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--testkit-profile",
         action="store",
         default=None,
-        help="保真预设：dev / ci / staging / prod_like",
+        help="保真预设：dev / ci",
     )
     group.addoption(
         "--testkit-require",
@@ -344,4 +344,7 @@ def _dump_sandbox(config: pytest.Config, nodeid: str, box: Sandbox) -> None:
 
 
 def _safe(value: str) -> str:
-    return "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in value)[:120]
+    # 与 sandbox._slug 同一清洗规则（此处额外截断 120），不复制实现。
+    from .sandbox import _slug
+
+    return _slug(value)[:120]

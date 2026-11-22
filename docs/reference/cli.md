@@ -62,13 +62,16 @@ options:
                         节点拓扑角色（默认 both）。orchestrator 只编排不执行本地任务；worker 只执行任务、不 claim workflow、不驱动
                         flow host
   --payload-signing-key PAYLOAD_SIGNING_KEY
-                        P2P payload 签名密钥（也可用 ACTANT_PAYLOAD_KEY 环境变量）；集群内所有节点必须一致，未提供则禁用签名
+                        P2P payload 签名密钥（也可用 ACTANT_PAYLOAD_KEY 环境变量）；集群内所有节点必须一致，未提供则禁用签名。注意：CLI
+                        是通用工具定位，只设置密钥本身，不强制 Runtime.production() 的生产安全硬约束（非空 allowed_peer_ids
+                        白名单、强制心跳记录签名）——生产部署请用 Runtime.production()
   --bootstrap-nodes BOOTSTRAP_NODES
                         逗号分隔的 bootstrap 节点地址（完整 endpoint_addr）；其中的 endpoint id 会自动用于 gossip 引导
   --gossip-bootstrap-peers GOSSIP_BOOTSTRAP_PEERS
                         逗号分隔的 gossip 引导对端 endpoint ID；仅在只有 id、没有地址时需要，bootstrap-nodes 里的 id 会自动并入
   --discovery {none,local,dns}
-                        节点发现 preset（默认 local）。纯内网/离线用 none；也可用 ACTANT_DISCOVERY 环境变量覆盖
+                        节点发现 preset（默认 none；显式 --data-dir 时为 local）。纯内网/离线用 none；也可用
+                        ACTANT_DISCOVERY 环境变量覆盖
   --listen-ip LISTEN_IP
                         P2P 监听 IPv4 地址（默认所有接口；内网部署建议显式指定）
   --listen-port LISTEN_PORT
@@ -94,6 +97,26 @@ usage: actant status [-h] [--data-dir DATA_DIR]
 options:
   -h, --help           show this help message and exit
   --data-dir DATA_DIR  持久化数据目录（读取 node_meta.json 获取节点信息）
+```
+
+## `actant identity show`
+
+```text
+usage: actant identity show [-h] --data-dir DATA_DIR
+
+options:
+  -h, --help           show this help message and exit
+  --data-dir DATA_DIR  持久化数据目录
+```
+
+## `actant identity init`
+
+```text
+usage: actant identity init [-h] --data-dir DATA_DIR
+
+options:
+  -h, --help           show this help message and exit
+  --data-dir DATA_DIR  持久化数据目录
 ```
 
 ## `actant version`

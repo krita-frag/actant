@@ -18,7 +18,6 @@ fn make_node(id: &str, name: &str) -> DagNode {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        metadata: HashMap::new(),
         tags: Vec::new(),
         quota: None,
     }
@@ -91,19 +90,12 @@ fn failure_strategy_parse_roundtrips() {
 }
 
 #[test]
-fn failure_strategy_parse_aliases() {
-    assert_eq!(
-        FailureStrategy::parse("failfast"),
-        Some(FailureStrategy::FailFast)
-    );
-    assert_eq!(
-        FailureStrategy::parse("continue_on_failure"),
-        Some(FailureStrategy::Continue)
-    );
-    assert_eq!(
-        FailureStrategy::parse("best_effort"),
-        Some(FailureStrategy::Continue)
-    );
+fn failure_strategy_parse_rejects_unknown_values() {
+    // 未文档化的历史别名不再接受：parse 失败即配置错误（公开 API 只收缩）。
+    assert_eq!(FailureStrategy::parse("failfast"), None);
+    assert_eq!(FailureStrategy::parse("continue_on_failure"), None);
+    assert_eq!(FailureStrategy::parse("best_effort"), None);
+    assert_eq!(FailureStrategy::parse("FAIL_FAST"), None);
 }
 
 #[test]
@@ -145,13 +137,7 @@ fn fail_task_with_fail_fast_strategy() {
     .with_failure_strategy(FailureStrategy::FailFast);
     wf.mark_running();
     wf.seal_nodes();
-    wf.fail_task(
-        &empty_dag(),
-        &TaskId::from("a"),
-        "boom".into(),
-        FailureScope::WorkflowLevel,
-        None,
-    );
+    wf.fail_task(&empty_dag(), &TaskId::from("a"), "boom".into(), None);
     assert_eq!(wf.state, Phase::Failed);
     assert!(wf.error.as_deref().unwrap().contains("boom"));
 }
@@ -165,38 +151,13 @@ fn fail_task_with_continue_strategy_keeps_running() {
     .with_failure_strategy(FailureStrategy::Continue);
     wf.mark_running();
     wf.seal_nodes();
-    wf.fail_task(
-        &empty_dag(),
-        &TaskId::from("a"),
-        "boom".into(),
-        FailureScope::WorkflowLevel,
-        None,
-    );
+    wf.fail_task(&empty_dag(), &TaskId::from("a"), "boom".into(), None);
     // 工作流未完成，因为 task b 仍在运行
     assert!(!wf.state.is_terminal());
 
     // task b 完成 → 工作流转 Failed
     wf.mark_task_completed(&TaskId::from("b"), b"ok".to_vec(), None);
     assert_eq!(wf.state, Phase::Failed);
-}
-
-#[test]
-fn fail_task_with_task_only_scope_does_not_trigger_workflow() {
-    let mut wf = WorkflowExecution::new(
-        WorkflowId::from("wf-1".to_string()),
-        vec![TaskId::from("a".to_string())],
-    )
-    .with_failure_strategy(FailureStrategy::FailFast);
-    wf.mark_running();
-    wf.fail_task(
-        &empty_dag(),
-        &TaskId::from("a"),
-        "boom".into(),
-        FailureScope::TaskOnly,
-        None,
-    );
-    // TaskOnly 不触发 workflow 级别状态转换
-    assert_eq!(wf.state, Phase::Running);
 }
 
 #[test]
@@ -207,20 +168,8 @@ fn fail_task_idempotent_when_already_terminal() {
     )
     .with_failure_strategy(FailureStrategy::FailFast);
     wf.mark_running();
-    wf.fail_task(
-        &empty_dag(),
-        &TaskId::from("a"),
-        "first".into(),
-        FailureScope::WorkflowLevel,
-        None,
-    );
-    wf.fail_task(
-        &empty_dag(),
-        &TaskId::from("a"),
-        "second".into(),
-        FailureScope::WorkflowLevel,
-        None,
-    );
+    wf.fail_task(&empty_dag(), &TaskId::from("a"), "first".into(), None);
+    wf.fail_task(&empty_dag(), &TaskId::from("a"), "second".into(), None);
     // 第二次调用不应修改错误消息
     assert!(wf.error.as_deref().unwrap().contains("first"));
 }
@@ -232,13 +181,7 @@ fn reset_task_from_failed_state() {
         vec![TaskId::from("a".to_string())],
     );
     wf.mark_running();
-    wf.fail_task(
-        &empty_dag(),
-        &TaskId::from("a"),
-        "boom".into(),
-        FailureScope::WorkflowLevel,
-        None,
-    );
+    wf.fail_task(&empty_dag(), &TaskId::from("a"), "boom".into(), None);
     wf.reset_task(&TaskId::from("a"), true, false);
     let task = &wf.tasks[&TaskId::from("a")];
     assert_eq!(task.state, Phase::Pending);
@@ -305,6 +248,33 @@ fn cancel_task_cancels_running_task_only() {
     assert!(wf.cancel_task(&TaskId::from("a")));
     assert_eq!(wf.tasks[&TaskId::from("a")].state, Phase::Cancelled);
     assert!(!wf.cancel_task(&TaskId::from("a"))); // 幂等：不会再次取消
+}
+
+/// 单任务取消必须级联取消全部传递后继：后继的前驱门控永远等不到目标完成，
+/// 不级联时它们永久停在 Pending，工作流无法收敛到终态。
+#[test]
+fn cancel_task_cascade_cancels_pending_descendants() {
+    let dag = make_linear_dag();
+    let a = TaskId::from("a");
+    let b = TaskId::from("b");
+    let c = TaskId::from("c");
+    let mut wf = WorkflowExecution::new(
+        WorkflowId::from("wf-1".to_string()),
+        vec![a.clone(), b.clone(), c.clone()],
+    );
+    wf.mark_running();
+    wf.mark_task_running(&a);
+    wf.seal_nodes();
+
+    let cancelled = wf.cancel_task_cascade(&dag, &a);
+    assert_eq!(cancelled, vec![a.clone(), b.clone(), c.clone()]);
+    assert_eq!(wf.tasks[&b].state, Phase::Cancelled);
+    assert_eq!(wf.tasks[&c].state, Phase::Cancelled);
+    assert_eq!(wf.state, Phase::Cancelled);
+    assert!(wf.is_terminal());
+
+    // 幂等：已取消的目标不再产生事件。
+    assert!(wf.cancel_task_cascade(&dag, &a).is_empty());
 }
 
 /// 回归：fail-fast（默认）策略下「全部节点被取消」必须使工作流进入
@@ -431,13 +401,46 @@ fn add_node_increments_count_and_allows_lookup() {
 #[test]
 fn add_edge_links_predecessors_and_successors() {
     let dag = make_linear_dag();
-    assert_eq!(dag.edge_count(), 2);
+    assert_eq!(dag.edges().len(), 2);
     assert_eq!(dag.predecessor_count(&TaskId::from("a")), 0);
     assert_eq!(dag.predecessor_count(&TaskId::from("b")), 1);
     assert_eq!(dag.predecessor_count(&TaskId::from("c")), 1);
 
     let succ_ids = dag.successor_ids(&TaskId::from("a"));
     assert_eq!(succ_ids, vec![TaskId::from("b")]);
+}
+
+#[test]
+fn duplicate_edge_is_idempotent() {
+    let mut dag = make_linear_dag();
+    dag.add_edge(TaskId::from("a"), TaskId::from("b")).unwrap();
+    assert_eq!(dag.edges().len(), 2);
+    assert_eq!(dag.predecessor_count(&TaskId::from("b")), 1);
+    assert_eq!(dag.successor_ids(&TaskId::from("a")).len(), 1);
+}
+
+#[test]
+fn edges_are_sorted_for_stable_snapshots() {
+    let mut dag = Dag::new();
+    for id in ["c", "a", "b"] {
+        dag.add_node(make_node(id, id)).unwrap();
+    }
+    dag.add_edge(TaskId::from("c"), TaskId::from("a")).unwrap();
+    dag.add_edge(TaskId::from("b"), TaskId::from("c")).unwrap();
+
+    let edges: Vec<(String, String)> = dag
+        .edges()
+        .into_iter()
+        .map(|edge| (edge.from.as_str().to_string(), edge.to.as_str().to_string()))
+        .collect();
+    assert_eq!(
+        edges,
+        vec![
+            ("b".to_string(), "c".to_string()),
+            ("c".to_string(), "a".to_string())
+        ],
+        "edge snapshot order must be deterministic across HashMap iteration"
+    );
 }
 
 #[test]
@@ -486,7 +489,7 @@ fn add_edge_rejects_cycle() {
 }
 
 #[test]
-fn roots_and_sinks_identify_terminal_nodes() {
+fn roots_identify_entry_nodes() {
     let mut dag = Dag::new();
     dag.add_node(make_node("a", "task_a")).unwrap();
     dag.add_node(make_node("b", "task_b")).unwrap();
@@ -496,9 +499,7 @@ fn roots_and_sinks_identify_terminal_nodes() {
     dag.add_edge(TaskId::from("a"), TaskId::from("c")).unwrap();
 
     let root_ids: Vec<&str> = dag.roots().iter().map(|n| n.task_id.as_str()).collect();
-    let sink_ids: Vec<&str> = dag.sinks().iter().map(|n| n.task_id.as_str()).collect();
     assert_eq!(root_ids, vec!["a"]);
-    assert_eq!(sink_ids, vec!["c"]);
 }
 
 #[test]
@@ -532,14 +533,6 @@ fn predecessors_of_returns_node_references() {
     let preds = dag.predecessors_of(&TaskId::from("c"));
     assert_eq!(preds.len(), 1);
     assert_eq!(preds[0].task_id.as_str(), "b");
-}
-
-#[test]
-fn successors_of_returns_node_references() {
-    let dag = make_linear_dag();
-    let succs = dag.successors_of(&TaskId::from("a"));
-    assert_eq!(succs.len(), 1);
-    assert_eq!(succs[0].task_id.as_str(), "b");
 }
 
 #[test]
@@ -683,7 +676,6 @@ fn late_completion_after_failure_does_not_revive_workflow() {
         &empty_dag(),
         &TaskId::from("a".to_string()),
         "boom".to_string(),
-        FailureScope::WorkflowLevel,
         None,
     );
     assert_eq!(wf.state, Phase::Failed, "FailFast must fail the workflow");
@@ -716,7 +708,10 @@ fn duplicate_completion_is_idempotent_and_returns_false() {
         "succeeded_count must not double count"
     );
     let task = wf.tasks.get(&TaskId::from("a".to_string())).unwrap();
-    assert_eq!(task.result.as_deref(), Some(b"r1".as_slice()));
+    assert_eq!(
+        task.result.as_deref().map(|v| v.as_slice()),
+        Some(b"r1".as_slice())
+    );
 }
 
 /// can_transition_task 的判定口径：终态工作流一律拒绝；
@@ -774,7 +769,10 @@ fn stale_attempt_result_is_dropped_and_current_attempt_accepted() {
     assert!(wf.mark_task_completed(&TaskId::from("a".to_string()), b"fresh".to_vec(), Some(1)));
     let task = wf.tasks.get(&TaskId::from("a".to_string())).unwrap();
     assert_eq!(task.state, Phase::Completed);
-    assert_eq!(task.result.as_deref(), Some(b"fresh".as_slice()));
+    assert_eq!(
+        task.result.as_deref().map(|v| v.as_slice()),
+        Some(b"fresh".as_slice())
+    );
     assert_eq!(wf.succeeded_count(), 1);
 }
 
@@ -823,7 +821,6 @@ fn stale_attempt_failure_report_is_dropped() {
         &empty_dag(),
         &TaskId::from("a".to_string()),
         "stale boom".to_string(),
-        FailureScope::TaskOnly,
         Some(0),
     );
     let task = wf.tasks.get(&TaskId::from("a".to_string())).unwrap();
@@ -837,7 +834,6 @@ fn stale_attempt_failure_report_is_dropped() {
         &empty_dag(),
         &TaskId::from("a".to_string()),
         "fresh boom".to_string(),
-        FailureScope::TaskOnly,
         Some(1),
     );
     let task = wf.tasks.get(&TaskId::from("a".to_string())).unwrap();
@@ -868,4 +864,42 @@ fn is_expired_detects_elapsed_deadline() {
 
     wf.set_deadline_ms(u64::MAX / 2);
     assert!(!wf.is_expired(), "future deadline must not expire");
+}
+
+/// fail-fast 的 Failed 工作流仍含 Pending 兄弟：迟到的取消结果不得把它们
+/// 改写为 Cancelled。
+///
+/// `cancel_task` 与 `mark_cancelled` / `fail_task` 共用同一个终态前提——
+/// 已终态工作流不可被任何任务事件改写。缺了这条守卫，执行节点上报的
+/// `Cancelled` 结果（例如工作流因别的节点失败已被 fail-fast 终结、该任务的
+/// 取消广播还在路上）会把 Pending 兄弟翻成 Cancelled 并写 `TaskCancelled`
+/// 事件，终态快照因此变成「Failed 工作流 + Cancelled 任务」。
+#[test]
+fn late_cancel_after_workflow_failed_does_not_rewrite_pending_tasks() {
+    let failed_task = TaskId::from("a".to_string());
+    let pending_task = TaskId::from("b".to_string());
+    let mut wf = WorkflowExecution::new(
+        WorkflowId::from("wf-late-cancel".to_string()),
+        vec![failed_task.clone(), pending_task.clone()],
+    );
+    wf.mark_running();
+    wf.mark_task_running(&failed_task);
+    // fail-fast：a 失败 → 工作流立即 Failed，Running 任务记 Failed，
+    // 从未派发的 b 保持 Pending（这正是守卫要保护的窗口）。
+    wf.mark_workflow_failed("boom".to_string());
+    assert_eq!(wf.state, Phase::Failed);
+    assert_eq!(
+        wf.tasks.get(&pending_task).unwrap().state,
+        Phase::Pending,
+        "前提：fail-fast 不触碰 Pending 兄弟"
+    );
+
+    let cancelled = wf.cancel_task(&pending_task);
+    assert!(!cancelled, "终态工作流上的取消必须被拒绝");
+    assert_eq!(
+        wf.tasks.get(&pending_task).unwrap().state,
+        Phase::Pending,
+        "Pending 兄弟不得被迟到的取消改写"
+    );
+    assert_eq!(wf.state, Phase::Failed, "工作流终态不得改变");
 }

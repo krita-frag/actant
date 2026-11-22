@@ -11,150 +11,59 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::common::{
-    format_error_kind, ActantError, NodeId, Result, TaskCompletion, TaskDefinition, TaskId, Topic,
-    WorkerConfig, WorkflowId,
+    epoch_millis, format_error_kind, ActantError, NodeId, Result, TaskCompletion, TaskDefinition,
+    TaskId, Topic, WorkerConfig, WorkflowId,
 };
 use crate::runtime::actor::ActorSystem;
 use crate::runtime::dispatcher::{new_cancel_flag, CancelFlag, TaskDispatcher};
 use crate::runtime::events::{EventTap, TapEvent, TaskLifecycleEvent, TaskResultFeed};
 use crate::runtime::network::Transport;
-use crate::runtime::workflow::actor::{
-    InnerScheduler, ResultSource, TaskResultOutcome, TaskResultVerdict,
-};
-use crate::runtime::workflow::messaging::{decode, encode};
-use crate::runtime::workflow::workflow_methods;
+use crate::runtime::workflow::actor::{ResultSource, TaskResultOutcome};
+use crate::runtime::workflow::messaging::encode;
+use crate::runtime::workflow::FailureOutcome;
 use crate::runtime::workflow::Scheduler;
 
 mod cancel;
 mod network_router;
 mod result_delivery;
 
+pub(crate) use cancel::apply_cancel_request;
 pub(crate) use network_router::{NetworkEventRouter, NetworkEventRouterConfig};
-use result_delivery::{start_pending_result_loop, PendingResult};
+use result_delivery::PendingResult;
 
 #[cfg(test)]
 use crate::runtime::network::DirectResponseChannel;
 
-/// 信号驱动的任务拉取。
+/// 批量预取任务：一次拉取最多 `limit` 个到本地 inflight 队列，队列空时阻塞在
+/// `TaskEnqueued` 信号上而不是忙轮询。
 ///
-/// 先 ``try_dequeue`` 拉取已入队任务；无任务时在调度唤醒信号的
-/// ``TaskEnqueued`` 专用 ``Notify`` 信号上 await，由 SchedulerActor 在
-/// ``enqueue`` 后经 ``InnerScheduler`` 内部的 ``notify_one()`` 唤醒。
-/// 无 sleep、无固定延迟、无 CPU 浪费。
-///
-/// # 为什么不直接调用 ``dequeue()``
-///
-/// ``dequeue()`` 会向 SchedulerActor 发送 ``DEQUEUE`` 消息，而
-/// SchedulerActor 的 ``handle_message`` 会调用 ``inner.dequeue().await``，
-/// 该方法在队列为空时阻塞。由于 Actor 单线程顺序处理消息，阻塞的
-/// DEQUEUE 会阻止后续 ENQUEUE 被处理，形成死锁。
-/// 通过 Notify 信号 + 非阻塞 ``try_dequeue`` 组合，Actor 每条消息
-/// 都能立即返回，Worker 也能在任务入队时立即被唤醒。
-///
-/// # 信号丢失安全性
-///
-/// ``Notify::notify_waiters()`` 仅唤醒当前正在等待的 Future，不存储信号。
-/// 若 notify 时无等待者，信号丢失。但这不影响正确性：Worker 每次被唤醒后
-/// 会循环 ``try_dequeue`` 直到队列空。关键场景是 Worker 正在 ``notified().await``
-/// 时收到 notify——此时立即唤醒。Worker 在处理任务期间（未 await）收到的
-/// notify 会丢失，但 Worker 完成当前任务后会再次 ``try_dequeue``，拉取到
-/// 期间入队的任务。
-///
-/// # 订阅竞态安全性
-///
-/// ``Notify`` 引用在 ``run()`` 的 ``ready`` 信号前获取（见 ``run`` 注释），
-/// 因此 ``serve()`` 返回后 ``submit_task`` 触发的 notify 不会被错过——
-/// Worker 进入循环后立即在 notify 上 await。
-async fn wait_for_task(
-    scheduler: &Arc<dyn Scheduler>,
-    fast: Option<&Arc<InnerScheduler>>,
-    notify: &Arc<tokio::sync::Notify>,
-) -> TaskDefinition {
-    loop {
-        // 直连路径：与 SchedulerActor 共享同一 InnerScheduler，出队不经过
-        // Actor 消息回传（大载荷 TaskDefinition 会超出响应解码上限）。
-        if let Some(inner) = fast {
-            if let Some(task) = inner.dequeue().await {
-                return task;
-            }
-        }
-        let dequeue_result = scheduler.try_dequeue().await;
-        if let Some(task) = dequeue_result {
-            return task;
-        }
-        // 无任务时等待 Notify 信号。信号由 SchedulerActor 在
-        // enqueue/enqueue_batch 后经 InnerScheduler::enqueue 内部的
-        // notify_one() 触发。
-        // notified().await 在收到 notify_waiters() 时返回，否则永久阻塞——
-        // shutdown 时 select! 的 cancel 分支会取消此 future。
-        //
-        // Notify 引用在 ready 信号前获取，不会因竞态错过信号。
-        // notify_waiters() 仅唤醒当前等待者，不存储许可——
-        // Worker 处理任务期间收到的 notify 会丢失，但下次 try_dequeue
-        // 仍会拉取已入队任务（见上方"信号丢失安全性"）。
-        notify.notified().await;
-    }
-}
-
-/// 批量 prefetch 任务：一次拉取最多 ``limit`` 个任务到本地 inflight 队列。
-///
-/// 与 ``wait_for_task`` 的单任务拉取相比，批量 prefetch 有两个性能优势：
-///
-/// 1. **减少 dequeue 调用次数**：每次 Actor 调用涉及消息编码/解码/通道往返，
-///    批量拉取将 N 次调用降为 1 次（当队列中有积压任务时）。
-/// 2. **解耦 dequeue 与 dispatch**：prefetch 后主循环可立即开始 dispatch，
-///    不必等待下一次 dequeue；同时 dispatcher 线程池能更快填满，提升并发度。
-///
-/// 队列空时退化为 ``wait_for_task`` 的等待语义：先 dequeue_batch 一次，
-/// 无任务则等待 Notify 信号唤醒。这避免了空队列时的忙轮询。
-///
-/// 返回值：始终返回非空 Vec（队列为空时阻塞直到有任务）。
+/// 批量的收益与信号丢失的兜底见 `docs/architecture/worker-model.md`「批量预取」。
+/// 返回值恒非空；`limit` 恒 ≥ 1（`prefetch_min` 已归一化）。
 async fn prefetch_tasks(
     scheduler: &Arc<dyn Scheduler>,
-    fast: Option<&Arc<InnerScheduler>>,
     notify: &Arc<tokio::sync::Notify>,
     limit: usize,
 ) -> Vec<TaskDefinition> {
-    if limit == 0 {
-        // limit=0 退化为单任务模式：拉一个返回。
-        return vec![wait_for_task(scheduler, fast, notify).await];
-    }
     loop {
-        // 先尝试批量拉取：若队列有积压，一次拉满 limit。
-        // dequeue_batch 在队列为空时返回空 Vec（不阻塞），故需配合信号等待。
-        let batch = if let Some(inner) = fast {
-            inner.dequeue_batch(limit).await
-        } else {
-            scheduler.dequeue_batch(limit).await
-        };
-        if !batch.is_empty() {
-            return batch;
+        match scheduler.dequeue_batch(limit).await {
+            Ok(batch) if !batch.is_empty() => return batch,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "scheduler dequeue_batch failed; backing off");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
         }
         // 队列空：等待 Notify 信号唤醒，避免忙轮询。
-        // 收到信号后下一轮 loop 重新 dequeue_batch。
         notify.notified().await;
     }
 }
-
-/// 结果回灌 actor 调用的重试次数与退避基数。
-///
-/// 只覆盖传输级失败（actor 不可达）：Python 结果泵已经消费了该事件，没有
-/// 第二条路径再上报一次，失败即工作流节点永久停在 Running。
-const RESULT_INGEST_MAX_ATTEMPTS: usize = 3;
-const RESULT_INGEST_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 
 /// 直提任务租约检查间隔。
 ///
 /// 只影响"发现过期"的延迟，不影响任务本身的超时语义；与节点失联判定窗口
 /// （`failure_timeout_ms`）相互独立。
 const STANDALONE_LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-
-/// 当前 epoch 毫秒；时钟早于 epoch 时退化为 0。
-fn epoch_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64)
-}
 
 /// 远端转发失败 / submit-only 回退重入队的每任务弹跳上限。
 ///
@@ -183,6 +92,14 @@ impl WorkerState {
     }
 }
 
+/// 把并发容量计数安全收窄到 `u32`（心跳/回调视图的字段宽度）。
+fn capacity_pair(available: usize, max: usize) -> (u32, u32) {
+    (
+        u32::try_from(available).unwrap_or(u32::MAX),
+        u32::try_from(max).unwrap_or(u32::MAX),
+    )
+}
+
 /// 单节点任务执行器。
 ///
 /// Worker 同时处理本地任务执行和跨节点任务转发。它持有 scheduler、dispatcher、
@@ -190,22 +107,17 @@ impl WorkerState {
 /// 主要执行面。Worker 自身不拥有 workflow 状态；workflow 推进由
 /// `WorkflowActor`/`Orchestrator` 负责。
 pub struct Worker {
+    /// payload 签名密钥：远端结果回灌的 Completed 载荷在投递进结果泵前验签
+    /// （结果方向完整性——框架契约承诺）。空 = 禁用（开发模式）。
+    signing_key: Vec<u8>,
     node_id: NodeId,
     network: Arc<dyn Transport>,
     scheduler: Arc<dyn Scheduler>,
-    /// 调度器共享内部状态（与 SchedulerActor 同一 Arc）。出队直连路径：
-    /// `TaskDefinition` 内嵌任务载荷，经 Actor 消息回传受 `decode_postcard`
-    /// 4MiB 上限约束，超限任务的出队响应会解码失败——直连共享队列绕过该
-    /// 限制。`None`（无 fast path 的测试桩调度器）时退化为 Actor 消息协议。
-    fast_scheduler: Option<Arc<InnerScheduler>>,
-    /// SchedulerActor 的 id，用于 shutdown 时同步等待 Actor 退出。
-    /// `None` 表示 Worker 未绑定 SchedulerActor（仅用于不启动 Actor 系统的测试路径）。
-    scheduler_actor_id: Option<crate::common::ActorId>,
     /// 观测 tap：Worker 生命周期事件（draining/drained/stopped）。
     tap: EventTap,
     /// 任务结果 correctness 通道：TaskStarted 与终态事件发布端。
     result_feed: TaskResultFeed,
-    /// 入队唤醒信号（与 SchedulerActor 的 InnerScheduler 共享同一实例）。
+    /// 入队唤醒信号：与任务队列持有的 `Notify` 是同一实例。
     task_notify: Arc<tokio::sync::Notify>,
     task_dispatcher: Arc<dyn TaskDispatcher>,
     actor_system: Option<Arc<ActorSystem>>,
@@ -294,8 +206,14 @@ pub enum TaskReportVerdict {
     Retry { delay_ms: u64 },
     /// 终局失败：句柄应结算为失败并发布失败终态。
     FinalFailure,
-    /// 无动作：完成 / 取消已入账、迟到重复失败被忽略、或编排未绑定
-    ///（降级）。句柄由既有事件路径结算，迟到重复失败下保持等待。
+    /// 迟到重复失败被忽略：重试仍在途，真实终态会经后续结果帧到达，
+    /// 句柄必须保持等待。若结算为失败，之后到达的真实终态将找不到句柄。
+    Ignored,
+    /// 结果所属派发代数已被放弃（fencing 拒绝）：新一代结果仍在途，
+    /// 句柄必须保持等待，不得用本代结果结算。
+    Superseded,
+    /// 无动作：完成 / 取消已入账、淘汰守卫丢弃、或编排未绑定（降级）。
+    /// 后续不会再有任何结果帧，句柄应立即结算。
     #[default]
     NoAction,
 }
@@ -309,15 +227,16 @@ pub struct WorkerChannels {
     pub tap: EventTap,
     /// 任务结果 correctness 通道：TaskStarted 与终态事件发布端。
     pub result_feed: TaskResultFeed,
-    /// 入队唤醒信号（与 SchedulerActor 的 InnerScheduler 共享同一实例）。
+    /// 入队唤醒信号：与任务队列持有的 `Notify` 是同一实例。
     pub task_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Worker {
     /// 构造一个未绑定 ActorSystem 的 Worker。
     ///
-    /// Builder 随后会通过 `with_*` 方法注入 SchedulerActor id、WorkflowActor id、
+    /// Builder 随后会通过 `with_*` 方法注入 WorkflowActor id、
     /// FailoverManager 和容量回调。测试也可直接使用该构造器创建最小 Worker。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         node_id: NodeId,
         network: Arc<dyn Transport>,
@@ -325,6 +244,7 @@ impl Worker {
         scheduler: Arc<dyn Scheduler>,
         task_dispatcher: Arc<dyn TaskDispatcher>,
         config: &WorkerConfig,
+        signing_key: Vec<u8>,
         tokio_handle: tokio::runtime::Handle,
     ) -> Self {
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -337,9 +257,8 @@ impl Worker {
         Self {
             node_id,
             network,
+            signing_key,
             scheduler,
-            fast_scheduler: None,
-            scheduler_actor_id: None,
             tap: channels.tap,
             result_feed: channels.result_feed,
             task_notify: channels.task_notify,
@@ -386,46 +305,42 @@ impl Worker {
         &self.quota_tracker
     }
 
+    /// soft-drain 标志：为 `true` 时本地路由不再选择本节点，在途任务继续完成。
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// batch/array job 逐项进度计数器句柄。
     pub fn batch_tracker(&self) -> &Arc<crate::runtime::batch::BatchTracker> {
         &self.batch_tracker
     }
 
-    /// 设置底层 SchedulerActor 的 id，供 `Runtime::shutdown` 同步等待 Actor 退出。
-    pub fn with_scheduler_actor_id(mut self, id: crate::common::ActorId) -> Self {
-        self.scheduler_actor_id = Some(id);
-        self
-    }
-
-    /// 返回 SchedulerActor 的 id（若使用 Actor-backed scheduler）。
-    pub fn scheduler_actor_id(&self) -> Option<&crate::common::ActorId> {
-        self.scheduler_actor_id.as_ref()
-    }
-
+    /// 测试专用：直接改写并发上限（生产走 `WorkerConfig::max_concurrent_tasks`）。
+    #[cfg(test)]
     pub fn with_max_concurrent_tasks(mut self, max: usize) -> Self {
         self.max_concurrent_tasks = Arc::new(std::sync::atomic::AtomicUsize::new(max));
         self.running_tasks = Arc::new(tokio::sync::Semaphore::new(max));
         self
     }
 
-    /// 运行时调整最大并发任务数。
+    /// 运行时调整最大并发任务数，返回请求是否生效。
     ///
     /// **仅支持扩容**（new_max > 当前值）：通过 `Semaphore::add_permits` 增加可用槽位。
-    /// 缩容（new_max < 当前值）不受支持——Tokio `Semaphore` 不支持减少 permits，
-    /// 已运行的在途任务会继续执行直到完成。若需要缩容，建议重启 Worker。
+    /// 缩容（new_max <= 当前值）不受支持——Tokio `Semaphore` 不支持减少 permits，
+    /// 已运行的在途任务会继续执行直到完成。需要缩容时重启 Worker。
     ///
     /// 调用后立即生效，后续任务可使用新增的槽位。`capacity_callback`（若设置）
     /// 会被触发以通知 failover 层新的容量。
-    pub fn set_max_concurrent_tasks(&self, new_max: usize) {
+    pub fn set_max_concurrent_tasks(&self, new_max: usize) -> bool {
         use std::sync::atomic::Ordering;
         let current = self.max_concurrent_tasks.load(Ordering::Acquire);
         if new_max <= current {
             tracing::warn!(
                 new_max,
                 current_max = current,
-                "set_max_concurrent_tasks: shrink not supported, ignoring"
+                "set_max_concurrent_tasks: shrink not supported, ignored"
             );
-            return;
+            return false;
         }
         let diff = new_max - current;
         self.running_tasks.add_permits(diff);
@@ -436,13 +351,28 @@ impl Worker {
             "max_concurrent_tasks expanded via add_permits"
         );
         self.notify_capacity();
+        true
     }
 
+    /// Prefetch 批量大小：当前并发上限钳制到 `[prefetch_min, prefetch_max]`。
+    ///
+    /// 每轮 prefetch 现算（一次原子读）：扩容后批量随之提高，不会被启动时的
+    /// 旧上限限制首轮吞吐。`prefetch_max` 构造时已归一化为 >= `prefetch_min`。
+    fn prefetch_batch_size(&self) -> usize {
+        self.max_concurrent_tasks
+            .load(std::sync::atomic::Ordering::Acquire)
+            .clamp(self.prefetch_min, self.prefetch_max)
+    }
+
+    /// 测试专用：覆盖单任务超时（生产走 `WorkerConfig::default_task_timeout`）。
+    #[cfg(test)]
     pub fn with_task_timeout(mut self, timeout: Duration) -> Self {
         self.task_timeout = timeout;
         self
     }
 
+    /// 测试专用：覆盖 drain 超时（生产走 `WorkerConfig::drain_timeout`）。
+    #[cfg(test)]
     pub fn with_drain_timeout(mut self, timeout: Duration) -> Self {
         self.drain_timeout = timeout;
         self
@@ -485,7 +415,7 @@ impl Worker {
         self
     }
 
-    /// 设置节点拓扑角色（`RuntimeBuilder::with_role` 可覆盖配置）。
+    /// 设置节点拓扑角色；由 `RuntimeBuilder` 在构造期根据 `config.worker.role` 调用。
     pub fn with_role(mut self, role: crate::common::NodeRole) -> Self {
         self.role = role;
         self
@@ -536,14 +466,6 @@ impl Worker {
 
     pub fn node_id(&self) -> &NodeId {
         &self.node_id
-    }
-
-    pub fn network(&self) -> &Arc<dyn Transport> {
-        &self.network
-    }
-
-    pub fn scheduler(&self) -> &dyn Scheduler {
-        &*self.scheduler
     }
 
     /// 等待全部在途任务完成（领满并发槽位信号量），受 `drain_timeout` 钳制。
@@ -597,6 +519,7 @@ impl Worker {
             network,
             result_feed: &self.result_feed,
             pending_results: pending_tx,
+            signing_key: &self.signing_key,
         };
         // 排空剩余排队 task — 由于 scheduler 已关闭，新入队会被拒绝，
         // 已排队任务直接丢弃。每个被丢弃任务必须发布 Cancelled 完成事件：
@@ -645,18 +568,34 @@ impl Worker {
         self.mark_stopped();
     }
 
-    /// drain/关闭路径的出队：优先直连共享队列（大载荷安全），否则退化 trait。
-    async fn try_dequeue_drain(&self) -> Option<TaskDefinition> {
-        if let Some(inner) = &self.fast_scheduler {
-            return inner.try_dequeue().await;
-        }
-        self.scheduler.try_dequeue().await
+    /// drain 的统一收尾序列：等在途任务 → 排空队列 → 唤醒子任务退出。
+    ///
+    /// loop-top 状态检查与 cancel 监视分支共用，保证 busy 与 idle Worker 的
+    /// 关闭路径只维护一份顺序。
+    async fn finish_drain(
+        &self,
+        network: &dyn crate::runtime::network::Transport,
+        pending_tx: &tokio::sync::mpsc::Sender<PendingResult>,
+        inflight: &mut std::collections::VecDeque<TaskDefinition>,
+    ) -> Result<()> {
+        self.wait_running_tasks_drain().await;
+        self.drain_finalize(network, pending_tx, inflight).await;
+        // 通知子任务（network event loop、retry loop）退出，否则
+        // `rt.shutdown_timeout` 会等待完整超时。send 失败仅当所有 receiver
+        // 已 drop（子任务已退出），无需处理。
+        let _ = self.cancel.send(true);
+        Ok(())
     }
 
-    /// 注入调度器共享内部状态（大载荷直连出队路径，见 [`Worker::fast_scheduler`]）。
-    pub(crate) fn with_fast_scheduler(mut self, inner: Arc<InnerScheduler>) -> Self {
-        self.fast_scheduler = Some(inner);
-        self
+    /// drain/关闭路径的出队。
+    async fn try_dequeue_drain(&self) -> Option<TaskDefinition> {
+        match self.scheduler.try_dequeue().await {
+            Ok(task) => task,
+            Err(e) => {
+                tracing::error!(error = %e, "scheduler try_dequeue failed during drain");
+                None
+            }
+        }
     }
 
     /// 返回 scheduler 的 `Arc` 克隆，供其他子系统（如 FailoverManager）共享调度入口。
@@ -671,49 +610,25 @@ impl Worker {
 
     /// 取消任务：运行中则置位其 `cancel_flag`；尚未进入执行则登记「派发前取消」。
     ///
-    /// 这是低层运行时取消入口。任务尚在调度器队列中（主循环尚未预注册
-    /// `cancel_flag`）时，把请求登记到「派发前取消」注册表（`cancelled_tasks`）：
-    /// 主循环取出该任务时据此短路为 `TaskCompletion::Cancelled`，不执行任务体。
+    /// 本地与远端两条取消路径都必须双写（置 flag + 登记注册表），只置 flag 会让
+    /// 未进执行的任务被静默漏掉；理由见 `docs/architecture/worker-model.md`
+    /// 「取消模型」。
     ///
-    /// **为什么必须双写**：远端与本地取消路径都须「置 flag +
-    /// 登记注册表」双写（见 `runtime/network_router.rs` 的 `TopicRoute::Cancel`）。
-    /// 只置 flag 时，未进执行的任务没有 flag 可置，本地取消请求因此
-    /// 被静默丢弃——任务照常执行到完成，`propagate=True` 的级联取消形同虚设。
-    ///
-    /// 返回 `true` 表示存在运行中的任务且已置位取消标志；返回 `false` 表示没有
-    /// 运行中的任务（请求可能已登记待派发前拦截，也可能该 task_id 不存在——
-    /// worker 侧不持有队列所有权，无法区分；登记条目由 TTL 清理循环兜底）。
-    pub fn cancel_task(&self, task_id: &str) -> bool {
-        let running = {
-            let flags = self.cancel_flags.lock();
-            match flags.get(task_id) {
-                Some(flag) => {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                    true
-                }
-                None => false,
-            }
-        };
-        let mut registered_new = false;
-        if !running {
-            let mut pending = self.cancelled_tasks.lock();
-            // 仅新插入时增加 pending 计数；重复取消不重复计数（与远端路径一致）。
-            registered_new = pending
-                .insert(task_id.to_string(), Instant::now())
-                .is_none();
-            if registered_new {
-                crate::metrics::inc_cancelled_tasks_pending();
-            }
-        }
-        // 指标口径是「确认的取消」：flag 命中或登记新插入。task_id 不存在
-        // 的取消请求不计入，避免取消计数 ≥ 实际取消数的乐观偏差。
-        if running || registered_new {
-            crate::metrics::inc_tasks_cancelled();
-        }
-        running
+    /// 返回 `true` 表示存在运行中的任务且已置位取消标志；`false` 表示没有运行中
+    /// 的任务（请求可能已登记待派发前拦截，也可能 task_id 不存在——worker 侧不
+    /// 持有队列所有权，无法区分；登记条目由 TTL 清理循环兜底）。
+    /// 请求取消任务；`force_after_ms > 0` 时把强制清理宽限一并下发到执行进程。
+    pub fn cancel_task(&self, task_id: &str, force_after_ms: u32) -> bool {
+        cancel::apply_cancel_request(
+            &self.cancel_flags,
+            &self.cancelled_tasks,
+            task_id,
+            force_after_ms,
+        )
     }
 
-    /// 记录一次重入队弹跳；超过 [`MAX_REROUTE_BOUNCES`] 时清除计数并返回 `true`。
+    /// 记录一次重入队弹跳；第 `MAX_REROUTE_BOUNCES + 1` 次（计数 > 上限）时
+    /// 清除计数并返回 `true`。
     ///
     /// 返回 `true` 表示调用方应将任务转为 Failed（不再重入队）。
     fn record_reroute_bounce(&self, task_id: &str) -> bool {
@@ -760,50 +675,21 @@ impl Worker {
         self.state.subscribe()
     }
 
-    /// 将任务标记为目标节点并入队。
-    ///
-    /// # Errors
-    ///
-    /// 如果底层 scheduler 已关闭或无法接收任务，返回错误。
-    pub async fn schedule_task(&self, mut task: TaskDefinition, target_node: NodeId) -> Result<()> {
-        task.target_node = Some(target_node);
-        self.scheduler.enqueue(task).await?;
-        Ok(())
-    }
-
     /// 上报本地 flow 任务的终态结果（Rust 侧桥）。
     ///
-    /// # 为什么需要这条桥
+    /// 结果经 `ON_TASK_RESULT` 回灌本地 `WorkflowActor`，随后落实 orchestrator 的
+    /// 裁决并返回 [`TaskReportVerdict`]。为何必须由 Python 侧发起、各裁决对提交方
+    /// 句柄的含义见 `docs/architecture/execution-model.md`「结果回灌与裁决」。
     ///
-    /// 本地 worker 的结果帧正文**对 Rust 不透明**：业务失败由 worker 编码进
-    /// 正文（`dumps((False, exc))`），`ProcessTaskDispatcher` 对成功与失败都返回
-    /// `Ok(Ok(body))`。因此只有 Python 侧能区分二者，编排推进与重试裁决必须由
-    /// Python 事件泵解析后经本方法发起（见 `settle_local_completion` 的说明）。
-    ///
-    /// # 行为
-    ///
-    /// 结果经 `ON_TASK_RESULT` 回灌本地 `WorkflowActor`，随后落实
-    /// orchestrator 的裁决：
-    /// - 裁决为「重试」→ 按 `delay_ms` 延迟把重试任务入队本节点调度器，返回
-    ///   [`TaskReportVerdict::Retry`]（Python 侧据此保持提交方句柄等待，不发布
-    ///   失败事件）；
-    /// - 终局失败 → [`TaskReportVerdict::FinalFailure`]（句柄结算为失败）；
-    /// - 迟到重复失败被忽略 → [`TaskReportVerdict::NoAction`]（结果回灌是
-    ///   at-least-once，重复失败不得翻转已裁决状态，句柄保持等待）；
-    /// - 完成 / 取消入账 → [`TaskReportVerdict::NoAction`]。
-    ///
-    /// `workflow_id` 为空（独立 `@task` 直调，非编排任务）时不做任何事。
-    ///
-    /// # 降级
-    ///
-    /// 未绑定 `ActorSystem` / `WorkflowActor`（不启动 Actor 系统的 Worker 测试
-    /// 路径）时返回无裁决（[`TaskReportVerdict::NoAction`]）：编排是可选能力，
-    /// 缺失不应让任务本身失败——与本地事件发布路径的降级语义一致。
+    /// `workflow_id` 为空（独立 `@task` 直调，非编排任务）时返回
+    /// [`TaskReportVerdict::NoAction`]；未绑定 `ActorSystem`（Worker 测试路径）
+    /// 同样返回无裁决——编排是可选能力，缺失不应让任务本身失败。
     ///
     /// # Errors
     ///
-    /// 结果编码失败、Actor 调用失败或 workflow 拒绝结果时返回错误，由调用方
-    /// （Python 事件泵）记录并继续——句柄侧仍有事件路径兜底。
+    /// 结果编码失败或 actor 调用在传输级重试耗尽（actor 不可达）时返回错误，由
+    /// 调用方（Python 事件泵）记录并继续——句柄侧仍有事件路径兜底。actor 明确
+    /// 拒绝（业务 error envelope）是确定性答复，返回无裁决而非错误。
     pub async fn report_task_result(
         &self,
         workflow_id: &WorkflowId,
@@ -823,66 +709,33 @@ impl Worker {
             );
             return Ok(TaskReportVerdict::NoAction);
         };
-        let payload = encode(&(
-            workflow_id.clone(),
-            task_id.clone(),
-            outcome,
-            Some(attempt),
+        let verdict = ingest_task_result_verdict(
+            actor_system,
+            workflow_actor_id,
+            workflow_id,
+            task_id,
+            &outcome,
+            attempt,
             ResultSource::Local,
-        ))?;
-        // 传输级失败重试：本方法由 Python 结果泵调用，泵已经把该事件出队——
-        // 上报失败没有第二条路径再送一次，工作流节点会永久停在 Running。
-        // 只重试「actor 不可达」（`Err`）；actor 明确拒绝（`result.error`：
-        // 工作流已终态 / 已淘汰 / 路由错误）是确定性答复，重试只会放大负载。
-        let mut failures = 1usize;
-        let result = loop {
-            match actor_system
-                .call(
-                    workflow_actor_id,
-                    workflow_methods::ON_TASK_RESULT,
-                    payload.clone(),
-                )
-                .await
-            {
-                Ok(result) => break result,
-                Err(e) if failures < RESULT_INGEST_MAX_ATTEMPTS => {
-                    tracing::warn!(
-                        task_id = %task_id.as_str(),
-                        attempt = failures,
-                        error = %e,
-                        "report_task_result: workflow actor call failed; retrying"
-                    );
-                    tokio::time::sleep(
-                        RESULT_INGEST_RETRY_BASE_DELAY.saturating_mul(1 << (failures - 1)),
-                    )
-                    .await;
-                    failures += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        };
-        if let Some(error) = result.error {
-            return Err(ActantError::from(error));
-        }
-        // 响应载荷是编码后的 `TaskResultVerdict`（三态裁决）。空载荷意味着
-        // 协议被破坏（生产 handler 总是 encode），显性化「裁决丢失」而不是
-        // 静默当终局——按无动作处理，句柄由既有事件路径兜底。
-        let verdict: TaskResultVerdict = if result.payload.is_empty() {
-            tracing::warn!("empty ON_TASK_RESULT response payload; treating verdict as no-action");
-            return Ok(TaskReportVerdict::NoAction);
-        } else {
-            decode(&result.payload)?
-        };
+        )
+        .await?;
         let (task, delay_ms) = match verdict {
-            TaskResultVerdict::Retry(task, delay_ms) => (*task, delay_ms),
-            TaskResultVerdict::FinalFailure => return Ok(TaskReportVerdict::FinalFailure),
-            // Settled（完成/取消入账）与 Ignored（迟到重复失败）对句柄
-            // 均无动作：前者由事件路径结算，后者保持等待等真实终态。
-            TaskResultVerdict::Settled | TaskResultVerdict::Ignored => {
-                return Ok(TaskReportVerdict::NoAction)
-            }
+            // 裁决丢失（空载荷 / 解码失败）或 actor 确定性拒绝：不会再有
+            // 结果帧，按无动作处理，句柄由既有事件路径兜底。
+            None => return Ok(TaskReportVerdict::NoAction),
+            Some(FailureOutcome::Retry(task, delay_ms)) => (*task, delay_ms),
+            Some(FailureOutcome::Final) => return Ok(TaskReportVerdict::FinalFailure),
+            // Ignored（迟到重复失败被忽略）：重试在途，真实终态会经后续
+            // 结果帧到达，句柄保持等待。
+            Some(FailureOutcome::Ignored) => return Ok(TaskReportVerdict::Ignored),
+            // Superseded（本代已被放弃）：新代结果仍在途，句柄保持等待。
+            Some(FailureOutcome::Superseded) => return Ok(TaskReportVerdict::Superseded),
+            // Settled（淘汰守卫 / 取消入账 / 完成入账）：不会再有结果帧，
+            // 句柄必须结算，否则已淘汰工作流的上报会让提交方永久等待。
+            Some(FailureOutcome::Settled) => return Ok(TaskReportVerdict::NoAction),
         };
         let scheduler = self.scheduler.clone();
+        let result_feed_for_reenqueue = self.result_feed.clone();
         // 延迟入队由独立 task 承担：调用方（Python 事件泵）不阻塞，句柄等待
         // 语义与旧 worker 层重试一致——重试耗尽前提交方见不到失败。
         //
@@ -898,39 +751,33 @@ impl Worker {
                 vec![task],
                 Duration::ZERO,
                 "orchestrator-driven retry task (local result report)",
+                &result_feed_for_reenqueue,
             )
             .await;
         });
         Ok(TaskReportVerdict::Retry { delay_ms })
     }
 
-    /// 查询当前网络视图中的 peer 节点。
-    ///
-    /// # Errors
-    ///
-    /// 如果底层传输查询失败，返回网络错误。
-    pub async fn discover_peers(&self) -> Result<Vec<NodeId>> {
-        let peers = self.network.discover_peers().await?;
-        Ok(peers.into_iter().map(|p| NodeId::from(p.0)).collect())
-    }
-
     /// 运行 Worker 主循环直到收到 shutdown 信号。
     ///
-    /// 主循环负责网络订阅、远端取消清理、任务出队、并发槽位控制、本地执行、
-    /// 远端转发和结果投递。该函数通常由 PyO3 `serve()` 或 runtime 后台任务调用。
+    /// 主循环负责远端取消清理、任务出队、并发槽位控制、本地执行、
+    /// 远端转发和结果投递（topic 订阅由 build 期 [`Self::subscribe_topics`]
+    /// fail-fast 完成）。该函数通常由 PyO3 `serve()` 或 runtime 后台任务调用。
     ///
     /// # Errors
     ///
     /// 当前实现会尽量把单任务错误转换为 task lifecycle 事件并继续运行；
     /// 只有主循环初始化或不可恢复的运行时错误才会返回 `Err`。
     pub async fn run(&self) -> Result<()> {
-        // P2P 订阅在后台执行，不阻塞本地任务执行循环。
-        // 网络订阅可能因 P2P 发现延迟而耗时；任务执行不应等待它。
-        self.spawn_subscribe_topics();
         self.notify_capacity();
         self.start_network_event_loop();
         self.start_cancelled_tasks_cleanup_loop();
-        let pending_tx = self.start_pending_result_loop();
+        let pending_tx = result_delivery::start_pending_result_loop(
+            self.network.clone(),
+            self.cancel_rx.clone(),
+            self.result_retry_base_delay,
+            self.pending_result_channel_capacity,
+        );
         // 获取 TaskEnqueued 唤醒信号的 Arc<Notify> 引用。
         // Notify 无队列、无丢弃：notify_waiters() 唤醒所有正在
         // .notified().await 的 Worker。ready 信号前获取确保：
@@ -951,55 +798,52 @@ impl Worker {
     ///
     /// 由 PyO3 ``serve()`` 在 tokio runtime 上 ``block_on`` 调用，
     /// 事件驱动：基于 ``watch`` channel 的状态变更，无轮询、无固定延迟。
-    /// 若 ``run()`` 因 spawn 失败或早退未发送就绪信号，
-    /// ``watch::Sender`` 在 Worker drop 时被释放，``changed()`` 返回 Err，
-    /// 等待立即返回——不会永久阻塞。
+    ///
+    /// # Errors
+    ///
+    /// ``run()`` 在设置就绪标志前退出（守护循环无法启动）时返回
+    /// [`ActantError::InvalidState`]：此时提交通道仍可接收，但没有任何任务
+    /// 执行循环会消费它，调用方必须在启动点显式失败而不是假装就绪。
     pub async fn wait_for_ready(&self) -> Result<()> {
         let mut rx = self.ready.subscribe();
         if *rx.borrow() {
             return Ok(());
         }
-        // `changed()` 在 Sender 被关闭时返回 Err，自然解除阻塞。
-        // Err 路径表示 run() 在就绪前已退出（spawn 失败等），返回 Ok
-        // 让 serve() 完成；后续 submit 会因 worker 未就绪而显式失败。
-        let _ = rx.changed().await;
-        Ok(())
+        // `changed()` 返回 Err = sender 在就绪前被 drop（run() 未运行到设置标志）。
+        rx.changed().await.map_err(|_| {
+            ActantError::InvalidState(
+                "worker exited before becoming ready; the task execution loop was never started"
+                    .into(),
+            )
+        })
     }
 
-    /// 诊断方法：检查 worker 是否已就绪（ready=true）。
+    /// 诊断方法：检查 worker 是否已就绪（ready=true）。供 Rust 嵌入方轮询。
     pub fn is_ready(&self) -> bool {
         *self.ready.borrow()
     }
 
-    /// 在 tokio 后台 spawn P2P topic 订阅。非阻塞。
-    fn spawn_subscribe_topics(&self) {
-        let network = self.network.clone();
-        let node_id = self.node_id.clone();
-        let mut cancel = self.cancel_rx.clone();
-        let tokio_handle = self.tokio_handle.clone();
-        tokio_handle.spawn(async move {
-            let topics = [
-                Topic::task(&node_id),
-                Topic::workflow_state_req(),
-                Topic::workflow_state_resp(),
-                Topic::from(crate::common::wire::constants::TOPIC_CANCEL),
-            ];
-            for topic in &topics {
-                tracing::info!("subscribing to topic: {}", topic);
-                tokio::select! {
-                    _ = cancel.changed() => {
-                        tracing::info!("subscribe_topics cancelled during shutdown");
-                        return;
-                    }
-                    r = network.subscribe(topic.as_str()) => {
-                        if let Err(e) = r {
-                            tracing::warn!(error = %e, "subscribe to topic {} failed", topic);
-                        }
-                    }
-                }
-            }
-            tracing::info!("subscribe_topics completed");
-        });
+    /// 订阅本节点全部 P2P topic。
+    ///
+    /// 由 build 期调用并 fail-fast（与 failover 的 `subscribe_topics` 同一模式）：
+    /// 任一 topic 订阅失败都会让本节点永久收不到对应控制面消息（状态同步、
+    /// 远端取消），不应静默降级为 warn 后继续运行。
+    ///
+    /// # Errors
+    ///
+    /// 任一 topic 订阅失败时原样上抛，build 必须失败。
+    pub async fn subscribe_topics(&self) -> Result<()> {
+        let topics = [
+            Topic::workflow_state_req(),
+            Topic::workflow_state_resp(),
+            Topic::from(crate::common::wire::constants::TOPIC_CANCEL),
+        ];
+        for topic in &topics {
+            tracing::info!("subscribing to topic: {}", topic);
+            self.network.subscribe(topic.as_str()).await?;
+        }
+        tracing::info!("subscribe_topics completed");
+        Ok(())
     }
 
     fn start_network_event_loop(&self) {
@@ -1014,6 +858,7 @@ impl Worker {
             failover: self.failover.clone(),
             cancel_flags: self.cancel_flags.clone(),
             cancelled_tasks: self.cancelled_tasks.clone(),
+            signing_key: self.signing_key.clone(),
         });
         let network = self.network.clone();
         let mut event_cancel = self.cancel_rx.clone();
@@ -1027,7 +872,12 @@ impl Worker {
                     }
                     event = network.recv_event() => {
                         let Some(event) = event else {
-                            continue;
+                            // 通道关闭（Transport 已释放）：继续 recv 会立即重复返回
+                            // None 形成忙等，直接退出事件循环。
+                            tracing::info!(
+                                "network event channel closed; stopping worker event loop"
+                            );
+                            break;
                         };
                         router.handle(event).await;
                     }
@@ -1042,17 +892,6 @@ impl Worker {
             self.cancelled_tasks.clone(),
             self.cancel_rx.clone(),
         );
-    }
-
-    fn start_pending_result_loop(&self) -> tokio::sync::mpsc::Sender<PendingResult> {
-        // retry 通道容量是本函数的合法参数（背压队列），与已删除的
-        // publish_task_completion 死参数无关。
-        start_pending_result_loop(
-            self.network.clone(),
-            self.cancel_rx.clone(),
-            self.result_retry_base_delay,
-            self.pending_result_channel_capacity,
-        )
     }
 
     async fn run_task_execution_loop(
@@ -1071,42 +910,43 @@ impl Worker {
         let cancel_flags = self.cancel_flags.clone();
         let cancelled_tasks = self.cancelled_tasks.clone();
 
-        // Prefetch 批量大小：取 max_concurrent_tasks 与 [prefetch_min, prefetch_max]
-        // 区间的钳制值（默认 [16, 64]）。一次拉取多个任务到本地 inflight，
-        // 避免每任务一次 dequeue 调用；上限防止过度 prefetch 占用调度器内存。
-        // prefetch_max 在构造时已归一化为 >= prefetch_min，clamp 不会 panic。
-        let prefetch_limit = {
-            let mc = self
-                .max_concurrent_tasks
-                .load(std::sync::atomic::Ordering::Acquire);
-            mc.clamp(self.prefetch_min, self.prefetch_max)
-        };
-
         // 本地 inflight 队列：prefetch 拉取的任务暂存于此，主循环从中取任务 dispatch。
         // 当队列为空时触发下一次 prefetch。这使 dequeue 与 dispatch 解耦：
         // dispatch 一个任务的同时，下一批任务已在 inflight 中等待。
         let mut inflight: std::collections::VecDeque<TaskDefinition> =
-            std::collections::VecDeque::with_capacity(prefetch_limit);
+            std::collections::VecDeque::with_capacity(self.prefetch_min);
+
+        // 循环外复用同一 Receiver：`Sender::subscribe()` 每次都会分配并登记
+        // 订阅者，放在每任务路径上属无谓开销。`borrow()` 读取的是当前值，
+        // 与每轮新建 Receiver 语义一致。
+        let state_rx = self.state.subscribe();
+
+        // 租约扫描的时间门控：检查点仍在循环顶部（有 inflight 持续派发时也
+        // 按期检查），但扫描本身至多每 STANDALONE_LEASE_CHECK_INTERVAL 执行
+        // 一次——高派发速率下 `take_expired_standalone` 的全量遍历不再是
+        // 每任务一次的 O(N)。
+        let mut last_lease_scan: Option<std::time::Instant> = None;
 
         loop {
-            if *self.state.subscribe().borrow() == WorkerState::Draining {
+            if *state_rx.borrow() == WorkerState::Draining {
                 // 与 cancel 监视分支同一语义：先等在途任务结束（不等就宣告
                 // WorkerDrained 会让 failover 侧提前接管，形成重复执行窗口），
                 // 再统一收尾。主循环处于迭代中（在途任务非空）时也会走到这里。
-                self.wait_running_tasks_drain().await;
-                self.drain_finalize(network.as_ref(), pending_tx, &mut inflight)
+                return self
+                    .finish_drain(network.as_ref(), pending_tx, &mut inflight)
                     .await;
-                // 通知子任务（network event loop、retry loop）退出。
-                // 否则 rt.shutdown_timeout 会等待完整的 5s。
-                // cancel.send 失败仅当所有 receiver 已 drop（子任务已退出）。
-                let _ = self.cancel.send(true);
-                return Ok(());
             }
 
             // 直提任务租约检查点：远端执行超时未回结果则重新入队。
-            // 放在循环顶部，保证有 inflight 任务持续 dispatch 时也按期检查。
-            self.expire_standalone_leases(&node_id, network.clone(), pending_tx)
-                .await;
+            // 放在循环顶部，保证有 inflight 任务持续 dispatch 时也按期检查；
+            // 扫描经时间门控限频（见 last_lease_scan）。
+            let lease_scan_due =
+                last_lease_scan.is_none_or(|t| t.elapsed() >= STANDALONE_LEASE_CHECK_INTERVAL);
+            if lease_scan_due {
+                self.expire_standalone_leases(&node_id, network.clone(), pending_tx)
+                    .await;
+                last_lease_scan = Some(std::time::Instant::now());
+            }
 
             // 取下一个任务：优先从 inflight 队列取（避免 dequeue 调用）；
             // inflight 空时触发 prefetch 批量拉取。
@@ -1120,13 +960,15 @@ impl Worker {
                         self.mark_draining();
                         // 与 loop-top Draining 分支共用同一收尾（等待 + 排空 +
                         // 宣告），busy 与 idle Worker 的关闭语义一致。
-                        self.wait_running_tasks_drain().await;
-                        self.drain_finalize(network.as_ref(), pending_tx, &mut inflight)
+                        return self
+                            .finish_drain(network.as_ref(), pending_tx, &mut inflight)
                             .await;
-                        let _ = self.cancel.send(true);
-                        return Ok(());
                     }
-                    batch = prefetch_tasks(&self.scheduler, self.fast_scheduler.as_ref(), task_enqueued_notify, prefetch_limit) => Some(batch),
+                    batch = prefetch_tasks(
+                        &self.scheduler,
+                        task_enqueued_notify,
+                        self.prefetch_batch_size(),
+                    ) => Some(batch),
                     // 空闲时也要周期性回到循环顶部检查租约，避免等待新任务期间
                     // 让已转发任务的在途登记无限期滞留。
                     _ = tokio::time::sleep(STANDALONE_LEASE_CHECK_INTERVAL) => None,
@@ -1149,23 +991,16 @@ impl Worker {
             // 派发前复查 WorkerState：迭代期间进入 Draining 时不把手中任务派发
             // 出去（Draining 置位后仍派发会让任务在关闭路径外执行）。任务塞回
             // inflight，由 loop-top 的 drain_finalize 统一补发 Cancelled。
-            if *self.state.subscribe().borrow() == WorkerState::Draining {
+            if *state_rx.borrow() == WorkerState::Draining {
                 inflight.push_front(task);
                 continue;
             }
 
             let mut task = task;
 
-            // 租约所有权闸：本节点已把该工作流让位给对端时，手中任务不得派发。
-            //
-            // 排队中的任务在记入 claim 时已被 `remove_workflow_tasks` 撤销，但
-            // 已出队（`inflight` 预取）或正在等信号量的任务仍会回到这里。放出去
-            // 只会让副作用在新旧两个主上各发生一次，而完成回灌时本地 slot 已删、
-            // 结果被静默丢弃。
-            //
-            // 处理方式是不结算、只丢弃：工作流已归对方，对方会重新派发该任务；
-            // 发 Failed/Cancelled 会让 origin 侧做无谓的重试裁决，而 origin 已不是
-            // 本节点。`workflow_id` 为 `None` 的直提任务不参与租约协调。
+            // 租约所有权闸：已让位给对端的工作流不得再派发手中任务（排队中的
+            // 已由 `remove_workflow_tasks` 撤销，这里兜住已出队/等槽位的部分）。
+            // 不结算、只丢弃，理由与指标见 `docs/architecture/failover.md`「让位」。
             if let (Some(failover), Some(workflow_id)) =
                 (self.failover.as_ref(), task.workflow_id.as_ref())
             {
@@ -1206,43 +1041,13 @@ impl Worker {
                             "deferring task: no eligible node for placement requirements"
                         );
                         if self.starvation_exceeded(task.id.as_str()) {
-                            // defer 等待期间被取消的任务按 Cancelled 结算：以
-                            // Failed 结算会触发 origin 侧无谓的重试裁决，且
-                            // cancelled_tasks 注册表条目要等 TTL 才清。
-                            if cancelled_tasks.lock().remove(task.id.as_str()).is_some() {
-                                crate::metrics::dec_cancelled_tasks_pending();
-                                let completion = TaskCompletion::Cancelled {
-                                    workflow_id: task
-                                        .workflow_id
-                                        .clone()
-                                        .unwrap_or_else(|| WorkflowId::from(String::new())),
-                                    task_id: task.id.clone(),
-                                    task_name: task.name.clone(),
-                                    target_node: task.target_node.clone(),
-                                    attempt: task.attempt,
-                                };
-                                publish_task_completion(
-                                    completion,
-                                    &task,
-                                    &node_id,
-                                    network.as_ref(),
-                                    &result_feed,
-                                    pending_tx,
-                                )
-                                .await;
-                                self.clear_task_tracking(task.id.as_str());
-                                continue;
-                            }
-                            self.clear_task_tracking(task.id.as_str());
-                            crate::metrics::inc_tasks_failed();
-                            let completion = TaskCompletion::Failed {
-                                workflow_id: task
-                                    .workflow_id
-                                    .clone()
-                                    .unwrap_or_else(|| WorkflowId::from(String::new())),
-                                task_id: task.id.clone(),
-                                task_name: task.name.clone(),
-                                error: format_error_kind(
+                            self.settle_starved_task(
+                                &task,
+                                &node_id,
+                                &network,
+                                &result_feed,
+                                pending_tx,
+                                format_error_kind(
                                     "routing",
                                     &format!(
                                         "no node satisfies required labels after {}ms: {}",
@@ -1250,29 +1055,13 @@ impl Worker {
                                         reason
                                     ),
                                 ),
-                                target_node: task.target_node.clone(),
-                                attempt: task.attempt,
-                            };
-                            publish_task_completion(
-                                completion,
-                                &task,
-                                &node_id,
-                                network.as_ref(),
-                                &result_feed,
-                                pending_tx,
                             )
                             .await;
                             continue;
                         }
                         // 退避重入队：不阻塞主循环，延迟后重新交给路由器。
                         // 重入队失败会重试，drain/耗尽时补发终态。
-                        let ctx = ReenqueueCtx {
-                            node_id: node_id.clone(),
-                            network: network.clone(),
-                            result_feed: self.result_feed.clone(),
-                            pending_results: pending_tx.clone(),
-                            state: self.state.subscribe(),
-                        };
+                        let ctx = self.reenqueue_ctx(&node_id, &network, pending_tx);
                         tokio::spawn(reenqueue_after_delay(
                             self.scheduler.clone(),
                             task,
@@ -1288,14 +1077,9 @@ impl Worker {
             {
                 // 显式固定到本节点但本地标签不满足诉求：任务无处可去，直接失败。
                 crate::metrics::inc_tasks_failed();
-                let completion = TaskCompletion::Failed {
-                    workflow_id: task
-                        .workflow_id
-                        .clone()
-                        .unwrap_or_else(|| WorkflowId::from(String::new())),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    error: format_error_kind(
+                let completion = terminal_failed(
+                    &task,
+                    format_error_kind(
                         "routing",
                         &format!(
                             "target node {} does not satisfy required labels: {}",
@@ -1303,19 +1087,9 @@ impl Worker {
                             task.tags.join(",")
                         ),
                     ),
-                    target_node: task.target_node.clone(),
-                    attempt: task.attempt,
-                };
-                self.clear_task_tracking(task.id.as_str());
-                publish_task_completion(
-                    completion,
-                    &task,
-                    &node_id,
-                    network.as_ref(),
-                    &result_feed,
-                    pending_tx,
-                )
-                .await;
+                );
+                self.publish_terminal(completion, &task, &node_id, &network, pending_tx)
+                    .await;
                 continue;
             }
 
@@ -1332,16 +1106,7 @@ impl Worker {
                         crate::metrics::observe_cancel_latency_ms(latency_ms);
                     }
                 }
-                let completion = TaskCompletion::Cancelled {
-                    workflow_id: task
-                        .workflow_id
-                        .clone()
-                        .unwrap_or_else(|| WorkflowId::from(String::new())),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    target_node: task.target_node.clone(),
-                    attempt: task.attempt,
-                };
+                let completion = terminal_cancelled(&task);
                 // 走统一完成投递：远端 origin 直连回传 Cancelled，本地任务
                 // 发布 `TaskLifecycleEvent::TaskCancelled`，避免远端提交方永久等待。
                 publish_task_completion(
@@ -1351,10 +1116,14 @@ impl Worker {
                     network.as_ref(),
                     &result_feed,
                     pending_tx,
+                    &self.signing_key,
                 )
                 .await;
-                cancelled_tasks.lock().remove(task.id.as_str());
-                crate::metrics::dec_cancelled_tasks_pending();
+                // 只有真正摘除条目的一方才递减 gauge：TTL 清理循环可能已在此
+                // 期间移除该条目并减过一次，无条件递减会把仪表打成负数。
+                if cancelled_tasks.lock().remove(task.id.as_str()).is_some() {
+                    crate::metrics::dec_cancelled_tasks_pending();
+                }
                 self.clear_task_tracking(task.id.as_str());
                 continue;
             }
@@ -1396,31 +1165,18 @@ impl Worker {
                             // Failed 并走既有完成投递路径，通知 origin 终止等待。
                             if self.record_reroute_bounce(task.id.as_str()) {
                                 crate::metrics::inc_tasks_failed();
-                                let completion = TaskCompletion::Failed {
-                                    workflow_id: task
-                                        .workflow_id
-                                        .clone()
-                                        .unwrap_or_else(|| WorkflowId::from(String::new())),
-                                    task_id: task.id.clone(),
-                                    task_name: task.name.clone(),
-                                    error: format_error_kind(
+                                let completion = terminal_failed(
+                                    &task,
+                                    format_error_kind(
                                         "network",
                                         &format!(
                                             "task forwarding failed after {} reroute attempts, last error: {}",
                                             MAX_REROUTE_BOUNCES, e
                                         ),
                                     ),
-                                    target_node: task.target_node.clone(),
-                                    attempt: task.attempt,
-                                };
-                                self.clear_task_tracking(task.id.as_str());
-                                publish_task_completion(
-                                    completion,
-                                    &task,
-                                    &node_id,
-                                    network.as_ref(),
-                                    &result_feed,
-                                    pending_tx,
+                                );
+                                self.publish_terminal(
+                                    completion, &task, &node_id, &network, pending_tx,
                                 )
                                 .await;
                                 continue;
@@ -1430,13 +1186,7 @@ impl Worker {
                             // target_node 已清空，重新入队后由路由器选择新目标。
                             let mut rerouted = task;
                             rerouted.target_node = None;
-                            let ctx = ReenqueueCtx {
-                                node_id: node_id.clone(),
-                                network: network.clone(),
-                                result_feed: self.result_feed.clone(),
-                                pending_results: pending_tx.clone(),
-                                state: self.state.subscribe(),
-                            };
+                            let ctx = self.reenqueue_ctx(&node_id, &network, pending_tx);
                             tokio::spawn(reenqueue_after_delay(
                                 self.scheduler.clone(),
                                 rerouted,
@@ -1465,43 +1215,22 @@ impl Worker {
                 // 处理方式与转发失败路径一致，超过上限转 Failed。
                 if self.record_reroute_bounce(task.id.as_str()) {
                     crate::metrics::inc_tasks_failed();
-                    let completion = TaskCompletion::Failed {
-                        workflow_id: task
-                            .workflow_id
-                            .clone()
-                            .unwrap_or_else(|| WorkflowId::from(String::new())),
-                        task_id: task.id.clone(),
-                        task_name: task.name.clone(),
-                        error: format_error_kind(
+                    let completion = terminal_failed(
+                        &task,
+                        format_error_kind(
                             "network",
                             &format!(
                                 "no local capacity and no remote peer available after {} reroute attempts",
                                 MAX_REROUTE_BOUNCES
                             ),
                         ),
-                        target_node: task.target_node.clone(),
-                        attempt: task.attempt,
-                    };
-                    self.clear_task_tracking(task.id.as_str());
-                    publish_task_completion(
-                        completion,
-                        &task,
-                        &node_id,
-                        network.as_ref(),
-                        &result_feed,
-                        pending_tx,
-                    )
-                    .await;
+                    );
+                    self.publish_terminal(completion, &task, &node_id, &network, pending_tx)
+                        .await;
                     continue;
                 }
                 // 同上：退避由独立 spawn 触发，延迟 enqueue 避免主循环阻塞。
-                let ctx = ReenqueueCtx {
-                    node_id: node_id.clone(),
-                    network: network.clone(),
-                    result_feed: self.result_feed.clone(),
-                    pending_results: pending_tx.clone(),
-                    state: self.state.subscribe(),
-                };
+                let ctx = self.reenqueue_ctx(&node_id, &network, pending_tx);
                 tokio::spawn(reenqueue_after_delay(
                     self.scheduler.clone(),
                     task,
@@ -1538,7 +1267,7 @@ impl Worker {
             // spawn（dispatcher 可能已 shutdown，dispatch 会以 Failed 而非
             // Cancelled 结算——spurious 失败会触发 origin 侧无谓的重试裁决）。
             // 任务塞回 inflight，由 loop-top 的 drain_finalize 统一补发 Cancelled。
-            if *self.state.subscribe().borrow() == WorkerState::Draining {
+            if *state_rx.borrow() == WorkerState::Draining {
                 drop(permit);
                 inflight.push_front(task);
                 continue;
@@ -1558,54 +1287,23 @@ impl Worker {
                         "quota exhausted, deferring task"
                     );
                     if self.starvation_exceeded(task.id.as_str()) {
-                        // defer 等待期间被取消的任务按 Cancelled 结算（理由同
-                        // 路由 Defer 分支：Failed 会触发无谓的重试裁决）。
-                        if cancelled_tasks.lock().remove(task.id.as_str()).is_some() {
-                            crate::metrics::dec_cancelled_tasks_pending();
-                            let completion = TaskCompletion::Cancelled {
-                                workflow_id: task
-                                    .workflow_id
-                                    .clone()
-                                    .unwrap_or_else(|| WorkflowId::from(String::new())),
-                                task_id: task.id.clone(),
-                                task_name: task.name.clone(),
-                                target_node: task.target_node.clone(),
-                                attempt: task.attempt,
-                            };
-                            publish_task_completion(
-                                completion,
-                                &task,
-                                &node_id,
-                                network.as_ref(),
-                                &result_feed,
-                                pending_tx,
-                            )
-                            .await;
-                            drop(permit);
-                            self.notify_capacity();
-                            self.clear_task_tracking(task.id.as_str());
-                            continue;
-                        }
-                        self.clear_task_tracking(task.id.as_str());
-                        crate::metrics::inc_tasks_failed();
-                        let completion = TaskCompletion::Failed {
-                            workflow_id: task
-                                .workflow_id
-                                .clone()
-                                .unwrap_or_else(|| WorkflowId::from(String::new())),
-                            task_id: task.id.clone(),
-                            task_name: task.name.clone(),
-                            error: crate::runtime::workflow::unschedulable_quota_reason(err.key()),
-                            target_node: task.target_node.clone(),
-                            attempt: task.attempt,
-                        };
-                        publish_task_completion(
-                            completion,
+                        self.settle_starved_task(
                             &task,
                             &node_id,
-                            network.as_ref(),
+                            &network,
                             &result_feed,
                             pending_tx,
+                            // 与路由臂同口径带 [actant:quota] 前缀：Python 侧
+                            // 异常重建按前缀分派子类，且用户能看到饥饿时长。
+                            format_error_kind(
+                                "quota",
+                                &format!(
+                                    "no quota capacity for '{}' after {}ms: {}",
+                                    err.key(),
+                                    self.starvation_timeout.as_millis(),
+                                    crate::runtime::workflow::unschedulable_quota_reason(err.key())
+                                ),
+                            ),
                         )
                         .await;
                         drop(permit);
@@ -1622,13 +1320,7 @@ impl Worker {
                     let tracker = self.quota_tracker.clone();
                     let scheduler = self.scheduler.clone();
                     let delay = self.remote_fallback_delay;
-                    let ctx = ReenqueueCtx {
-                        node_id: node_id.clone(),
-                        network: network.clone(),
-                        result_feed: self.result_feed.clone(),
-                        pending_results: pending_tx.clone(),
-                        state: self.state.subscribe(),
-                    };
+                    let ctx = self.reenqueue_ctx(&node_id, &network, pending_tx);
                     tokio::spawn(async move {
                         tokio::select! {
                             _ = tokio::time::sleep(delay) => {}
@@ -1650,9 +1342,15 @@ impl Worker {
 
             let node_id_for_spawn = node_id.clone();
             let task_name = task.name.clone();
-            // payload 克隆而非 move：崩溃故障转移分支会用原 task 重入队，
-            // payload 必须保持完整（调度闭包与重入队路径各持一份是必要成本）。
-            let task_payload = task.payload.clone();
+            // 崩溃故障转移分支会用原 task 重入队，payload 必须保持完整；
+            // 但本次 attempt 已不可能再重路由时直接 move 进派发，避免大载荷
+            // （帧上限 256MB）为注定走不到的兜底路径再复制一份。
+            let crash_failover_max = self.crash_failover_max_attempts;
+            let task_payload = if task.attempt + 1 < crash_failover_max {
+                task.payload.clone()
+            } else {
+                std::mem::take(&mut task.payload)
+            };
             let dispatcher = task_dispatcher.clone();
             let dispatch_start_ms = crate::common::epoch_millis();
             let capacity_cb = self.capacity_callback.clone();
@@ -1670,25 +1368,22 @@ impl Worker {
             let orchestrator_bridge = if self.orchestrator_ingest {
                 match (self.actor_system.clone(), self.workflow_actor_id.clone()) {
                     (Some(actor_system), Some(workflow_actor_id)) => Some(OrchestratorBridge {
+                        result_feed: self.result_feed.clone(),
                         actor_system,
                         workflow_actor_id,
                         scheduler: self.scheduler.clone(),
+                        network: self.network.clone(),
                     }),
                     _ => None,
                 }
             } else {
                 None
             };
-            let crash_failover_max = self.crash_failover_max_attempts;
             let failover_delay = self.remote_fallback_delay;
-
             // TaskStarted 进 correctness 通道：与终态同一条 FIFO，Python 结果泵
             // 据此置 running 并发布 started 生命周期事件。
             {
-                let wf_id = task
-                    .workflow_id
-                    .clone()
-                    .unwrap_or_else(|| WorkflowId::from("".to_string()));
+                let wf_id = workflow_id_or_empty(&task);
                 self.result_feed.send(TaskLifecycleEvent::TaskStarted {
                     workflow_id: wf_id,
                     task_id: task.id.clone(),
@@ -1696,16 +1391,9 @@ impl Worker {
                 });
             }
 
-            // 本地派发状态推进（Running）。
-            //
-            // 远端任务经 gossip 的 `MARK_TASK_RUNNING` 进入 Running；本地路径
-            // 若只记录 `TaskDispatched` 历史而**不做状态迁移**，任务在整个执行
-            // 期间仍是 `Pending`。这会让本地任务的真实失败与「编排合成的、从未
-            // 派发的失败」无法区分——`handle_task_failure` 的迟到守卫据此丢弃
-            // 前者，重试永不触发、任务永远停在 Pending。
-            //
-            // 必须是同步 `call`（而非 fire-and-forget `send`）：状态先于结果
-            // 回灌生效，否则极快任务的结果帧可能先于本次迁移到达，被守卫误判。
+            // 本地派发状态推进（Running）。必须是同步 `call`，
+            // 理由与漏做迁移的后果见 `docs/architecture/worker-model.md`
+            // 「本地派发的状态迁移」。
             if let Some(running_wf) = task.workflow_id.clone() {
                 if let (Some(system), Some(actor_id)) =
                     (self.actor_system.clone(), self.workflow_actor_id.clone())
@@ -1765,12 +1453,29 @@ impl Worker {
                                     .to_string(),
                                 payload,
                             );
-                            if let Err(e) = system.send(&actor_id, msg).await {
-                                tracing::warn!(
-                                    task_id = ?task.id,
-                                    error = %e,
-                                    "failed to report task dispatch to workflow actor"
-                                );
+                            // 上限包裹：邮箱满时裸 send 会卡住 worker 主循环
+                            // （无法 prefetch、不响应 drain），关停只能靠
+                            // stop_timeout 强杀。超时丢弃的只是审计事件。
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(30),
+                                system.send(&actor_id, msg),
+                            )
+                            .await
+                            {
+                                Ok(Err(send_err)) => {
+                                    tracing::warn!(
+                                        task_id = ?task.id,
+                                        error = %send_err,
+                                        "failed to report task dispatch to workflow actor"
+                                    );
+                                }
+                                Ok(Ok(())) => {}
+                                Err(_) => {
+                                    tracing::warn!(
+                                        task_id = ?task.id,
+                                        "task dispatch report timed out (mailbox saturated); dropped"
+                                    );
+                                }
                             }
                         }
                         Err(e) => {
@@ -1808,7 +1513,7 @@ impl Worker {
             // `Worker::cancel_task` 会把请求登记到 `cancelled_tasks`，此处补一次
             // 采纳：置位刚注册的 flag，spawn 闭包起始处的检查随即走取消完成流程。
             if cancelled_tasks.lock().remove(task.id.as_str()).is_some() {
-                cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                cancel_flag.request(0);
                 crate::metrics::dec_cancelled_tasks_pending();
                 tracing::info!(
                     task_id = %task.id.as_str(),
@@ -1817,18 +1522,25 @@ impl Worker {
             }
 
             let reenqueue_state = state_sender.subscribe();
+            // 崩溃故障转移分支在 spawn 闭包内构造 ReenqueueCtx：跟踪表克隆
+            // 预先捕获（闭包要求 'static，`self` 引用不能进入闭包）。
+            let defer_starts_for_reenqueue = self.defer_starts.clone();
+            let reroute_counts_for_reenqueue = self.reroute_counts.clone();
+            let signing_key_for_reenqueue = self.signing_key.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 // 配额守卫随任务生命周期存在，闭包内任意 return 都会在 Drop 归还。
                 let _quota_guard = quota_guard;
-                let task_id_dbg = task.id.clone();
-                tracing::debug!(task = ?task_id_dbg, name = %task_name, "task executing");
+                tracing::debug!(task = ?task.id, name = %task_name, "task executing");
 
                 // Rust Worker 超时：timeout_ms 由 Python @task 装饰器传入。
                 // 超时后设置 cancel_flag，dispatch handler 在协作检查点退出。
                 // 超时结果为 TaskCompletion::Failed，Python 层映射为 ActantError。
+                // `Some(0)` 视为未设置（与工作流 deadline 的 `0 = 无超时` 同一口径）：
+                // 否则 dispatcher 的 sleep(0) 立即到期，任务被秒杀。
                 let effective_timeout = task
                     .timeout_ms
+                    .filter(|ms| *ms > 0)
                     .map(std::time::Duration::from_millis)
                     .unwrap_or(task_timeout);
 
@@ -1839,25 +1551,23 @@ impl Worker {
                 let cancelled_tasks_for_cleanup = cancelled_tasks_for_spawn.clone();
                 let cleanup = || {
                     let mut flags = cancel_flags_for_cleanup.lock();
-                    flags.remove(&task_id_for_cleanup.to_string());
-                    cancelled_tasks_for_cleanup
+                    flags.remove(task_id_for_cleanup.as_str());
+                    // 与各派发前短路路径同一不变量：gauge == 注册表条目数。
+                    // 任务执行期间仍可能有取消登记（远端广播 / 本地取消竞态），
+                    // 静默摘除会让 cancelled_tasks_pending 永久偏高。
+                    if cancelled_tasks_for_cleanup
                         .lock()
-                        .remove(task_id_for_cleanup.as_str());
+                        .remove(task_id_for_cleanup.as_str())
+                        .is_some()
+                    {
+                        crate::metrics::dec_cancelled_tasks_pending();
+                    }
                 };
 
                 // 检查是否在 permit 等待期间被取消（预注册使 cancel_task 能立即生效）。
-                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                if cancel_flag.is_cancelled() {
                     tracing::info!(task_id = ?task.id, "task cancelled before dispatch");
-                    let completion = TaskCompletion::Cancelled {
-                        workflow_id: task
-                            .workflow_id
-                            .clone()
-                            .unwrap_or_else(|| WorkflowId::from(String::new())),
-                        task_id: task.id.clone(),
-                        task_name: task.name.clone(),
-                        target_node: task.target_node.clone(),
-                        attempt: task.attempt,
-                    };
+                    let completion = terminal_cancelled(&task);
                     settle_local_completion(
                         completion,
                         &task,
@@ -1866,6 +1576,7 @@ impl Worker {
                         &result_feed,
                         &pending_results,
                         orchestrator_bridge.as_ref(),
+                        &signing_key_for_reenqueue,
                     )
                     .await;
                     drop(_permit);
@@ -1873,11 +1584,9 @@ impl Worker {
                     // 派发前取消不经过 build_completion，需显式归还运行中计数。
                     crate::metrics::dec_running_tasks();
                     if let Some(ref cb) = capacity_cb {
-                        let available = semaphore_for_cb.available_permits();
-                        cb(
-                            u32::try_from(available).unwrap_or(u32::MAX),
-                            u32::try_from(max_concurrent).unwrap_or(u32::MAX),
-                        );
+                        let (available, max) =
+                            capacity_pair(semaphore_for_cb.available_permits(), max_concurrent);
+                        cb(available, max);
                     }
                     return;
                 }
@@ -1892,7 +1601,7 @@ impl Worker {
                 // panic 让 workflow 永久挂起。panic 时降级为 TaskCompletion::Failed。
                 use futures::future::FutureExt as _;
                 let dispatched = std::panic::AssertUnwindSafe(dispatcher.dispatch(
-                    &task_name,
+                    task.id.as_str(),
                     task_payload,
                     cancel_flag.clone(),
                     effective_timeout,
@@ -1917,24 +1626,25 @@ impl Worker {
                     drop(_permit);
                     cleanup();
                     if let Some(ref cb) = capacity_cb {
-                        let available = semaphore_for_cb.available_permits();
-                        cb(
-                            u32::try_from(available).unwrap_or(u32::MAX),
-                            u32::try_from(max_concurrent).unwrap_or(u32::MAX),
-                        );
+                        let (available, max) =
+                            capacity_pair(semaphore_for_cb.available_permits(), max_concurrent);
+                        cb(available, max);
                     }
                     // 退避由独立 spawn 触发，主循环不阻塞。target_node 已清空，
                     // 重新入队后由路由器选择新的执行节点（本地或远端）。
                     let mut rerouted = task;
                     rerouted.attempt += 1;
                     rerouted.target_node = None;
-                    let ctx = ReenqueueCtx {
-                        node_id: node_id_for_spawn.clone(),
-                        network: network.clone(),
-                        result_feed: result_feed.clone(),
-                        pending_results: pending_results.clone(),
-                        state: reenqueue_state.clone(),
-                    };
+                    let ctx = ReenqueueCtx::new(
+                        &node_id_for_spawn,
+                        &network,
+                        &result_feed,
+                        &pending_results,
+                        reenqueue_state.clone(),
+                        &defer_starts_for_reenqueue,
+                        &reroute_counts_for_reenqueue,
+                        signing_key_for_reenqueue,
+                    );
                     tokio::spawn(reenqueue_after_delay(
                         scheduler_for_failover.clone(),
                         rerouted,
@@ -1963,6 +1673,7 @@ impl Worker {
                     &result_feed,
                     &pending_results,
                     orchestrator_bridge.as_ref(),
+                    &signing_key_for_reenqueue,
                 )
                 .await;
 
@@ -1972,11 +1683,9 @@ impl Worker {
                 cleanup();
 
                 if let Some(ref cb) = capacity_cb {
-                    let available = semaphore_for_cb.available_permits();
-                    cb(
-                        u32::try_from(available).unwrap_or(u32::MAX),
-                        u32::try_from(max_concurrent).unwrap_or(u32::MAX),
-                    );
+                    let (available, max) =
+                        capacity_pair(semaphore_for_cb.available_permits(), max_concurrent);
+                    cb(available, max);
                 }
             });
         }
@@ -2019,8 +1728,8 @@ impl Worker {
 
     /// 强制将 worker 状态设为 Stopped。
     ///
-    /// 用于 `worker.run()` 异常退出（如 subscribe_topics 被 cancel）后，
-    /// 确保 `Runtime::shutdown()` 中等待 `WorkerState::Stopped` 不会超时。
+    /// 用于 `worker.run()` 异常退出后，确保 `Runtime::shutdown()` 中等待
+    /// `WorkerState::Stopped` 不会超时。
     pub fn notify_stopped(&self) {
         self.mark_stopped();
     }
@@ -2036,15 +1745,6 @@ impl Worker {
                 node_id: self.node_id.clone(),
             });
         }
-    }
-
-    pub fn drain(&self) {
-        self.mark_draining();
-        self.scheduler.close();
-        if let Some(ref cb) = self.capacity_callback {
-            cb(0, 0);
-        }
-        tracing::info!("node {} entering drain mode", self.node_id.as_str());
     }
 
     /// Publish a worker lifecycle event（观测 tap，可丢）。
@@ -2067,16 +1767,97 @@ impl Worker {
 
     fn notify_capacity(&self) {
         if let Some(ref cb) = self.capacity_callback {
-            let available = self.running_tasks.available_permits();
-            cb(
-                u32::try_from(available).unwrap_or(u32::MAX),
-                u32::try_from(
-                    self.max_concurrent_tasks
-                        .load(std::sync::atomic::Ordering::Acquire),
-                )
-                .unwrap_or(u32::MAX),
+            let (available, max) = capacity_pair(
+                self.running_tasks.available_permits(),
+                self.max_concurrent_tasks
+                    .load(std::sync::atomic::Ordering::Acquire),
             );
+            cb(available, max);
         }
+    }
+
+    /// 构造一次重入队上下文（统一的字段克隆入口）。
+    fn reenqueue_ctx(
+        &self,
+        node_id: &NodeId,
+        network: &Arc<dyn Transport>,
+        pending_tx: &tokio::sync::mpsc::Sender<PendingResult>,
+    ) -> ReenqueueCtx {
+        ReenqueueCtx::new(
+            node_id,
+            network,
+            &self.result_feed,
+            pending_tx,
+            self.state.subscribe(),
+            &self.defer_starts,
+            &self.reroute_counts,
+            self.signing_key.clone(),
+        )
+    }
+
+    /// 发布任务终态并清理该任务的跟踪表（defer/reroute/cancel 条目）。
+    ///
+    /// 所有终态出口共用：漏掉清理会让 `defer_starts` / `reroute_counts`
+    /// 随失败任务无界增长。
+    /// starvation 超时后的结算，路由 Defer 与配额耗尽两个分支共用：
+    /// defer 等待期间被取消的任务按 Cancelled 结算——以 Failed 结算会触发
+    /// origin 侧无谓的重试裁决，且 cancelled_tasks 注册表条目要等 TTL 才清；
+    /// 其余按 Failed 结算。两臂都终结任务，调用方随后应结束本轮处理。
+    async fn settle_starved_task(
+        &self,
+        task: &TaskDefinition,
+        node_id: &NodeId,
+        network: &Arc<dyn Transport>,
+        result_feed: &TaskResultFeed,
+        pending_tx: &tokio::sync::mpsc::Sender<PendingResult>,
+        failure_reason: String,
+    ) {
+        if self
+            .cancelled_tasks
+            .lock()
+            .remove(task.id.as_str())
+            .is_some()
+        {
+            crate::metrics::dec_cancelled_tasks_pending();
+            let completion = terminal_cancelled(task);
+            publish_task_completion(
+                completion,
+                task,
+                node_id,
+                network.as_ref(),
+                result_feed,
+                pending_tx,
+                &self.signing_key,
+            )
+            .await;
+            self.clear_task_tracking(task.id.as_str());
+            return;
+        }
+        crate::metrics::inc_tasks_failed();
+        let completion = terminal_failed(task, failure_reason);
+        self.publish_terminal(completion, task, node_id, network, pending_tx)
+            .await;
+    }
+
+    async fn publish_terminal(
+        &self,
+        completion: TaskCompletion,
+        task: &TaskDefinition,
+        node_id: &NodeId,
+        network: &Arc<dyn Transport>,
+        pending_tx: &tokio::sync::mpsc::Sender<PendingResult>,
+    ) {
+        self.clear_task_tracking(task.id.as_str());
+        publish_task_completion(
+            completion,
+            task,
+            node_id,
+            network.as_ref(),
+            &self.result_feed,
+            pending_tx,
+            &self.signing_key,
+        )
+        .await;
     }
 
     /// 对未路由任务做放置决策。
@@ -2090,8 +1871,12 @@ impl Worker {
             RouteDecision,
         };
 
-        let local_quota_ok =
-            quota_available(&self.quota_tracker.available_map(), task.quota.as_deref());
+        // 配额快照是整表克隆：没有配额诉求的任务（多数）无需构造，
+        // 否则每个派发决策都白复制一次剩余额度表。
+        let local_quota_ok = match task.quota.as_deref() {
+            Some(key) => quota_available(&self.quota_tracker.available_map(), Some(key)),
+            None => true,
+        };
         let local_fits = self.role.can_execute_locally()
             && !self.draining.load(std::sync::atomic::Ordering::Acquire)
             && labels_match(&self.local_labels.read(), &task.tags)
@@ -2114,6 +1899,11 @@ impl Worker {
             local_role: self.role,
             local_draining: self.draining.load(std::sync::atomic::Ordering::Acquire),
             local_available_slots: local_available,
+            local_max_slots: u32::try_from(
+                self.max_concurrent_tasks
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+            .unwrap_or(u32::MAX),
             heartbeat_ttl_ms: failover.failure_timeout_ms(),
             local_labels: self.local_labels.read().clone(),
             required_tags: task.tags.clone(),
@@ -2180,8 +1970,11 @@ impl Worker {
     /// 取任务硬超时 + 节点失联判定窗口：超时后执行侧本应结束，再给一个失联
     /// 判定窗口让迟到结果有机会回来；两者都没有时退化为 30s 宽限。
     fn standalone_lease_deadline(&self, task: &TaskDefinition) -> u64 {
+        // `Some(0)` 视为未设置：0 会得到 now+grace 的极短租约，无超时任务
+        // 被提前重投。与 worker 硬超时、工作流 deadline 同一口径。
         let timeout_ms = task
             .timeout_ms
+            .filter(|ms| *ms > 0)
             .unwrap_or(self.task_timeout.as_millis() as u64);
         let grace_ms = self
             .failover
@@ -2203,8 +1996,17 @@ impl Worker {
             return;
         };
         let expired = failover.take_expired_standalone(epoch_millis());
+
         for (task_id, entry) in expired {
-            let mut task = entry.task;
+            // `take_expired_standalone` 只返回直提任务，且直提任务登记必定
+            // 携带完整快照；缺失说明登记被错误构造，丢弃并显式上报。
+            let Some(mut task) = entry.task else {
+                tracing::error!(
+                    task_id = %task_id,
+                    "expired standalone lease has no task snapshot; dropping it"
+                );
+                continue;
+            };
             // `take_expired_standalone` 只返回直提任务（`workflow_id` 为 `None`）：
             // 登记已被它移出表，此处若断言失败再 `continue`，编排任务的在途登记
             // 会既不在表里也没被结算。断言把这条不变量钉在失效点上。
@@ -2245,16 +2047,8 @@ impl Worker {
                     target_node: Some(entry.target_node),
                     attempt: task.attempt,
                 };
-                self.clear_task_tracking(task.id.as_str());
-                publish_task_completion(
-                    completion,
-                    &task,
-                    node_id,
-                    network.as_ref(),
-                    &self.result_feed,
-                    pending_results,
-                )
-                .await;
+                self.publish_terminal(completion, &task, node_id, &network, pending_results)
+                    .await;
                 continue;
             }
 
@@ -2273,13 +2067,7 @@ impl Worker {
             // 重入队复用统一重试路径（3 次退避；draining 发 Cancelled、
             // 耗尽发 Failed 终态）：登记已被 take_expired_standalone 移除，
             // 此处失败若静默丢弃，任务既不在队列也不在登记，提交方永久等待。
-            let ctx = ReenqueueCtx {
-                node_id: node_id.clone(),
-                network: network.clone(),
-                result_feed: self.result_feed.clone(),
-                pending_results: pending_results.clone(),
-                state: self.state.subscribe(),
-            };
+            let ctx = self.reenqueue_ctx(node_id, &network, pending_results);
             reenqueue_with_retry(
                 self.scheduler.clone(),
                 task,
@@ -2319,12 +2107,10 @@ impl Worker {
 /// 无 `Elapsed` 外层：硬超时由 `ProcessTaskDispatcher` 内部强杀 worker 后
 /// 返回 `Err(ActantError::Timeout)`，不依赖外层 tokio 超时。
 mod completion;
-#[allow(unused_imports)]
-pub(crate) use completion::DispatchResult;
 use completion::{
-    build_completion_from_dispatch_result, enqueue_with_retry, is_worker_crash,
-    reenqueue_after_delay, reenqueue_with_retry, settle_local_completion, OrchestratorBridge,
-    ReenqueueCtx,
+    build_completion_from_dispatch_result, enqueue_with_retry, ingest_task_result_verdict,
+    is_worker_crash, reenqueue_after_delay, reenqueue_with_retry, settle_local_completion,
+    terminal_cancelled, terminal_failed, workflow_id_or_empty, OrchestratorBridge, ReenqueueCtx,
 };
 use completion::{publish_drained_task_cancellation, publish_task_completion, DrainNotifyCtx};
 

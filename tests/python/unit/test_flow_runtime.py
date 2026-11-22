@@ -269,7 +269,7 @@ def test_list_workflows_unstarted_raises() -> None:
 
 
 
-def test_aio_ctx_sleep_timeout_ms_bounds_wait() -> None:
+def test_async_ctx_sleep_timeout_ms_bounds_wait() -> None:
     """``ctx.sleep`` 的 ``timeout_ms`` 上界先于 ``seconds`` 生效。
 
     判别力：移除 ``timeout_ms or state.timeout_ms`` 的上界传播（退回仅
@@ -278,9 +278,7 @@ def test_aio_ctx_sleep_timeout_ms_bounds_wait() -> None:
     """
     import asyncio
 
-    from actant import aio
-
-    @aio.flow(name="ctx-sleep-bound")
+    @flow(name="ctx-sleep-bound")
     async def sleeper(ctx: Any) -> None:
         await ctx.sleep(5.0, timeout_ms=80)
 

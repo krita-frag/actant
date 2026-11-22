@@ -1,18 +1,24 @@
 """工作流公开命名空间。
 
-`@flow` / `@aio.flow` 的函数体里除顶层入口外还需要更细的原语时，从这里导入::
+``@flow`` 的函数体里除顶层入口外还需要更细的原语时，从这里导入::
 
     from actant.workflow import patched, sleep_until, wait_signal
 
 顶层 ``actant`` 只保留 ``flow`` / ``start_flow`` / ``host_flows`` / ``FlowHandle``
-四个常用入口；异步面（``aio.flow`` / ``AsyncFlowContext``）见 ``actant.aio``。
+四个常用入口。``async def`` flow 体首个参数的类型
+:class:`AsyncFlowContext` 也在这里导出；effect 动词见 ``actant.effects``。
 等待点、续代、版本控制与定义注册表按职责放在本模块，避免顶层命名空间继续膨胀。
 """
 
 from __future__ import annotations
 
 from actant._internal.flow import (
-    FLOW_REGISTRY,
+    # 扩展层（act-service）仍需要类型与构造入口；不进 __all__、文档与稳定性
+    # 分级，因此不构成公开契约。显式同名别名避免被当作未使用导入。
+    FLOW_REGISTRY as FLOW_REGISTRY,
+)
+from actant._internal.flow import (
+    AsyncFlowContext,
     FlowDefinition,
     FlowHandle,
     continue_as_new,
@@ -26,14 +32,12 @@ from actant._internal.flow import (
     wait_signal,
 )
 from actant._internal.flow import (
-    # 扩展层（act-service）仍需要类型与构造入口；不进 __all__、文档与稳定性
-    # 分级，因此不构成公开契约。显式同名别名避免被当作未使用导入。
     FlowRegistry as FlowRegistry,
 )
 from actant._internal.flow import ctx as flow_ctx
 
 __all__ = [
-    "FLOW_REGISTRY",
+    "AsyncFlowContext",
     "FlowDefinition",
     "FlowHandle",
     "continue_as_new",

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
-from act_ext_testkit.soak import SoakConfig, run_soak
+from act_ext_testkit.soak import SoakConfig, _apply_fault, run_soak
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="soak 仅支持 POSIX")
 
@@ -45,3 +47,32 @@ def test_soak_smoke(tmp_path) -> None:
     data = json.loads(report_path.read_text())
     assert data["manifest"]["soak"]["submitted"] == result.submitted
     assert data["manifest"]["soak"]["ok"] is True
+
+
+def test_kill_fault_calls_leave_without_timeout_kwarg() -> None:
+    """kill 分支必须调用 ``cluster.leave(name)``；多传 ``timeout_s`` 会 TypeError。"""
+    cluster = MagicMock()
+    cluster.join.return_value = MagicMock(pid=None)
+    config = SoakConfig(workers=2, kill_faults=True)
+    live = ["w0", "w1"]
+    sampler = MagicMock()
+
+    # 强制 _apply_fault 选中 kill：choices 里 kill 是第 4 项，让 choice 恒取它；
+    # victim 取 live_workers[0]（kill 分支内第二次 choice 调用）。
+    class _KillRng:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def choice(self, seq: Any) -> Any:
+            self._calls += 1
+            # 第一次 choice 针对 choices（4 项）→ 选 kill；第二次针对 live → 选 w0。
+            return seq[-1] if self._calls == 1 else seq[0]
+
+        def sample(self, seq: Any, k: int) -> Any:
+            return list(seq[:k])
+
+    kind = _apply_fault(cluster, config, _KillRng(), live, 1, sampler)
+
+    assert kind == "kill"
+    cluster.kill.assert_called_once_with("w0")
+    cluster.leave.assert_called_once_with("w0")

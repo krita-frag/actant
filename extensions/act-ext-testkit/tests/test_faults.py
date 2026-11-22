@@ -7,7 +7,6 @@ from typing import Any
 import pytest
 from act_ext_testkit import (
     ChaosPlan,
-    ClockDrift,
     FaultError,
     FaultScript,
     Heal,
@@ -37,9 +36,6 @@ class RecordingCluster:
 
     def pause_heartbeat(self, node: str, ms: int) -> None:
         self.calls.append(("pause_heartbeat", (node, ms)))
-
-    def drift_clock(self, node: str, ms: int) -> None:
-        self.calls.append(("drift_clock", (node, ms)))
 
     def isolate(self, node: str) -> None:
         self.calls.append(("isolate", (node,)))
@@ -107,7 +103,6 @@ def test_chaos_plan_is_reproducible_for_same_seed() -> None:
         "tick_s": 1.0,
         "partition_prob": 0.4,
         "pause_prob": 0.4,
-        "drift_prob": 0.4,
         "kill_prob": 0.1,
     }
     first = ChaosPlan(**kwargs).build()
@@ -129,7 +124,6 @@ def test_chaos_plan_keeps_min_alive() -> None:
         tick_s=1.0,
         partition_prob=0.0,
         pause_prob=0.0,
-        drift_prob=0.0,
         kill_prob=1.0,
         min_alive=1,
     ).build()
@@ -142,11 +136,3 @@ def test_fault_validation_rejects_negative_time() -> None:
         FaultScript().add(Partition("a", "b"), at_s=-1.0)
     with pytest.raises(ValueError):
         ChaosPlan(nodes=["a"], partition_prob=2.0).build()
-
-
-def test_custom_fault_actions_can_be_scheduled() -> None:
-    cluster = RecordingCluster()
-    script = FaultScript().add(ClockDrift("a", 250))
-    run = script.run(cluster, speed=100.0)
-    run.wait(timeout_s=5.0)
-    assert cluster.calls == [("drift_clock", ("a", 250))]

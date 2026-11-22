@@ -1,7 +1,7 @@
 //! Property-based tests for DAG topology operations.
 //!
 //! 运行: `cargo test --test dag_property`
-//! 验证 DAG 的核心不变量：拓扑排序合法性、环检测、roots/sinks 正确性。
+//! 验证 DAG 的核心不变量：拓扑排序合法性、环检测、roots 正确性。
 //! 使用 `proptest` 生成随机 DAG（通过随机边序列），覆盖手写测试难以穷举的图结构。
 
 use actant_core::common::TaskId;
@@ -22,7 +22,6 @@ fn dag_node(i: usize) -> DagNode {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        metadata: Default::default(),
         tags: Vec::new(),
         quota: None,
     }
@@ -38,7 +37,7 @@ fn random_dag(n: usize, edge_pairs: Vec<(usize, usize)>) -> Dag {
     for i in 0..n {
         dag.add_node(dag_node(i)).unwrap();
     }
-    // 去重后添加，避免重复边影响 edge_count 测试预期
+    // 去重后添加，避免重复边影响边数测试预期
     let unique_edges: std::collections::HashSet<_> = edge_pairs.into_iter().collect();
     for (from, to) in unique_edges {
         if from < to && from < n && to < n {
@@ -124,35 +123,6 @@ proptest! {
         }
     }
 
-    /// sinks() 返回出度为 0 的节点（无后继）。
-    #[test]
-    fn sinks_are_nodes_without_successors(
-        n in 1usize..15,
-        edges in prop::collection::vec((0usize..15, 0usize..15), 0..30)
-    ) {
-        let dag = random_dag(n, edges);
-        let sinks: Vec<_> = dag.sinks().into_iter().map(|n| n.task_id.clone()).collect();
-
-        for i in 0..n {
-            let tid = task_id(i);
-            let succs = dag.successor_ids(&tid);
-            if succs.is_empty() {
-                prop_assert!(
-                    sinks.contains(&tid),
-                    "node {} has no successors, should be a sink",
-                    tid.as_str()
-                );
-            } else {
-                prop_assert!(
-                    !sinks.contains(&tid),
-                    "node {} has {} successors, should not be a sink",
-                    tid.as_str(),
-                    succs.len()
-                );
-            }
-        }
-    }
-
     /// add_edge 拒绝自环（from == to）。
     #[test]
     fn add_edge_rejects_self_loop(
@@ -184,7 +154,7 @@ proptest! {
         prop_assert!(result.is_err(), "cycle-creating edge should be rejected");
     }
 
-    /// node_count + edge_count 反映图的结构。
+    /// node_count + 边数（`edges().count()`）反映图的结构。
     #[test]
     fn node_and_edge_count_consistent(
         n in 0usize..15,
@@ -197,10 +167,10 @@ proptest! {
             .len();
         let dag = random_dag(n, edges);
         prop_assert_eq!(dag.node_count(), n);
-        prop_assert_eq!(dag.edge_count(), expected_edges);
+        prop_assert_eq!(dag.edges().len(), expected_edges);
     }
 
-    /// predecessors_of + successors_of 对称：若 A 在 B 的前驱中，则 B 在 A 的后继中。
+    /// predecessors_of + successor_ids 对称：若 A 在 B 的前驱中，则 B 在 A 的后继中。
     #[test]
     fn predecessors_and_successors_symmetric(
         n in 1usize..12,
