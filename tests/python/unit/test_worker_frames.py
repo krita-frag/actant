@@ -243,7 +243,7 @@ def test_write_frame_falls_back_when_nothing_written(
 # （monkeypatch 仅在 POSIX 上模拟同一缺失），不 skip。
 def test_write_frame_falls_back_without_writev(monkeypatch: pytest.MonkeyPatch) -> None:
     """平台无 ``os.writev``：回退拼接写，帧仍完整。"""
-    monkeypatch.delattr(os, "writev")
+    monkeypatch.delattr(os, "writev", raising=False)
     p_r, p_w = os.pipe()
     child_out = io.FileIO(p_w, "wb")
     parent_in = io.FileIO(p_r, "rb")
