@@ -4,13 +4,24 @@
 执行语义。端点为：
 
 - ``POST /v1/workflows``：按 :class:`DefinitionRef` 提交 flow；
-- ``GET  /v1/workflows``：列出工作流；
+- ``GET  /v1/workflows``：列出工作流；``expand=summary`` 时附带每个 id 的
+  状态摘要（``get_workflow_state_summary``，不含任务结果），供面板类客户端
+  免去逐 id 询问；
 - ``GET  /v1/workflows/{id}``：查询执行状态；
 - ``GET  /v1/workflows/{id}/result``：读取持久化返回值；
 - ``POST /v1/workflows/{id}/cancel``：取消工作流；
 - ``POST /v1/workflows/{id}/signal``：递交等待点信号；
-- ``GET  /v1/workflows/{id}/journal``：读取稳定 journal；
-- ``GET  /v1/workflows/{id}/events``：SSE 订阅 journal 增量。
+- ``GET  /v1/workflows/{id}/journal``：读取稳定 journal；``raw=1`` 读取底层
+  事件历史（``get_workflow_journal(raw=True)``：``sequence`` / PascalCase
+  ``kind``，事实源审计出口）；
+- ``GET  /v1/workflows/{id}/events``：SSE 订阅 journal 增量；
+- ``GET  /v1/definitions``：列出宿主已登记定义的 :class:`DefinitionRef`
+  （供提交方远端构造引用，无需本地导入 flow 代码）。
+
+鉴权（可选）：``ServiceServer(auth_key=...)`` 启用 HMAC 请求签名
+（``X-Act-Timestamp`` / ``X-Act-Nonce`` / ``X-Act-Signature``，覆盖
+method/path?query/body-hash），时间窗 + nonce 防重放；未设置则无鉴权。
+见 :mod:`act_ext_service.auth`。
 
 载荷编码：提交参数用 ``cloudpickle`` + base64（不透明字节，与核心一致）；
 状态/结果/事件中的 ``bytes`` 编码为 ``{"$bytes": "<base64>"}``，JSON 无法
@@ -24,12 +35,14 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import ipaddress
 import json
 import logging
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -39,6 +52,12 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import cloudpickle
 
+from act_ext_service.auth import (
+    AuthError,
+    AuthRejected,
+    AuthSigner,
+    AuthVerifier,
+)
 from act_ext_service.definitions import (
     DefinitionError,
     DefinitionHashMismatchError,
@@ -105,6 +124,7 @@ class _ServiceContext:
     resolver: DefinitionResolver
     poll_interval_s: float
     stop_event: threading.Event
+    auth: AuthVerifier | None
 
 
 class _ServiceHTTPServer(ThreadingHTTPServer):
@@ -147,7 +167,15 @@ class _RequestHandler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             parts = [unquote(part) for part in parsed.path.strip("/").split("/") if part]
             query = parse_qs(parsed.query)
-            self._route(method, parts, query)
+            body = self._read_raw_body()
+            auth = self._context().auth
+            if auth is not None:
+                try:
+                    auth.verify(method, self.path, self.headers, body)
+                except AuthRejected as exc:
+                    raise _HTTPError(exc.status, exc.kind, exc.message) from exc
+            payload: dict[str, Any] = json.loads(body) if body else {}
+            self._route(method, parts, query, payload)
         except _HTTPError as exc:
             self._safe_send_json(
                 exc.status, {"error": {"kind": exc.kind, "message": str(exc)}}
@@ -165,8 +193,18 @@ class _RequestHandler(BaseHTTPRequestHandler):
             )
 
     def _route(
-        self, method: str, parts: list[str], query: dict[str, list[str]]
+        self,
+        method: str,
+        parts: list[str],
+        query: dict[str, list[str]],
+        payload: dict[str, Any],
     ) -> None:
+        if parts[:2] == [PROTOCOL_VERSION, "definitions"]:
+            if method == "GET":
+                self._handle_definitions()
+                return
+            raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
+
         if parts[:2] != [PROTOCOL_VERSION, "workflows"]:
             raise _HTTPError(404, "not_found", f"unknown endpoint {self.path!r}")
 
@@ -175,7 +213,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._handle_list(query)
                 return
             if method == "POST":
-                self._handle_submit()
+                self._handle_submit(payload)
                 return
             raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
 
@@ -192,9 +230,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
         elif action == "cancel" and method == "POST":
             self._handle_cancel(workflow_id)
         elif action == "signal" and method == "POST":
-            self._handle_signal(workflow_id)
+            self._handle_signal(workflow_id, payload)
         elif action == "journal" and method == "GET":
-            self._handle_journal(workflow_id)
+            self._handle_journal(workflow_id, query)
         elif action == "events" and method == "GET":
             self._handle_events(workflow_id, query)
         elif action in {"result", "cancel", "signal", "journal", "events"}:
@@ -206,15 +244,27 @@ class _RequestHandler(BaseHTTPRequestHandler):
     # 端点实现
     # ------------------------------------------------------------------
 
+    def _handle_definitions(self) -> None:
+        refs = self._context().resolver.references()
+        self._send_json(200, {"definitions": [ref.to_dict() for ref in refs]})
+
     def _handle_list(self, query: dict[str, list[str]]) -> None:
         runtime = self._context().runtime
         workflow_ids = runtime.list_workflows(
             include_archived=_query_flag(query, "include_archived")
         )
-        self._send_json(200, {"workflow_ids": workflow_ids})
+        body: dict[str, Any] = {"workflow_ids": workflow_ids}
+        if _query_value(query, "expand") == "summary":
+            summaries: dict[str, Any] = {}
+            for workflow_id in workflow_ids:
+                summary = runtime.get_workflow_state_summary(workflow_id)
+                if summary is not None:
+                    summaries[workflow_id] = _jsonable(summary)
+            body["summaries"] = summaries
+        self._send_json(200, body)
 
-    def _handle_submit(self) -> None:
-        body = self._read_json()
+    def _handle_submit(self, payload: dict[str, Any]) -> None:
+        body = payload
         raw_ref = body.get("definition")
         if not isinstance(raw_ref, dict):
             raise ValueError("field 'definition' must be an object")
@@ -256,8 +306,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self._context().runtime.cancel_workflow(workflow_id)
         self._send_json(200, {"cancelled": True})
 
-    def _handle_signal(self, workflow_id: str) -> None:
-        body = self._read_json()
+    def _handle_signal(self, workflow_id: str, payload: dict[str, Any]) -> None:
+        body = payload
         key = body.get("key")
         if not isinstance(key, str) or not key:
             raise ValueError("field 'key' must be a non-empty string")
@@ -274,9 +324,15 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 200, {"delivered": True, "payload": _encode_bytes(delivered)}
             )
 
-    def _handle_journal(self, workflow_id: str) -> None:
-        events = self._context().runtime.get_workflow_journal(workflow_id)
-        self._send_json(200, {"events": [_jsonable(event) for event in events]})
+    def _handle_journal(self, workflow_id: str, query: dict[str, list[str]]) -> None:
+        raw = _query_flag(query, "raw")
+        runtime = self._context().runtime
+        if raw:
+            events = runtime.get_workflow_journal(workflow_id, raw=True)
+            self._send_json(200, {"events": [_jsonable(e) for e in events], "raw": True})
+        else:
+            events = runtime.get_workflow_journal(workflow_id)
+            self._send_json(200, {"events": [_jsonable(event) for event in events]})
 
     def _handle_events(
         self, workflow_id: str, query: dict[str, list[str]]
@@ -352,25 +408,23 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def _context(self) -> _ServiceContext:
         return cast("_ServiceHTTPServer", self.server).context
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_raw_body(self) -> bytes:
+        """读原始请求体（签名覆盖原始字节）；GET 无 Content-Length 即空体。"""
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
-            raise ValueError("request body required (Content-Length missing)")
+            return b""
         try:
             length = int(raw_length)
         except ValueError as exc:
             raise ValueError(f"invalid Content-Length {raw_length!r}") from exc
         if length <= 0:
-            raise ValueError("request body required")
+            return b""
         if length > _MAX_BODY_BYTES:
             raise _HTTPError(413, "payload_too_large", "request body too large")
-        try:
-            body = json.loads(self.rfile.read(length))
-        except ValueError as exc:
-            raise ValueError(f"invalid JSON body: {exc}") from exc
-        if not isinstance(body, dict):
-            raise ValueError("request body must be a JSON object")
-        return body
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise _HTTPError(400, "bad_request", "incomplete request body")
+        return data
 
     def _send_json(self, status: int, body: Mapping[str, Any]) -> None:
         data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -403,6 +457,8 @@ class ServiceServer:
         resolver: DefinitionResolver | None = None,
         poll_interval_ms: int = 200,
         allow_insecure: bool = False,
+        auth_key: str | None = None,
+        auth_window_s: int = 300,
     ) -> None:
         """
         Args:
@@ -412,21 +468,27 @@ class ServiceServer:
             port: 监听端口；``0`` 表示由内核分配。
             resolver: 定义解析器；默认使用进程级 ``FLOW_REGISTRY``。
             poll_interval_ms: SSE 轮询和事件检查间隔。
-            allow_insecure: 允许监听非 loopback 地址。协议 v1 无鉴权且会
+            allow_insecure: 允许监听非 loopback 地址。协议会
                 ``cloudpickle.loads`` 客户端载荷，只应在可信网络内开启。
+            auth_key: HMAC 鉴权密钥（``generate_auth_key()`` 生成的 hex）。
+                设置后所有请求须带 ``X-Act-*`` 签名头，否则 401；未设置
+                （默认）则无鉴权。
+            auth_window_s: 签名时间窗秒数（覆盖 NTP 偏移；nonce 缓存 TTL
+                取其 2 倍）。
 
         Raises:
-            ValueError: ``poll_interval_ms`` 非正，或非 loopback 监听未显式确认。
+            ValueError: ``poll_interval_ms`` 非正、``auth_key`` 非 hex，
+                或非 loopback 监听未显式确认。
         """
         if poll_interval_ms <= 0:
             raise ValueError("poll_interval_ms must be positive")
         loopback = _is_loopback(host)
-        if not loopback and not allow_insecure:
+        if not loopback and not allow_insecure and auth_key is None:
             raise ValueError(
                 "ServiceServer 无鉴权且会反序列化客户端载荷；"
-                "非 loopback 监听需显式 allow_insecure=True"
+                "非 loopback 监听需显式 allow_insecure=True 或设置 auth_key"
             )
-        if not loopback:
+        if not loopback and auth_key is None:
             _logger.warning(
                 "service: 监听非 loopback 地址 %s；协议 v1 无鉴权，"
                 "必须置于可信反向代理或网络隔离之后",
@@ -437,6 +499,7 @@ class ServiceServer:
             resolver=DefinitionResolver() if resolver is None else resolver,
             poll_interval_s=poll_interval_ms / 1000.0,
             stop_event=threading.Event(),
+            auth=(AuthVerifier(auth_key, window_s=auth_window_s) if auth_key else None),
         )
         self._httpd = _ServiceHTTPServer((host, port), _RequestHandler)
         self._httpd.context = self._context
@@ -490,11 +553,18 @@ class ServiceServer:
 class ServiceClient:
     """调用服务协议 v1 的客户端（无第三方依赖）。"""
 
-    def __init__(self, base_url: str, *, timeout_s: float = 30.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout_s: float = 30.0,
+        auth_key: str | None = None,
+    ) -> None:
         if not base_url:
             raise ValueError("base_url must not be empty")
         self._base = base_url.rstrip("/")
         self._timeout_s = timeout_s
+        self._signer = AuthSigner(auth_key) if auth_key else None
 
     def submit(
         self,
@@ -531,6 +601,35 @@ class ServiceClient:
         ):
             raise InternalError("service response has invalid 'workflow_ids'")
         return cast("list[str]", workflow_ids)
+
+    def definitions(self) -> list[DefinitionRef]:
+        """列出宿主已登记定义的引用（提交方无需本地导入 flow 代码）。"""
+        response = self._request("GET", "/v1/definitions")
+        raw_definitions = response.get("definitions")
+        if not isinstance(raw_definitions, list):
+            raise InternalError("service response has invalid 'definitions'")
+        return [DefinitionRef.from_dict(item) for item in raw_definitions]
+
+    def list_workflows_summaries(
+        self, *, include_archived: bool = False
+    ) -> tuple[list[str], dict[str, dict[str, Any]]]:
+        """列出工作流 id 与各自的状态摘要（单请求，供面板轮询）。"""
+        path = f"{_PREFIX}/workflows?expand=summary"
+        if include_archived:
+            path += "&include_archived=1"
+        response = self._request("GET", path)
+        workflow_ids = response.get("workflow_ids")
+        summaries = response.get("summaries")
+        if not isinstance(workflow_ids, list) or not all(
+            isinstance(item, str) for item in workflow_ids
+        ):
+            raise InternalError("service response has invalid 'workflow_ids'")
+        if not isinstance(summaries, dict):
+            raise InternalError(
+                "service response has invalid 'summaries' — "
+                "面板轮询需要 act-service >= 0.3.0"
+            )
+        return cast("list[str]", workflow_ids), summaries
 
     def state(self, workflow_id: str) -> dict[str, Any] | None:
         """查询工作流状态；不存在时返回 ``None``。"""
@@ -580,51 +679,94 @@ class ServiceClient:
             raise InternalError("service response has invalid 'payload'")
         return _decode_bytes(raw)
 
-    def journal(self, workflow_id: str) -> list[dict[str, Any]]:
-        """读取工作流稳定 journal。"""
-        response = self._request(
-            "GET", f"{_PREFIX}/workflows/{_path_id(workflow_id)}/journal"
-        )
+    def journal(self, workflow_id: str, *, raw: bool = False) -> list[dict[str, Any]]:
+        """读取工作流稳定 journal；``raw=True`` 读取底层事件历史。"""
+        path = f"{_PREFIX}/workflows/{_path_id(workflow_id)}/journal"
+        if raw:
+            path += "?raw=1"
+        response = self._request("GET", path)
         return _decode_events(response.get("events"))
 
     def subscribe(
-        self, workflow_id: str, *, after_seq: int = 0
+        self,
+        workflow_id: str,
+        *,
+        after_seq: int = 0,
+        stop_event: threading.Event | None = None,
+        poll_s: float = 4.0,
     ) -> Iterator[dict[str, Any]]:
-        """订阅 journal 增量，工作流终态后迭代结束。"""
-        path = (
-            f"{_PREFIX}/workflows/{_path_id(workflow_id)}/events"
-            f"?after_seq={after_seq}"
-        )
-        request = urllib.request.Request(
-            self._base + path, headers={"Accept": "text/event-stream"}
-        )
-        try:
-            response = urllib.request.urlopen(request, timeout=self._timeout_s)
-        except urllib.error.HTTPError as exc:
-            self._raise_http_error(exc)
-        except urllib.error.URLError as exc:
-            raise NetworkError(f"service subscribe failed: {exc.reason}") from exc
+        """订阅 journal 增量，工作流终态后迭代结束。
 
+        ``stop_event`` 置位后迭代尽快返回。事件流是 ``Connection: close``
+        语义（服务端每订阅一条独立连接），socket 无法按 ``poll_s`` 细粒度
+        超时；退出延迟的实际上界是服务端 keep-alive 周期（5s）：空闲流的
+        keep-alive 字节会唤醒读循环并检查 stop_event。没有该轮询检查时
+        纯阻塞读永不返回，消费线程随流永久泄漏。
+        """
+        parsed = urllib.parse.urlsplit(self._base)
+        conn = http.client.HTTPConnection(
+            parsed.hostname, parsed.port, timeout=self._timeout_s
+        )
         try:
+            conn.request(
+                "GET",
+                f"{_PREFIX}/workflows/{_path_id(workflow_id)}/events"
+                f"?after_seq={after_seq}",
+                headers={"Accept": "text/event-stream"},
+            )
+            response = conn.getresponse()
+            if response.status != 200:
+                raw = response.read()
+                kind = "internal"
+                message = f"service subscribe failed with HTTP {response.status}"
+                try:
+                    error = json.loads(raw).get("error")
+                    if isinstance(error, dict):
+                        kind = str(error.get("kind") or kind)
+                        message = str(error.get("message") or message)
+                except ValueError:
+                    pass
+                _raise_service_error(kind, message)
+            # read1 直接透传单次底层读取（不凑满 n），超时与行缓冲语义：
+            # 已到达的半行保留在内部缓冲不丢失；空闲流靠超时轮询 stop_event
+            # 退出（否则 keep-alive 持续重置 socket 计时，阻塞读永不超时）。
             event_type = "message"
             data_lines: list[str] = []
-            for raw_line in response:
-                line = raw_line.decode("utf-8").rstrip("\r\n")
-                if not line:
-                    if data_lines:
-                        event = _decode_sse_event(event_type, data_lines)
-                        if event is not None:
-                            yield event
-                    event_type = "message"
-                    data_lines = []
-                elif line.startswith(":"):
-                    continue
-                elif line.startswith("event:"):
-                    event_type = line[len("event:") :].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[len("data:") :].lstrip())
+            buffer = b""
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                try:
+                    chunk = response.read1(65536)
+                except TimeoutError:
+                    continue  # 超时轮询 stop_event（keep-alive 到达也会唤醒）
+                except OSError as exc:
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                    raise NetworkError(
+                        f"service subscribe read failed: {exc}"
+                    ) from exc
+                if not chunk:
+                    return
+                buffer += chunk
+                while b"\n" in buffer:
+                    raw_line, buffer = buffer.split(b"\n", 1)
+                    line = raw_line.decode("utf-8").rstrip("\r")
+                    if not line:
+                        if data_lines:
+                            event = _decode_sse_event(event_type, data_lines)
+                            if event is not None:
+                                yield event
+                        event_type = "message"
+                        data_lines = []
+                    elif line.startswith(":"):
+                        continue
+                    elif line.startswith("event:"):
+                        event_type = line[len("event:") :].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line[len("data:") :].lstrip())
         finally:
-            response.close()
+            conn.close()
 
     # ------------------------------------------------------------------
     # HTTP 辅助
@@ -644,6 +786,8 @@ class ServiceClient:
         headers = {"Accept": "application/json"}
         if data is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
+        if self._signer is not None:
+            headers.update(self._signer.headers(method, path, data or b""))
         request = urllib.request.Request(
             self._base + path, data=data, headers=headers, method=method
         )
@@ -669,6 +813,14 @@ class ServiceClient:
         raw = exc.read()
         kind = "internal"
         message = f"service request failed with HTTP {exc.code}"
+        if exc.code == 401:
+            try:
+                error = json.loads(raw).get("error")
+                if isinstance(error, dict) and isinstance(error.get("message"), str):
+                    message = str(error["message"])
+            except ValueError:
+                pass
+            raise AuthError(f"鉴权失败：{message}") from None
         try:
             parsed = json.loads(raw)
         except ValueError:
@@ -712,6 +864,11 @@ def _path_id(workflow_id: str) -> str:
     if not workflow_id:
         raise ValueError("workflow_id must not be empty")
     return quote(workflow_id, safe="")
+
+
+def _query_value(query: dict[str, list[str]], key: str) -> str:
+    values = query.get(key)
+    return values[0] if values else ""
 
 
 def _query_flag(query: dict[str, list[str]], key: str) -> bool:

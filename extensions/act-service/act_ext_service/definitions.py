@@ -161,6 +161,10 @@ class DefinitionResolver:
             )
         return DefinitionRef.from_definition(definition)
 
+    def references(self) -> list[DefinitionRef]:
+        """返回宿主侧全部已登记定义的引用（``name`` 升序）。"""
+        return [self.reference(name) for name in self._registry.names()]
+
     def resolve(self, ref: DefinitionRef) -> FlowDefinition:
         """校验版本与内容指纹，返回宿主登记的定义。
 

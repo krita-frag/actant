@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,17 @@ def _host(runtime: Runtime) -> None:
     # 重放体经 effect 广播生命周期事件，需要线程内的 Runtime 上下文。
     with use_runtime(runtime):
         runtime.host_flows()
+
+
+def _get_json(server: ServiceServer, path: str) -> tuple[int, dict]:
+    host, port = server.address
+    conn = http.client.HTTPConnection(host, port, timeout=5.0)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
 
 
 def test_submit_query_result_journal_and_subscribe(tmp_path: Path) -> None:
@@ -167,5 +179,88 @@ def test_payload_too_large_returns_413(tmp_path: Path) -> None:
         assert payload["error"]["kind"] == "payload_too_large"
     finally:
         conn.close()
+        server.stop()
+        runtime.stop()
+
+
+def test_definitions_endpoint_lists_registered_refs(tmp_path: Path) -> None:
+    runtime, server, _client = _serve(tmp_path)
+    try:
+        status, body = _get_json(server, "/v1/definitions")
+        assert status == 200
+        by_name = {item["name"]: item for item in body["definitions"]}
+        echo = by_name["service-echo"]
+        expected = DefinitionResolver().reference("service-echo").to_dict()
+        assert echo == expected
+
+        status, body = _get_json(server, "/v1/definitions")
+        assert status == 200  # 幂等只读
+    finally:
+        server.stop()
+        runtime.stop()
+
+
+def test_list_expand_summary_batches_state_queries(tmp_path: Path) -> None:
+    runtime, server, client = _serve(tmp_path)
+    host = threading.Thread(target=_host, args=(runtime,), daemon=True)
+    try:
+        workflow_id = client.submit(DefinitionResolver().reference("service-wait"))
+        host.start()
+        assert _PARKED.wait(5.0), "flow body was not hosted"
+
+        status, body = _get_json(server, "/v1/workflows?expand=summary")
+        assert status == 200
+        assert workflow_id in body["workflow_ids"]
+        summary = body["summaries"][workflow_id]
+        assert summary["state"] != "Completed"
+        assert "total_count" in summary
+
+        status, plain = _get_json(server, "/v1/workflows")
+        assert status == 200
+        assert "summaries" not in plain
+    finally:
+        server.stop()
+        runtime.stop()
+
+
+def test_journal_raw_exports_underlying_history(tmp_path: Path) -> None:
+    runtime, server, client = _serve(tmp_path)
+    try:
+        workflow_id = client.submit(DefinitionResolver().reference("service-echo"), 1)
+        _host(runtime)
+
+        status, body = _get_json(server, f"/v1/workflows/{workflow_id}/journal?raw=1")
+        assert status == 200
+        assert body["raw"] is True
+        kinds = [event["kind"] for event in body["events"]]
+        assert "Submitted" in kinds, kinds
+        assert all("sequence" in event for event in body["events"])
+
+        status, body = _get_json(server, f"/v1/workflows/{workflow_id}/journal")
+        assert status == 200
+        assert body.get("raw") is None
+        assert body["events"][0]["kind"] == "submitted"
+    finally:
+        server.stop()
+        runtime.stop()
+
+
+def test_subscribe_honors_stop_event(tmp_path: Path) -> None:
+    _PARKED.clear()
+    runtime, server, client = _serve(tmp_path)
+    host = threading.Thread(target=_host, args=(runtime,), daemon=True)
+    stop = threading.Event()
+    stop.set()  # 预置：空闲流（仅 keep-alive）下订阅应立即返回而非阻塞读
+    try:
+        workflow_id = client.submit(DefinitionResolver().reference("service-wait"))
+        host.start()
+        assert _PARKED.wait(5.0), "flow body was not hosted"
+
+        t0 = time.monotonic()
+        events = list(client.subscribe(workflow_id, stop_event=stop, poll_s=0.2))
+        elapsed = time.monotonic() - t0
+        assert events == [] or [e["kind"] for e in events][-1] != "completed"
+        assert elapsed < 8.0, f"stop_event ignored, took {elapsed:.1f}s"  # keep-alive 周期上界
+    finally:
         server.stop()
         runtime.stop()

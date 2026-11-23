@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "act-ext-tui"
+version = "0.1.0"
+description = "Actant 终端控制台：vim 风格的 act-service 协议 v1 客户端（Textual TUI）"
+requires-python = ">=3.10"
+# act-ext-service 目前只随本仓库源码分发（进程边界协议不随核心包发布），
+# 独立安装前需先安装该包。
+dependencies = ["act-ext-service>=0.2.0", "textual>=1.0,<2.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+act-tui = "act_ext_tui.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["act_ext_tui"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+mypy_path = "."
+
+# act-ext-service 未随包发布 py.typed；其调用面经 cast 收敛为本模块的精确类型。
+[[tool.mypy.overrides]]
+module = "act_ext_service.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "cloudpickle.*"
+ignore_missing_imports = true
