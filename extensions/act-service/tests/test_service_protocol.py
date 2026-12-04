@@ -248,7 +248,7 @@ def test_cli_diagnostics_against_live_service(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """CLI 诊断命令走真实 HTTP 服务，而不是只测客户端方法。"""
-    from actant.cli import main
+    from act_ext_service.cli import main
 
     runtime, server, client = _serve(tmp_path)
     try:

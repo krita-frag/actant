@@ -6,7 +6,8 @@
 
 - :mod:`act_ext_service.definitions`：``DefinitionRef`` 与定义校验；
 - :mod:`act_ext_service.contracts`：CLI / TUI 共用的纯客户端语义；
-- :mod:`act_ext_service.protocol`：HTTP/JSON + SSE 协议 v1。
+- :mod:`act_ext_service.protocol`：HTTP/JSON + SSE 协议 v1；
+- :mod:`act_ext_service.cli`：``actant-service`` 在线命令行。
 
 pull worker 与读模型尚未实现；它们依赖的租约语义已在核心侧就绪。
 

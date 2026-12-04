@@ -18,9 +18,12 @@ SDK，HTTP/JSON 入口按需安装 `extensions/act-service`。
 | `extensions/act-service/act_ext_service/protocol.py` | HTTP/JSON + SSE 协议 v1，以及无第三方依赖的客户端 |
 | `extensions/act-service/act_ext_service/auth.py` | HMAC 请求签名与 nonce 防重放校验 |
 | `extensions/act-service/act_ext_service/genkey.py` | 共享密钥生成器（`python -m act_ext_service.genkey`） |
+| `extensions/act-service/act_ext_service/cli.py` | `actant-service` 在线命令行（health / inspect / submit / ...） |
 
 扩展只依赖 `actant` 的公开面（`actant`、`actant.workflow`、`actant.exceptions`），
-不引用 `actant._internal`——核心换内部结构时这里不会跟着碎。
+不引用 `actant._internal`——核心换内部结构时这里不会跟着碎。`actant-service`
+复用 `actant.cli` 的输出契约与连接辅助函数，保证两个入口的 `--json` 结构与
+退出码一致。
 
 `worker_client.py`（pull worker）与 `readmodel.py`（跨节点读模型）尚未落地：
 它们依赖任务租约语义，须待租约机制稳定后再实现。当前不创建占位实现。

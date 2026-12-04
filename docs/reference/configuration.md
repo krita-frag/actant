@@ -132,8 +132,8 @@ meta 页异步刷盘，OS 崩溃时可能回退到上一个 meta）或 ``"no_syn
 | `ACTANT_DISCOVERY` | `src/py/config.rs` | 覆盖 `network.preset`；CI 用 `ACTANT_DISCOVERY=none` 强制离线 |
 | `ACTANT_PAYLOAD_KEY` | `actant/cli.py` | `actant worker` 的 payload 签名密钥；未设置时禁用签名（集群内必须一致） |
 | `ACTANT_PAYLOAD_KEY_FILE` | `actant/cli.py` | 从文件读取 payload 签名密钥；优先于 `ACTANT_PAYLOAD_KEY`，避免密钥进入命令历史 |
-| `ACTANT_SERVICE_URL` | `actant/cli.py` | 在线命令（health / inspect / journal / pending / deferred / why / submit / resubmit / cancel / signal / drain / bundle / tui）的服务基地址 |
-| `ACT_SERVICE_AUTH_KEY_FILE` | `actant/cli.py` | 在线诊断命令的 HMAC 鉴权密钥文件；优先于 `ACT_SERVICE_AUTH_KEY` |
+| `ACTANT_SERVICE_URL` | `actant/cli.py` | `actant-service` 在线命令（health / inspect / journal / pending / deferred / why / submit / resubmit / cancel / signal / drain / bundle / tui）的服务基地址；`actant doctor` 的服务探针也读取 |
+| `ACT_SERVICE_AUTH_KEY_FILE` | `actant/cli.py` | `actant-service` 在线命令与 `actant doctor` 的 HMAC 鉴权密钥文件；优先于 `ACT_SERVICE_AUTH_KEY` |
 | `ACT_SERVICE_AUTH_KEY` | `actant/cli.py` | HMAC 鉴权密钥（兼容 act-tui；建议改用 `ACT_SERVICE_AUTH_KEY_FILE`） |
 | `ACTANT_TRACING` | `crates/actant-core/src/observability.rs` | 设置后启用 Rust `tracing` 结构化日志（过滤级别由 `RUST_LOG` 控制） |
 | `ACTANT_TOKIO_CONSOLE` | `crates/actant-core/src/observability.rs` | 设置后启用 tokio-console（需 `tokio-console` feature；与 `ACTANT_TRACING` 同时设置时合并为一个 subscriber） |

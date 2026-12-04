@@ -5,7 +5,7 @@
 
 - ``docs/reference/pyo3-api.md``：``actant/actant.pyi`` 中的 PyO3 接口
 - ``docs/reference/configuration.md``：``_ActantConfig`` 等配置类字段
-- ``docs/reference/cli.md``：``actant`` CLI 的 ``--help`` 快照
+- ``docs/reference/cli.md``：``actant`` 与 ``actant-service`` CLI 的 ``--help`` 快照
 
 用法::
 
@@ -42,6 +42,15 @@ CLI_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("status",),
     ("identity", "show"),
     ("identity", "init"),
+    ("backup", "create"),
+    ("backup", "verify"),
+    ("backup", "restore"),
+    ("doctor",),
+    ("version",),
+)
+#: 在线命令由 act-service 扩展的 ``actant-service`` 入口提供。
+SERVICE_CLI_COMMANDS: tuple[tuple[str, ...], ...] = (
+    (),
     ("health",),
     ("inspect", "node"),
     ("inspect", "workflows"),
@@ -59,13 +68,8 @@ CLI_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("drain",),
     ("submit",),
     ("resubmit",),
-    ("backup", "create"),
-    ("backup", "verify"),
-    ("backup", "restore"),
     ("bundle",),
-    ("doctor",),
     ("tui",),
-    ("version",),
 )
 
 #: 运行时读取的环境变量。读取位置一并列出，便于核对声明是否仍然有效。
@@ -88,13 +92,15 @@ ENV_VARS: tuple[tuple[str, str, str], ...] = (
     (
         "ACTANT_SERVICE_URL",
         "actant/cli.py",
-        "在线命令（health / inspect / journal / pending / deferred / why / "
-        "submit / resubmit / cancel / signal / drain / bundle / tui）的服务基地址",
+        "`actant-service` 在线命令（health / inspect / journal / pending / "
+        "deferred / why / submit / resubmit / cancel / signal / drain / bundle / "
+        "tui）的服务基地址；`actant doctor` 的服务探针也读取",
     ),
     (
         "ACT_SERVICE_AUTH_KEY_FILE",
         "actant/cli.py",
-        "在线诊断命令的 HMAC 鉴权密钥文件；优先于 `ACT_SERVICE_AUTH_KEY`",
+        "`actant-service` 在线命令与 `actant doctor` 的 HMAC 鉴权密钥文件；"
+        "优先于 `ACT_SERVICE_AUTH_KEY`",
     ),
     (
         "ACT_SERVICE_AUTH_KEY",
@@ -424,10 +430,20 @@ def generate_configuration() -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _run_help(command: tuple[str, ...]) -> str:
+CORE_CLI_MODULE = "actant.cli"
+SERVICE_CLI_MODULE = "act_ext_service.cli"
+SERVICE_PKG_ROOT = ROOT / "extensions" / "act-service"
+
+
+def _run_help(module: str, command: tuple[str, ...]) -> str:
     env = {**os.environ, "COLUMNS": "100", "PYTHONIOENCODING": "utf-8"}
+    if module == SERVICE_CLI_MODULE:
+        pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join(
+            entry for entry in (str(SERVICE_PKG_ROOT), pythonpath) if entry
+        )
     result = subprocess.run(
-        [sys.executable, "-m", "actant.cli", *command, "--help"],
+        [sys.executable, "-m", module, *command, "--help"],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -435,8 +451,10 @@ def _run_help(command: tuple[str, ...]) -> str:
         check=False,
     )
     if result.returncode != 0:
+        prog = "actant-service" if module == SERVICE_CLI_MODULE else "actant"
+        title = f"{prog} {' '.join(command)}".rstrip()
         raise RuntimeError(
-            f"生成 CLI 帮助失败（{' '.join(command) or 'actant'}）：{result.stderr.strip()}"
+            f"生成 CLI 帮助失败（{title}）：{result.stderr.strip()}"
         )
     return result.stdout.rstrip()
 
@@ -446,12 +464,31 @@ def generate_cli() -> str:
         "# CLI",
         "",
         HEADER,
-        "命令的完整参数以 `actant --help` 为准；本页由 CLI 的 `--help` 输出生成。",
+        "命令的完整参数以 `actant --help` / `actant-service --help` 为准；本页由 "
+        "CLI 的 `--help` 输出生成。离线命令由核心包 `actant` 提供，在线命令由可选"
+        "扩展 `extensions/act-service` 的 `actant-service` 提供。",
         "",
     ]
     for command in CLI_COMMANDS:
         title = "actant" if not command else f"actant {' '.join(command)}"
-        lines.extend([f"## `{title}`", "", "```text", _run_help(command), "```", ""])
+        lines.extend(
+            [f"## `{title}`", "", "```text", _run_help(CORE_CLI_MODULE, command), "```", ""]
+        )
+    lines.extend(
+        [
+            "以下命令由 `actant-service` 提供（需要安装 `extensions/act-service`）：",
+            "",
+        ]
+    )
+    for command in SERVICE_CLI_COMMANDS:
+        title = (
+            "actant-service"
+            if not command
+            else f"actant-service {' '.join(command)}"
+        )
+        lines.extend(
+            [f"## `{title}`", "", "```text", _run_help(SERVICE_CLI_MODULE, command), "```", ""]
+        )
     return "\n".join(lines).rstrip() + "\n"
 
 

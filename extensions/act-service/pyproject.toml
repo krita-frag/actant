@@ -9,6 +9,9 @@ description = "Actant L2 服务层：定义寻址与 HTTP/JSON + SSE 协议（�
 requires-python = ">=3.10"
 dependencies = ["cloudpickle>=3.1.2", "actant-engine>=0.5.0"]
 
+[project.scripts]
+actant-service = "act_ext_service.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 

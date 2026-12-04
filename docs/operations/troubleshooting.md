@@ -136,8 +136,8 @@
 Actant 的进程日志（Rust `tracing`、Python `logging`、worker stderr）写到进程
 stderr，由部署层负责采集：systemd/journald、Docker/K8s 日志管道或重定向文件。
 
-- `actant bundle` 明确**不包含 stderr**（manifest 的 `limitations` 会列出）；
-- `actant journal` / `actant inspect` 只覆盖工作流事件与状态；
+- `actant-service bundle` 明确**不包含 stderr**（manifest 的 `limitations` 会列出）；
+- `actant-service journal` / `actant-service inspect` 只覆盖工作流事件与状态；
 - worker 任务 `print` 经 `Runtime.on_task_log` 旁路，仅进程内订阅者可见，
   不进入服务协议。
 

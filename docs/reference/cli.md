@@ -2,7 +2,7 @@
 
 > 本页由 `scripts/gen_api_reference.py` 从源码生成，请勿手工编辑。
 
-命令的完整参数以 `actant --help` 为准；本页由 CLI 的 `--help` 输出生成。
+命令的完整参数以 `actant --help` / `actant-service --help` 为准；本页由 CLI 的 `--help` 输出生成。离线命令由核心包 `actant` 提供，在线命令由可选扩展 `extensions/act-service` 的 `actant-service` 提供。
 
 ## `actant`
 
@@ -17,21 +17,8 @@ positional arguments:
     metrics   指标导出（serve 启动独立 exporter）
     status    查询本地 Runtime 离线摘要（版本、capability、持久化节点信息）
     identity  查看或初始化节点身份（endpoint id，用于 allowed_peer_ids 登记）
-    health    查询服务节点健康快照（ready / worker / store / lifecycle）
-    inspect   检查节点 / 工作流 / 任务 / 定义 / 返回值（需要 act-service）
-    journal   读取工作流 journal / history；支持增量与有界 follow
-    pending   列出工作流中尚未开始的节点与阻塞原因
-    deferred  列出本节点处于放置 / 配额延后的任务
-    why       查询单任务的放置 / 配额延后原因
-    cancel    取消工作流（破坏性写操作，需 --yes）
-    signal    向工作流等待点递交信号
-    drain     排空或恢复本节点（写操作，需 --yes）
-    submit    按宿主已登记定义提交工作流
-    resubmit  按原 invocation 克隆并重跑工作流
     backup    备份创建、校验与恢复（create / verify / restore）
-    bundle    生成有界诊断包（health / metrics / store / workflows / journal）
     doctor    本地预检：Python / SDK / 平台 / 目录 / 身份 / 配置 / 密钥 / 服务
-    tui       打开终端控制台（需要 act-tui 扩展；写操作需确认）
     version   显示版本号
 
 options:
@@ -188,364 +175,6 @@ options:
   --json               输出稳定 JSON 对象（schema_version/kind/ok/data/error）
 ```
 
-## `actant health`
-
-```text
-usage: actant health [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                     [--timeout TIMEOUT] [--json]
-
-options:
-  -h, --help            show this help message and exit
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant inspect node`
-
-```text
-usage: actant inspect node [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                           [--timeout TIMEOUT] [--json]
-
-options:
-  -h, --help            show this help message and exit
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant inspect workflows`
-
-```text
-usage: actant inspect workflows [-h] [--archived] [--limit LIMIT] [--service-url SERVICE_URL]
-                                [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT]
-                                [--json | --ndjson]
-
-options:
-  -h, --help            show this help message and exit
-  --archived            包含已归档 / 已淘汰工作流
-  --limit LIMIT         最多返回的工作流数（默认 100）
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
-```
-
-## `actant inspect result`
-
-```text
-usage: actant inspect result [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                             [--timeout TIMEOUT] [--json]
-                             workflow_id
-
-positional arguments:
-  workflow_id           工作流 ID
-
-options:
-  -h, --help            show this help message and exit
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant inspect definitions`
-
-```text
-usage: actant inspect definitions [-h] [--limit LIMIT] [--service-url SERVICE_URL]
-                                  [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT]
-                                  [--json | --ndjson]
-
-options:
-  -h, --help            show this help message and exit
-  --limit LIMIT         最多返回的定义数（默认 100）
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
-```
-
-## `actant inspect wait-points`
-
-```text
-usage: actant inspect wait-points [-h] [--active-only] [--service-url SERVICE_URL]
-                                  [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT]
-                                  [--json | --ndjson]
-                                  workflow_id
-
-positional arguments:
-  workflow_id           工作流 ID
-
-options:
-  -h, --help            show this help message and exit
-  --active-only         只输出仍在等待信号的 key
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
-```
-
-## `actant inspect workflow`
-
-```text
-usage: actant inspect workflow [-h] [--limit LIMIT] [--service-url SERVICE_URL]
-                               [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json]
-                               workflow_id
-
-positional arguments:
-  workflow_id           工作流 ID
-
-options:
-  -h, --help            show this help message and exit
-  --limit LIMIT         最多返回的行数 / 事件数（默认 100）
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant inspect task`
-
-```text
-usage: actant inspect task [-h] [--workflow WORKFLOW] [--limit LIMIT] [--service-url SERVICE_URL]
-                           [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json]
-                           task_id
-
-positional arguments:
-  task_id               任务 ID
-
-options:
-  -h, --help            show this help message and exit
-  --workflow WORKFLOW   工作流 ID（省略时扫描最近 --limit 个工作流）
-  --limit LIMIT         省略 --workflow 时最多扫描的工作流数（默认 100）
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant journal`
-
-```text
-usage: actant journal [-h] [--raw] [--after AFTER] [--follow] [--follow-timeout FOLLOW_TIMEOUT]
-                      [--limit LIMIT] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                      [--timeout TIMEOUT] [--json | --ndjson]
-                      workflow_id
-
-positional arguments:
-  workflow_id           工作流 ID
-
-options:
-  -h, --help            show this help message and exit
-  --raw                 读取底层事件历史（get_workflow_history）而不是稳定 journal
-  --after AFTER         增量游标 <seq>:<timestamp_ns>:<logical>
-  --follow              轮询增量直到 --follow-timeout 或达到 --limit
-  --follow-timeout FOLLOW_TIMEOUT
-                        --follow 的最长秒数（默认 15）
-  --limit LIMIT         最多返回的行数 / 事件数（默认 100）
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
-```
-
-## `actant pending`
-
-```text
-usage: actant pending [-h] [--limit LIMIT] [--service-url SERVICE_URL]
-                      [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json | --ndjson]
-                      workflow_id
-
-positional arguments:
-  workflow_id           工作流 ID
-
-options:
-  -h, --help            show this help message and exit
-  --limit LIMIT         最多返回的行数 / 事件数（默认 100）
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
-```
-
-## `actant deferred`
-
-```text
-usage: actant deferred [-h] [--limit LIMIT] [--service-url SERVICE_URL]
-                       [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json | --ndjson]
-
-options:
-  -h, --help            show this help message and exit
-  --limit LIMIT         最多返回的行数 / 事件数（默认 100）
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
-```
-
-## `actant why`
-
-```text
-usage: actant why [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                  [--timeout TIMEOUT] [--json]
-                  task_id
-
-positional arguments:
-  task_id               任务 ID
-
-options:
-  -h, --help            show this help message and exit
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant cancel`
-
-```text
-usage: actant cancel [-h] [--yes] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                     [--timeout TIMEOUT] [--json]
-                     workflow_id
-
-positional arguments:
-  workflow_id           工作流 ID
-
-options:
-  -h, --help            show this help message and exit
-  --yes                 确认取消
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant signal`
-
-```text
-usage: actant signal [-h] [--payload PAYLOAD | --payload-file PAYLOAD_FILE]
-                     [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                     [--timeout TIMEOUT] [--json]
-                     workflow_id key
-
-positional arguments:
-  workflow_id           工作流 ID
-  key                   等待点 key
-
-options:
-  -h, --help            show this help message and exit
-  --payload PAYLOAD     信号 payload：明文或 base64:… 前缀（默认空）
-  --payload-file PAYLOAD_FILE
-                        从文件读取二进制 payload
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant drain`
-
-```text
-usage: actant drain [-h] [--resume] [--yes] [--service-url SERVICE_URL]
-                    [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json]
-
-options:
-  -h, --help            show this help message and exit
-  --resume              恢复本节点（默认排空）
-  --yes                 确认执行
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant submit`
-
-```text
-usage: actant submit [-h] [--args ARGUMENTS | --args-file ARGUMENTS_FILE]
-                     [--timeout-ms TIMEOUT_MS] [--failure-strategy FAILURE_STRATEGY]
-                     [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                     [--timeout TIMEOUT] [--json]
-                     definition
-
-positional arguments:
-  definition            定义引用 <name> 或 <name>@<version>
-
-options:
-  -h, --help            show this help message and exit
-  --args ARGUMENTS      JSON 参数：数组=位置参、对象=关键字参、标量=单参（如 '[1,"x"]'）
-  --args-file ARGUMENTS_FILE
-                        从 JSON 文件读取参数（- 读 stdin）
-  --timeout-ms TIMEOUT_MS
-                        本次工作流超时毫秒（省略用定义 / 引擎默认）
-  --failure-strategy FAILURE_STRATEGY
-                        失败策略（省略用定义 / 引擎默认）
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
-## `actant resubmit`
-
-```text
-usage: actant resubmit [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                       [--timeout TIMEOUT] [--json]
-                       workflow_id
-
-positional arguments:
-  workflow_id           工作流 ID
-
-options:
-  -h, --help            show this help message and exit
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
 ## `actant backup create`
 
 ```text
@@ -588,27 +217,6 @@ options:
   --json               输出稳定 JSON 对象（schema_version/kind/ok/data/error）
 ```
 
-## `actant bundle`
-
-```text
-usage: actant bundle [-h] --output OUTPUT [--limit LIMIT] [--events EVENTS] [--since SINCE]
-                     [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                     [--timeout TIMEOUT] [--json]
-
-options:
-  -h, --help            show this help message and exit
-  --output OUTPUT       输出文件路径，或 - 写 stdout（- 与 --json 互斥）
-  --limit LIMIT         包含的工作流数（默认 20）
-  --events EVENTS       每个工作流保留的 journal 事件数（默认 50）
-  --since SINCE         只保留最近窗口的 journal 事件，如 15m / 2h
-  --service-url SERVICE_URL
-                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
-  --auth-key-file AUTH_KEY_FILE
-                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
-  --timeout TIMEOUT     单次请求超时秒数（默认 30）
-  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
-```
-
 ## `actant doctor`
 
 ```text
@@ -632,11 +240,435 @@ options:
   --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
 ```
 
-## `actant tui`
+## `actant version`
 
 ```text
-usage: actant tui [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
-                  [--refresh-s REFRESH_S] [--archived]
+usage: actant version [-h] [--json]
+
+options:
+  -h, --help  show this help message and exit
+  --json      输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+以下命令由 `actant-service` 提供（需要安装 `extensions/act-service`）：
+
+## `actant-service`
+
+```text
+usage: actant-service [-h] <command> ...
+
+Actant 服务层 CLI — 通过协议 v1 访问已启动的服务节点
+
+positional arguments:
+  <command>
+    health    查询服务节点健康快照（ready / worker / store / lifecycle）
+    inspect   检查节点 / 工作流 / 任务 / 定义 / 返回值
+    journal   读取工作流 journal / history；支持增量与有界 follow
+    pending   列出工作流中尚未开始的节点与阻塞原因
+    deferred  列出本节点处于放置 / 配额延后的任务
+    why       查询单任务的放置 / 配额延后原因
+    cancel    取消工作流（破坏性写操作，需 --yes）
+    signal    向工作流等待点递交信号
+    drain     排空或恢复本节点（写操作，需 --yes）
+    submit    按宿主已登记定义提交工作流
+    resubmit  按原 invocation 克隆并重跑工作流
+    bundle    生成有界诊断包（health / metrics / store / workflows / journal）
+    tui       打开终端控制台（需要 act-tui 扩展；写操作需确认）
+
+options:
+  -h, --help  show this help message and exit
+```
+
+## `actant-service health`
+
+```text
+usage: actant-service health [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
+                             [--timeout TIMEOUT] [--json]
+
+options:
+  -h, --help            show this help message and exit
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service inspect node`
+
+```text
+usage: actant-service inspect node [-h] [--service-url SERVICE_URL]
+                                   [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json]
+
+options:
+  -h, --help            show this help message and exit
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service inspect workflows`
+
+```text
+usage: actant-service inspect workflows [-h] [--archived] [--limit LIMIT]
+                                        [--service-url SERVICE_URL]
+                                        [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT]
+                                        [--json | --ndjson]
+
+options:
+  -h, --help            show this help message and exit
+  --archived            包含已归档 / 已淘汰工作流
+  --limit LIMIT         最多返回的工作流数（默认 100）
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
+```
+
+## `actant-service inspect result`
+
+```text
+usage: actant-service inspect result [-h] [--service-url SERVICE_URL]
+                                     [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json]
+                                     workflow_id
+
+positional arguments:
+  workflow_id           工作流 ID
+
+options:
+  -h, --help            show this help message and exit
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service inspect definitions`
+
+```text
+usage: actant-service inspect definitions [-h] [--limit LIMIT] [--service-url SERVICE_URL]
+                                          [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT]
+                                          [--json | --ndjson]
+
+options:
+  -h, --help            show this help message and exit
+  --limit LIMIT         最多返回的定义数（默认 100）
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
+```
+
+## `actant-service inspect wait-points`
+
+```text
+usage: actant-service inspect wait-points [-h] [--active-only] [--service-url SERVICE_URL]
+                                          [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT]
+                                          [--json | --ndjson]
+                                          workflow_id
+
+positional arguments:
+  workflow_id           工作流 ID
+
+options:
+  -h, --help            show this help message and exit
+  --active-only         只输出仍在等待信号的 key
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
+```
+
+## `actant-service inspect workflow`
+
+```text
+usage: actant-service inspect workflow [-h] [--limit LIMIT] [--service-url SERVICE_URL]
+                                       [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT]
+                                       [--json]
+                                       workflow_id
+
+positional arguments:
+  workflow_id           工作流 ID
+
+options:
+  -h, --help            show this help message and exit
+  --limit LIMIT         最多返回的行数 / 事件数（默认 100）
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service inspect task`
+
+```text
+usage: actant-service inspect task [-h] [--workflow WORKFLOW] [--limit LIMIT]
+                                   [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
+                                   [--timeout TIMEOUT] [--json]
+                                   task_id
+
+positional arguments:
+  task_id               任务 ID
+
+options:
+  -h, --help            show this help message and exit
+  --workflow WORKFLOW   工作流 ID（省略时扫描最近 --limit 个工作流）
+  --limit LIMIT         省略 --workflow 时最多扫描的工作流数（默认 100）
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service journal`
+
+```text
+usage: actant-service journal [-h] [--raw] [--after AFTER] [--follow]
+                              [--follow-timeout FOLLOW_TIMEOUT] [--limit LIMIT]
+                              [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
+                              [--timeout TIMEOUT] [--json | --ndjson]
+                              workflow_id
+
+positional arguments:
+  workflow_id           工作流 ID
+
+options:
+  -h, --help            show this help message and exit
+  --raw                 读取底层事件历史（get_workflow_history）而不是稳定 journal
+  --after AFTER         增量游标 <seq>:<timestamp_ns>:<logical>
+  --follow              轮询增量直到 --follow-timeout 或达到 --limit
+  --follow-timeout FOLLOW_TIMEOUT
+                        --follow 的最长秒数（默认 15）
+  --limit LIMIT         最多返回的行数 / 事件数（默认 100）
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
+```
+
+## `actant-service pending`
+
+```text
+usage: actant-service pending [-h] [--limit LIMIT] [--service-url SERVICE_URL]
+                              [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT]
+                              [--json | --ndjson]
+                              workflow_id
+
+positional arguments:
+  workflow_id           工作流 ID
+
+options:
+  -h, --help            show this help message and exit
+  --limit LIMIT         最多返回的行数 / 事件数（默认 100）
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
+```
+
+## `actant-service deferred`
+
+```text
+usage: actant-service deferred [-h] [--limit LIMIT] [--service-url SERVICE_URL]
+                               [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT]
+                               [--json | --ndjson]
+
+options:
+  -h, --help            show this help message and exit
+  --limit LIMIT         最多返回的行数 / 事件数（默认 100）
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+  --ndjson              一行一个 JSON 对象（适合管道与逐条消费）
+```
+
+## `actant-service why`
+
+```text
+usage: actant-service why [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
+                          [--timeout TIMEOUT] [--json]
+                          task_id
+
+positional arguments:
+  task_id               任务 ID
+
+options:
+  -h, --help            show this help message and exit
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service cancel`
+
+```text
+usage: actant-service cancel [-h] [--yes] [--service-url SERVICE_URL]
+                             [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json]
+                             workflow_id
+
+positional arguments:
+  workflow_id           工作流 ID
+
+options:
+  -h, --help            show this help message and exit
+  --yes                 确认取消
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service signal`
+
+```text
+usage: actant-service signal [-h] [--payload PAYLOAD | --payload-file PAYLOAD_FILE]
+                             [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
+                             [--timeout TIMEOUT] [--json]
+                             workflow_id key
+
+positional arguments:
+  workflow_id           工作流 ID
+  key                   等待点 key
+
+options:
+  -h, --help            show this help message and exit
+  --payload PAYLOAD     信号 payload：明文或 base64:… 前缀（默认空）
+  --payload-file PAYLOAD_FILE
+                        从文件读取二进制 payload
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service drain`
+
+```text
+usage: actant-service drain [-h] [--resume] [--yes] [--service-url SERVICE_URL]
+                            [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json]
+
+options:
+  -h, --help            show this help message and exit
+  --resume              恢复本节点（默认排空）
+  --yes                 确认执行
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service submit`
+
+```text
+usage: actant-service submit [-h] [--args ARGUMENTS | --args-file ARGUMENTS_FILE]
+                             [--timeout-ms TIMEOUT_MS] [--failure-strategy FAILURE_STRATEGY]
+                             [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
+                             [--timeout TIMEOUT] [--json]
+                             definition
+
+positional arguments:
+  definition            定义引用 <name> 或 <name>@<version>
+
+options:
+  -h, --help            show this help message and exit
+  --args ARGUMENTS      JSON 参数：数组=位置参、对象=关键字参、标量=单参（如 '[1,"x"]'）
+  --args-file ARGUMENTS_FILE
+                        从 JSON 文件读取参数（- 读 stdin）
+  --timeout-ms TIMEOUT_MS
+                        本次工作流超时毫秒（省略用定义 / 引擎默认）
+  --failure-strategy FAILURE_STRATEGY
+                        失败策略（省略用定义 / 引擎默认）
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service resubmit`
+
+```text
+usage: actant-service resubmit [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
+                               [--timeout TIMEOUT] [--json]
+                               workflow_id
+
+positional arguments:
+  workflow_id           工作流 ID
+
+options:
+  -h, --help            show this help message and exit
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service bundle`
+
+```text
+usage: actant-service bundle [-h] --output OUTPUT [--limit LIMIT] [--events EVENTS]
+                             [--since SINCE] [--service-url SERVICE_URL]
+                             [--auth-key-file AUTH_KEY_FILE] [--timeout TIMEOUT] [--json]
+
+options:
+  -h, --help            show this help message and exit
+  --output OUTPUT       输出文件路径，或 - 写 stdout（- 与 --json 互斥）
+  --limit LIMIT         包含的工作流数（默认 20）
+  --events EVENTS       每个工作流保留的 journal 事件数（默认 50）
+  --since SINCE         只保留最近窗口的 journal 事件，如 15m / 2h
+  --service-url SERVICE_URL
+                        服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）
+  --auth-key-file AUTH_KEY_FILE
+                        HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；兼容 ACT_SERVICE_AUTH_KEY）
+  --timeout TIMEOUT     单次请求超时秒数（默认 30）
+  --json                输出稳定 JSON 对象（schema_version/kind/ok/data/error）
+```
+
+## `actant-service tui`
+
+```text
+usage: actant-service tui [-h] [--service-url SERVICE_URL] [--auth-key-file AUTH_KEY_FILE]
+                          [--refresh-s REFRESH_S] [--archived]
 
 options:
   -h, --help            show this help message and exit
@@ -647,14 +679,4 @@ options:
   --refresh-s REFRESH_S
                         列表刷新间隔秒（默认 2）
   --archived            启动即包含已归档 / 已淘汰工作流
-```
-
-## `actant version`
-
-```text
-usage: actant version [-h] [--json]
-
-options:
-  -h, --help  show this help message and exit
-  --json      输出稳定 JSON 对象（schema_version/kind/ok/data/error）
 ```
