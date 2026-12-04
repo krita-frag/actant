@@ -10,16 +10,17 @@
 | PyO3 绑定方法（`actant.actant`） | `actant/actant.pyi` | [PyO3 绑定 API](../reference/pyo3-api.md)（生成） | Rust `///` 复写参数与返回说明 |
 | Rust 公共 API（`actant-core` / `actant-common`） | `///` 注释 | rustdoc（见 [Rust API](../reference/rust-api.md)） | 在 Markdown 复写 trait 签名 |
 | 配置项与默认值 | `_ActantConfig` / `_NetworkConfig` 签名 | [配置项](../reference/configuration.md)（生成） | 多处维护参数表 |
-| CLI 参数 | `actant/cli.py` 的 argparse | [CLI](../reference/cli.md)（生成） | 口头描述 |
+| CLI 参数 | `actant/cli.py` / `actant/cli_common.py` / `act_ext_service/cli.py` 的 argparse | [CLI](../reference/cli.md)（生成） | 口头描述 |
 | 架构决策与边界 | `docs/architecture/*.md` | 本站架构章节 | 源码注释、README、AGENTS 复述 |
 | 行为承诺 | 测试断言 | [SLA 基线](../operations/sla-baseline.md) | 只写数字不写来源 |
 | 协议版本 | wire 常量 + `CHANGELOG.md` | [框架契约](../architecture/framework-contract.md) | 分散在注释里 |
 | 变更历史 | `CHANGELOG.md` | 发布说明 | 每个页面各写一份 |
 
-**被认可的分层例外**：`actant/cli.py` 的 `inspect` / `tui` / `bundle` 子命令
-在函数体内惰性导入 `act_ext_service` / `act_ext_tui`（缺包时报错引导安装）。
-这是唯一被认可的核心包 → 扩展方向依赖，靠 `test_extension_boundary.py` 的
-AST 门禁限制在 CLI 入口；不要在核心包其它位置仿效。
+**被认可的分层例外**：`actant/cli.py` 的 `doctor` 服务探针与
+`worker --service-host` 在函数体内惰性导入 `act_ext_service`（`doctor` 缺包时
+给出安装提示，worker 在启动阶段报错）。这是唯一被认可的核心包 → 扩展方向依赖，
+靠 `test_extension_boundary.py` 的 AST 门禁限制在函数体内；不要在核心包其它
+位置仿效。共享 CLI 契约位于 `actant/cli_common.py`，扩展可正常导入它。
 
 ## 注释与文档的分工
 

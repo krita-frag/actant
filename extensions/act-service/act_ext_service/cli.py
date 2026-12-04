@@ -8,7 +8,8 @@
 
 输出契约与 ``actant`` 共用：读取命令支持 ``--json``，输出
 ``{schema_version, kind, ok, data, error}``，并使用同一组稳定退出码。共享的
-输出与连接辅助函数从 :mod:`actant.cli` 导入，避免两个命令行各自维护一套。
+输出与参数定义来自 :mod:`actant.cli_common`，连接逻辑在本包的
+:mod:`act_ext_service.client`，避免两个命令行各自维护一套。
 
 .. note::
     本模块是 ``actant`` 的调用方：核心包不在导入时依赖本扩展；只有
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from act_ext_service import contracts
+from act_ext_service.client import open_service_client, service_failure
 from act_ext_service.definitions import DefinitionNotFoundError
 from act_ext_service.protocol import (
     BUNDLE_DEFAULT_EVENTS,
@@ -36,24 +38,22 @@ from act_ext_service.protocol import (
     BUNDLE_MAX_EVENTS,
     BUNDLE_MAX_WORKFLOWS,
 )
-from actant.cli import (
+from actant.cli_common import (
     ENV_SERVICE_AUTH_KEY,
     EXIT_CONFIRM_REQUIRED,
     EXIT_ERROR,
     EXIT_NOT_FOUND,
     EXIT_OK,
     EXIT_USAGE,
-    _add_output_args,
-    _add_service_args,
-    _CliError,
-    _emit_error,
-    _emit_json,
-    _json_mode,
-    _json_safe,
-    _open_service_client,
-    _resolve_auth_key,
-    _resolve_service_url,
-    _service_failure,
+    CliError,
+    add_output_args,
+    add_service_args,
+    emit_error,
+    emit_json,
+    json_mode,
+    json_safe,
+    resolve_auth_key,
+    resolve_service_url,
 )
 from actant.exceptions import NotFoundError, SerializationError
 
@@ -79,21 +79,21 @@ def _run_service_command(
 ) -> int:
     """执行需要 act-service 的命令，统一转换连接 / 鉴权 / 未找到错误。"""
     try:
-        return action(_open_service_client(args))
-    except _CliError as e:
-        return _emit_error(
+        return action(open_service_client(args))
+    except CliError as e:
+        return emit_error(
             args, kind, e.code, e.message, hint=e.hint, exit_code=e.exit_code
         )
     except Exception as exc:  # CLI 边界：协议异常统一转为结构化错误并以非零退出
-        code, exit_code = _service_failure(exc)
-        return _emit_error(args, kind, code, str(exc), exit_code=exit_code)
+        code, exit_code = service_failure(exc)
+        return emit_error(args, kind, code, str(exc), exit_code=exit_code)
 
 
 def _positive_limit(args: argparse.Namespace) -> int:
     """读取并校验 ``--limit``。"""
     limit = int(getattr(args, "limit", DEFAULT_LIST_LIMIT))
     if limit <= 0:
-        raise _CliError("invalid_limit", "--limit must be >= 1", exit_code=EXIT_USAGE)
+        raise CliError("invalid_limit", "--limit must be >= 1", exit_code=EXIT_USAGE)
     return limit
 
 
@@ -103,7 +103,7 @@ def _parse_cursor(raw: str | None) -> tuple[int, int, int] | None:
         return None
     parts = str(raw).split(":")
     if len(parts) != 3:
-        raise _CliError(
+        raise CliError(
             "invalid_cursor",
             f"invalid cursor {raw!r}: expected <seq>:<timestamp_ns>:<logical>",
             exit_code=EXIT_USAGE,
@@ -111,13 +111,13 @@ def _parse_cursor(raw: str | None) -> tuple[int, int, int] | None:
     try:
         cursor = (int(parts[0]), int(parts[1]), int(parts[2]))
     except ValueError as e:
-        raise _CliError(
+        raise CliError(
             "invalid_cursor",
             f"invalid cursor {raw!r}: expected integers",
             exit_code=EXIT_USAGE,
         ) from e
     if any(value < 0 for value in cursor):
-        raise _CliError(
+        raise CliError(
             "invalid_cursor",
             f"invalid cursor {raw!r}: values must be >= 0",
             exit_code=EXIT_USAGE,
@@ -140,7 +140,7 @@ def _event_cursor(event: Mapping[str, Any]) -> tuple[int, int, int] | None:
 def _print_event(event: Mapping[str, Any], *, as_json: bool) -> None:
     """输出单条 journal 事件（NDJSON 或人类可读摘要）。"""
     if as_json:
-        print(json.dumps(_json_safe(event), ensure_ascii=False))
+        print(json.dumps(json_safe(event), ensure_ascii=False))
         return
     seq = event.get("seq", event.get("sequence", "?"))
     kind = event.get("kind", "")
@@ -187,8 +187,8 @@ def cmd_health(args: argparse.Namespace) -> int:
 
     def action(client: Any) -> int:
         health = client.health()
-        if _json_mode(args):
-            _emit_json(kind, health)
+        if json_mode(args):
+            emit_json(kind, health)
             return EXIT_OK
         for key in (
             "node_id",
@@ -202,7 +202,7 @@ def cmd_health(args: argparse.Namespace) -> int:
                 print(f"{key}: {health[key]}")
         store = health.get("store")
         if store is not None:
-            print(f"store: {json.dumps(_json_safe(store), ensure_ascii=False)}")
+            print(f"store: {json.dumps(json_safe(store), ensure_ascii=False)}")
         if health.get("store_error"):
             print(f"store_error: {health['store_error']}", file=sys.stderr)
         return EXIT_OK
@@ -243,9 +243,9 @@ def cmd_list(args: argparse.Namespace) -> int:
         truncated = len(workflow_ids) > limit
         if getattr(args, "ndjson", False):
             for row in rows:
-                print(json.dumps(_json_safe(row), ensure_ascii=False))
-        elif _json_mode(args):
-            _emit_json(
+                print(json.dumps(json_safe(row), ensure_ascii=False))
+        elif json_mode(args):
+            emit_json(
                 kind,
                 {
                     "workflows": rows,
@@ -295,8 +295,8 @@ def cmd_result(args: argparse.Namespace) -> int:
 
     def action(client: Any) -> int:
         value = client.result(args.workflow_id)
-        if _json_mode(args):
-            _emit_json(kind, {"workflow_id": args.workflow_id, "result": value})
+        if json_mode(args):
+            emit_json(kind, {"workflow_id": args.workflow_id, "result": value})
         else:
             print(_result_text(value))
         return EXIT_OK
@@ -316,9 +316,9 @@ def cmd_definitions(args: argparse.Namespace) -> int:
         truncated = len(refs) > limit
         if getattr(args, "ndjson", False):
             for row in rows:
-                print(json.dumps(_json_safe(row), ensure_ascii=False))
-        elif _json_mode(args):
-            _emit_json(
+                print(json.dumps(json_safe(row), ensure_ascii=False))
+        elif json_mode(args):
+            emit_json(
                 kind,
                 {"definitions": rows, "count": len(rows), "truncated": truncated},
             )
@@ -346,9 +346,9 @@ def cmd_wait_points(args: argparse.Namespace) -> int:
         ]
         if getattr(args, "ndjson", False):
             for row in rows:
-                print(json.dumps(_json_safe(row), ensure_ascii=False))
-        elif _json_mode(args):
-            _emit_json(
+                print(json.dumps(json_safe(row), ensure_ascii=False))
+        elif json_mode(args):
+            emit_json(
                 kind,
                 {
                     "workflow_id": args.workflow_id,
@@ -370,8 +370,8 @@ def cmd_inspect_node(args: argparse.Namespace) -> int:
 
     def action(client: Any) -> int:
         nodes = client.nodes()
-        if _json_mode(args):
-            _emit_json(kind, nodes)
+        if json_mode(args):
+            emit_json(kind, nodes)
             return EXIT_OK
         self_node = nodes.get("self") or {}
         for key in (
@@ -413,14 +413,14 @@ def cmd_inspect_workflow(args: argparse.Namespace) -> int:
         limit = _positive_limit(args)
         state = client.state(args.workflow_id)
         if state is None:
-            raise _CliError(
+            raise CliError(
                 "workflow_not_found",
                 f"workflow {args.workflow_id!r} not found",
                 exit_code=EXIT_NOT_FOUND,
             )
         data = _workflow_summary(state, limit)
-        if _json_mode(args):
-            _emit_json(kind, data)
+        if json_mode(args):
+            emit_json(kind, data)
             return EXIT_OK
         for key in (
             "workflow_id",
@@ -461,13 +461,13 @@ def cmd_inspect_task(args: argparse.Namespace) -> int:
         workflow_id = getattr(args, "workflow", None)
         data = client.task(task_id, workflow_id=workflow_id, limit=limit)
         if data is None:
-            raise _CliError(
+            raise CliError(
                 "task_not_found",
                 f"task {task_id!r} not found",
                 exit_code=EXIT_NOT_FOUND,
             )
-        if _json_mode(args):
-            _emit_json(kind, data)
+        if json_mode(args):
+            emit_json(kind, data)
             return EXIT_OK
         for key in (
             "task_id",
@@ -499,15 +499,15 @@ def cmd_journal(args: argparse.Namespace) -> int:
         as_json = bool(getattr(args, "ndjson", False))
 
         if getattr(args, "follow", False):
-            if _json_mode(args):
-                raise _CliError(
+            if json_mode(args):
+                raise CliError(
                     "invalid_output",
                     "--follow supports text or --ndjson, not --json",
                     exit_code=EXIT_USAGE,
                 )
             timeout = float(getattr(args, "follow_timeout", DEFAULT_FOLLOW_TIMEOUT_S))
             if timeout <= 0:
-                raise _CliError(
+                raise CliError(
                     "invalid_timeout",
                     "--follow-timeout must be > 0",
                     exit_code=EXIT_USAGE,
@@ -531,8 +531,8 @@ def cmd_journal(args: argparse.Namespace) -> int:
         if as_json:
             for event in events:
                 _print_event(event, as_json=True)
-        elif _json_mode(args):
-            _emit_json(
+        elif json_mode(args):
+            emit_json(
                 kind,
                 {
                     "workflow_id": workflow_id,
@@ -562,9 +562,9 @@ def cmd_pending(args: argparse.Namespace) -> int:
         rows = rows[:limit]
         if getattr(args, "ndjson", False):
             for row in rows:
-                print(json.dumps(_json_safe(row), ensure_ascii=False))
-        elif _json_mode(args):
-            _emit_json(
+                print(json.dumps(json_safe(row), ensure_ascii=False))
+        elif json_mode(args):
+            emit_json(
                 kind,
                 {
                     "workflow_id": args.workflow_id,
@@ -594,9 +594,9 @@ def cmd_deferred(args: argparse.Namespace) -> int:
         rows = rows[:limit]
         if getattr(args, "ndjson", False):
             for row in rows:
-                print(json.dumps(_json_safe(row), ensure_ascii=False))
-        elif _json_mode(args):
-            _emit_json(
+                print(json.dumps(json_safe(row), ensure_ascii=False))
+        elif json_mode(args):
+            emit_json(
                 kind,
                 {"deferred": rows, "count": len(rows), "truncated": truncated},
             )
@@ -616,8 +616,8 @@ def cmd_why(args: argparse.Namespace) -> int:
 
     def action(client: Any) -> int:
         reason = client.why(args.task_id)
-        if _json_mode(args):
-            _emit_json(kind, {"task_id": args.task_id, "reason": reason})
+        if json_mode(args):
+            emit_json(kind, {"task_id": args.task_id, "reason": reason})
         elif reason:
             print(reason)
         else:
@@ -632,7 +632,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     kind = "actant.cancel"
     workflow_id = args.workflow_id
     if not getattr(args, "yes", False):
-        return _emit_error(
+        return emit_error(
             args,
             kind,
             "confirmation_required",
@@ -644,8 +644,8 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     def action(client: Any) -> int:
         client.cancel(workflow_id)
         data = {"workflow_id": workflow_id, "requested": True}
-        if _json_mode(args):
-            _emit_json(kind, data)
+        if json_mode(args):
+            emit_json(kind, data)
         else:
             print(f"cancel requested: {workflow_id}")
         return EXIT_OK
@@ -660,7 +660,7 @@ def _signal_payload(args: argparse.Namespace) -> bytes:
         try:
             return Path(str(payload_file)).read_bytes()
         except OSError as e:
-            raise _CliError(
+            raise CliError(
                 "payload_unreadable",
                 f"failed to read payload file {payload_file!r}: {e}",
                 exit_code=EXIT_ERROR,
@@ -672,7 +672,7 @@ def _signal_payload(args: argparse.Namespace) -> bytes:
     try:
         return contracts.decode_signal_payload(text)
     except ValueError as e:
-        raise _CliError(
+        raise CliError(
             "invalid_payload",
             f"invalid base64 payload: {e}",
             exit_code=EXIT_USAGE,
@@ -694,8 +694,8 @@ def cmd_signal(args: argparse.Namespace) -> int:
             "delivered": delivered,
             "echo_bytes": len(echo) if delivered else 0,
         }
-        if _json_mode(args):
-            _emit_json(kind, data)
+        if json_mode(args):
+            emit_json(kind, data)
         elif delivered:
             print(f"delivered: {args.key} (echo {len(echo)} bytes)")
         else:
@@ -711,7 +711,7 @@ def cmd_drain(args: argparse.Namespace) -> int:
     draining = not bool(getattr(args, "resume", False))
     action_name = "drain" if draining else "resume"
     if not getattr(args, "yes", False):
-        return _emit_error(
+        return emit_error(
             args,
             kind,
             "confirmation_required",
@@ -726,8 +726,8 @@ def cmd_drain(args: argparse.Namespace) -> int:
         if not isinstance(state, bool):
             state = draining
         data = {"node_id": node.get("node_id"), "draining": state}
-        if _json_mode(args):
-            _emit_json(kind, data)
+        if json_mode(args):
+            emit_json(kind, data)
         else:
             print(f"node {data['node_id'] or '?'}: draining={state}")
         return EXIT_OK
@@ -752,7 +752,7 @@ def _resolve_definition(refs: Any, spec: str) -> Any:
     try:
         name, version = contracts.parse_definition_spec(spec)
     except ValueError as e:
-        raise _CliError(
+        raise CliError(
             "invalid_definition",
             str(e),
             hint="use <name> or <name>@<version>",
@@ -765,7 +765,7 @@ def _resolve_definition(refs: Any, spec: str) -> Any:
         and (version is None or getattr(ref, "version", None) == version)
     ]
     if not candidates:
-        raise _CliError(
+        raise CliError(
             "definition_not_found",
             f"definition {spec!r} is not registered by the host",
             hint="run `actant-service submit <name>@<version>` after the host registers it",
@@ -773,7 +773,7 @@ def _resolve_definition(refs: Any, spec: str) -> Any:
         )
     if len(candidates) > 1:
         versions = sorted(str(getattr(ref, "version", "?")) for ref in candidates)
-        raise _CliError(
+        raise CliError(
             "definition_ambiguous",
             f"definition {name!r} has multiple versions: {', '.join(versions)}",
             hint="specify <name>@<version>",
@@ -793,7 +793,7 @@ def _submit_arguments(args: argparse.Namespace) -> tuple[tuple[Any, ...], dict[s
             try:
                 text = Path(str(arguments_file)).read_text(encoding="utf-8")
             except OSError as e:
-                raise _CliError(
+                raise CliError(
                     "arguments_unreadable",
                     f"failed to read arguments file {arguments_file!r}: {e}",
                     exit_code=EXIT_ERROR,
@@ -807,7 +807,7 @@ def _submit_arguments(args: argparse.Namespace) -> tuple[tuple[Any, ...], dict[s
     try:
         return contracts.parse_submit_args(text)
     except ValueError as e:
-        raise _CliError(
+        raise CliError(
             "invalid_arguments",
             f"arguments are not valid JSON: {e}",
             exit_code=EXIT_USAGE,
@@ -823,20 +823,20 @@ def cmd_submit(args: argparse.Namespace) -> int:
         positional, keywords = _submit_arguments(args)
         timeout_ms = getattr(args, "timeout_ms", None)
         if timeout_ms is not None and timeout_ms <= 0:
-            raise _CliError(
+            raise CliError(
                 "invalid_timeout",
                 "--timeout-ms must be >= 1",
                 exit_code=EXIT_USAGE,
             )
         failure_strategy = getattr(args, "failure_strategy", None)
         if timeout_ms is not None and "timeout_ms" in keywords:
-            raise _CliError(
+            raise CliError(
                 "invalid_arguments",
                 "keyword argument 'timeout_ms' conflicts with --timeout-ms",
                 exit_code=EXIT_USAGE,
             )
         if failure_strategy is not None and "failure_strategy" in keywords:
-            raise _CliError(
+            raise CliError(
                 "invalid_arguments",
                 "keyword argument 'failure_strategy' conflicts with --failure-strategy",
                 exit_code=EXIT_USAGE,
@@ -853,8 +853,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
             "positional_args": len(positional),
             "keyword_args": sorted(keywords),
         }
-        if _json_mode(args):
-            _emit_json(kind, data)
+        if json_mode(args):
+            emit_json(kind, data)
         else:
             print(
                 f"submitted: {workflow_id} "
@@ -874,19 +874,19 @@ def cmd_resubmit(args: argparse.Namespace) -> int:
         try:
             new_workflow_id, ref = client.resubmit_with_definition(workflow_id)
         except NotFoundError as e:
-            raise _CliError(
+            raise CliError(
                 "invocation_not_found",
                 str(e),
                 exit_code=EXIT_NOT_FOUND,
             ) from e
         except DefinitionNotFoundError as e:
-            raise _CliError(
+            raise CliError(
                 "definition_not_found",
                 str(e),
                 exit_code=EXIT_NOT_FOUND,
             ) from e
         except SerializationError as e:
-            raise _CliError(
+            raise CliError(
                 "invocation_decode_failed",
                 str(e),
                 exit_code=EXIT_ERROR,
@@ -896,8 +896,8 @@ def cmd_resubmit(args: argparse.Namespace) -> int:
             "resubmitted_from": workflow_id,
             "definition": _definition_payload(ref),
         }
-        if _json_mode(args):
-            _emit_json(kind, data)
+        if json_mode(args):
+            emit_json(kind, data)
         else:
             print(f"resubmitted: {workflow_id} -> {new_workflow_id}")
         return EXIT_OK
@@ -910,7 +910,7 @@ def _parse_duration_ns(raw: str) -> int:
     text = str(raw).strip().lower()
     units = DURATION_UNIT_SECONDS
     if not text or text[-1] not in units:
-        raise _CliError(
+        raise CliError(
             "invalid_duration",
             f"invalid duration {raw!r}: expected <number><s|m|h>",
             exit_code=EXIT_USAGE,
@@ -918,13 +918,13 @@ def _parse_duration_ns(raw: str) -> int:
     try:
         value = float(text[:-1])
     except ValueError as e:
-        raise _CliError(
+        raise CliError(
             "invalid_duration",
             f"invalid duration {raw!r}: expected a number",
             exit_code=EXIT_USAGE,
         ) from e
     if value <= 0:
-        raise _CliError("invalid_duration", "--since must be > 0", exit_code=EXIT_USAGE)
+        raise CliError("invalid_duration", "--since must be > 0", exit_code=EXIT_USAGE)
     return int(value * units[text[-1]] * NS_PER_SECOND)
 
 
@@ -961,20 +961,20 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         workflows = int(getattr(args, "limit", None) or BUNDLE_DEFAULT_WORKFLOWS)
         events = int(getattr(args, "events", None) or BUNDLE_DEFAULT_EVENTS)
         if workflows <= 0 or workflows > BUNDLE_MAX_WORKFLOWS:
-            raise _CliError(
+            raise CliError(
                 "invalid_limit",
                 f"--limit must be between 1 and {BUNDLE_MAX_WORKFLOWS}",
                 exit_code=EXIT_USAGE,
             )
         if events < 0 or events > BUNDLE_MAX_EVENTS:
-            raise _CliError(
+            raise CliError(
                 "invalid_events",
                 f"--events must be between 0 and {BUNDLE_MAX_EVENTS}",
                 exit_code=EXIT_USAGE,
             )
         output = str(args.output)
-        if output == "-" and _json_mode(args):
-            raise _CliError(
+        if output == "-" and json_mode(args):
+            raise CliError(
                 "invalid_output",
                 "--output - writes the bundle itself; do not combine with --json",
                 exit_code=EXIT_USAGE,
@@ -985,7 +985,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         bundle = client.bundle(workflows=workflows, events=events)
         if since:
             _filter_bundle_since(bundle, str(since))
-        text = json.dumps(_json_safe(bundle), ensure_ascii=False, indent=2) + "\n"
+        text = json.dumps(json_safe(bundle), ensure_ascii=False, indent=2) + "\n"
         encoded = text.encode("utf-8")
         if output == "-":
             sys.stdout.write(text)
@@ -994,7 +994,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             with open(output, "wb") as f:
                 f.write(encoded)
         except OSError as e:
-            raise _CliError(
+            raise CliError(
                 "bundle_write_failed", f"failed to write {output!r}: {e}"
             ) from e
         summary = {
@@ -1004,8 +1004,8 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             "workflows": len(bundle.get("workflows") or []),
             "events_per_workflow": events,
         }
-        if _json_mode(args):
-            _emit_json(kind, summary)
+        if json_mode(args):
+            emit_json(kind, summary)
         else:
             print(output)
         return EXIT_OK
@@ -1018,7 +1018,7 @@ def cmd_tui(args: argparse.Namespace) -> int:
     try:
         from act_ext_tui.__main__ import main as tui_main  # type: ignore[import-not-found]
     except ImportError:
-        return _emit_error(
+        return emit_error(
             args,
             "actant.tui",
             "tui_unavailable",
@@ -1027,10 +1027,10 @@ def cmd_tui(args: argparse.Namespace) -> int:
             exit_code=EXIT_ERROR,
         )
     try:
-        url = _resolve_service_url(args)
-        auth_key = _resolve_auth_key(args)
-    except _CliError as e:
-        return _emit_error(
+        url = resolve_service_url(args)
+        auth_key = resolve_auth_key(args)
+    except CliError as e:
+        return emit_error(
             args, "actant.tui", e.code, e.message, hint=e.hint, exit_code=e.exit_code
         )
     if auth_key:
@@ -1069,8 +1069,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "health",
         help="查询服务节点健康快照（ready / worker / store / lifecycle）",
     )
-    _add_service_args(p_health)
-    _add_output_args(p_health)
+    add_service_args(p_health)
+    add_output_args(p_health)
     p_health.set_defaults(func=cmd_health)
 
     p_inspect = sub.add_parser(
@@ -1079,8 +1079,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     inspect_sub = p_inspect.add_subparsers(dest="inspect_command", metavar="<noun>")
     p_inspect_node = inspect_sub.add_parser("node", help="本节点与在线 peer 的视图")
-    _add_service_args(p_inspect_node)
-    _add_output_args(p_inspect_node)
+    add_service_args(p_inspect_node)
+    add_output_args(p_inspect_node)
     p_inspect_node.set_defaults(func=cmd_inspect_node)
 
     p_inspect_workflows = inspect_sub.add_parser(
@@ -1095,16 +1095,16 @@ def _build_parser() -> argparse.ArgumentParser:
         p_inspect_workflows,
         help_text=f"最多返回的工作流数（默认 {DEFAULT_LIST_LIMIT}）",
     )
-    _add_service_args(p_inspect_workflows)
-    _add_output_args(p_inspect_workflows, ndjson=True)
+    add_service_args(p_inspect_workflows)
+    add_output_args(p_inspect_workflows, ndjson=True)
     p_inspect_workflows.set_defaults(func=cmd_list)
 
     p_inspect_result = inspect_sub.add_parser(
         "result", help="读取工作流持久化返回值（--json 中 bytes 以 $bytes 表示）"
     )
     p_inspect_result.add_argument("workflow_id", help="工作流 ID")
-    _add_service_args(p_inspect_result)
-    _add_output_args(p_inspect_result)
+    add_service_args(p_inspect_result)
+    add_output_args(p_inspect_result)
     p_inspect_result.set_defaults(func=cmd_result)
 
     p_inspect_definitions = inspect_sub.add_parser(
@@ -1114,8 +1114,8 @@ def _build_parser() -> argparse.ArgumentParser:
         p_inspect_definitions,
         help_text=f"最多返回的定义数（默认 {DEFAULT_LIST_LIMIT}）",
     )
-    _add_service_args(p_inspect_definitions)
-    _add_output_args(p_inspect_definitions, ndjson=True)
+    add_service_args(p_inspect_definitions)
+    add_output_args(p_inspect_definitions, ndjson=True)
     p_inspect_definitions.set_defaults(func=cmd_definitions)
 
     p_inspect_wait_points = inspect_sub.add_parser(
@@ -1127,8 +1127,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只输出仍在等待信号的 key",
     )
-    _add_service_args(p_inspect_wait_points)
-    _add_output_args(p_inspect_wait_points, ndjson=True)
+    add_service_args(p_inspect_wait_points)
+    add_output_args(p_inspect_wait_points, ndjson=True)
     p_inspect_wait_points.set_defaults(func=cmd_wait_points)
 
     p_inspect_workflow = inspect_sub.add_parser(
@@ -1136,8 +1136,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_inspect_workflow.add_argument("workflow_id", help="工作流 ID")
     _add_limit_arg(p_inspect_workflow)
-    _add_service_args(p_inspect_workflow)
-    _add_output_args(p_inspect_workflow)
+    add_service_args(p_inspect_workflow)
+    add_output_args(p_inspect_workflow)
     p_inspect_workflow.set_defaults(func=cmd_inspect_workflow)
 
     p_inspect_task = inspect_sub.add_parser(
@@ -1156,8 +1156,8 @@ def _build_parser() -> argparse.ArgumentParser:
             f"（默认 {DEFAULT_LIST_LIMIT}）"
         ),
     )
-    _add_service_args(p_inspect_task)
-    _add_output_args(p_inspect_task)
+    add_service_args(p_inspect_task)
+    add_output_args(p_inspect_task)
     p_inspect_task.set_defaults(func=cmd_inspect_task)
 
     p_journal = sub.add_parser(
@@ -1187,8 +1187,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"--follow 的最长秒数（默认 {DEFAULT_FOLLOW_TIMEOUT_S:g}）",
     )
     _add_limit_arg(p_journal)
-    _add_service_args(p_journal)
-    _add_output_args(p_journal, ndjson=True)
+    add_service_args(p_journal)
+    add_output_args(p_journal, ndjson=True)
     p_journal.set_defaults(func=cmd_journal)
 
     p_pending = sub.add_parser(
@@ -1197,8 +1197,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_pending.add_argument("workflow_id", help="工作流 ID")
     _add_limit_arg(p_pending)
-    _add_service_args(p_pending)
-    _add_output_args(p_pending, ndjson=True)
+    add_service_args(p_pending)
+    add_output_args(p_pending, ndjson=True)
     p_pending.set_defaults(func=cmd_pending)
 
     p_deferred = sub.add_parser(
@@ -1206,8 +1206,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="列出本节点处于放置 / 配额延后的任务",
     )
     _add_limit_arg(p_deferred)
-    _add_service_args(p_deferred)
-    _add_output_args(p_deferred, ndjson=True)
+    add_service_args(p_deferred)
+    add_output_args(p_deferred, ndjson=True)
     p_deferred.set_defaults(func=cmd_deferred)
 
     p_why = sub.add_parser(
@@ -1215,8 +1215,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="查询单任务的放置 / 配额延后原因",
     )
     p_why.add_argument("task_id", help="任务 ID")
-    _add_service_args(p_why)
-    _add_output_args(p_why)
+    add_service_args(p_why)
+    add_output_args(p_why)
     p_why.set_defaults(func=cmd_why)
 
     p_cancel = sub.add_parser(
@@ -1225,8 +1225,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_cancel.add_argument("workflow_id", help="工作流 ID")
     p_cancel.add_argument("--yes", action="store_true", help="确认取消")
-    _add_service_args(p_cancel)
-    _add_output_args(p_cancel)
+    add_service_args(p_cancel)
+    add_output_args(p_cancel)
     p_cancel.set_defaults(func=cmd_cancel)
 
     p_signal = sub.add_parser(
@@ -1246,8 +1246,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="从文件读取二进制 payload",
     )
-    _add_service_args(p_signal)
-    _add_output_args(p_signal)
+    add_service_args(p_signal)
+    add_output_args(p_signal)
     p_signal.set_defaults(func=cmd_signal)
 
     p_drain = sub.add_parser(
@@ -1260,8 +1260,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="恢复本节点（默认排空）",
     )
     p_drain.add_argument("--yes", action="store_true", help="确认执行")
-    _add_service_args(p_drain)
-    _add_output_args(p_drain)
+    add_service_args(p_drain)
+    add_output_args(p_drain)
     p_drain.set_defaults(func=cmd_drain)
 
     p_submit = sub.add_parser(
@@ -1296,8 +1296,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="失败策略（省略用定义 / 引擎默认）",
     )
-    _add_service_args(p_submit)
-    _add_output_args(p_submit)
+    add_service_args(p_submit)
+    add_output_args(p_submit)
     p_submit.set_defaults(func=cmd_submit)
 
     p_resubmit = sub.add_parser(
@@ -1305,8 +1305,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="按原 invocation 克隆并重跑工作流",
     )
     p_resubmit.add_argument("workflow_id", help="工作流 ID")
-    _add_service_args(p_resubmit)
-    _add_output_args(p_resubmit)
+    add_service_args(p_resubmit)
+    add_output_args(p_resubmit)
     p_resubmit.set_defaults(func=cmd_resubmit)
 
     p_bundle = sub.add_parser(
@@ -1335,8 +1335,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="只保留最近窗口的 journal 事件，如 15m / 2h",
     )
-    _add_service_args(p_bundle)
-    _add_output_args(p_bundle)
+    add_service_args(p_bundle)
+    add_output_args(p_bundle)
     p_bundle.set_defaults(func=cmd_bundle)
 
     p_tui = sub.add_parser(

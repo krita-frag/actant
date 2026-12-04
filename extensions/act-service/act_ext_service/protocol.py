@@ -94,7 +94,7 @@ from actant.exceptions import (
 )
 
 if TYPE_CHECKING:
-    from actant import Runtime
+    from actant import FlowHandle, Runtime
 
 __all__ = ["PROTOCOL_VERSION", "ServiceClient", "ServiceServer"]
 
@@ -444,7 +444,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         context.resolver.resolve(ref)
 
         def start() -> str:
-            handle = context.runtime.start_flow(
+            handle: FlowHandle = context.runtime.start_flow(
                 ref.name,
                 *args,
                 version=ref.version,

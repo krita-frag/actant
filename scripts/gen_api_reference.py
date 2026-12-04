@@ -91,20 +91,20 @@ ENV_VARS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "ACTANT_SERVICE_URL",
-        "actant/cli.py",
+        "actant/cli_common.py",
         "`actant-service` 在线命令（health / inspect / journal / pending / "
         "deferred / why / submit / resubmit / cancel / signal / drain / bundle / "
         "tui）的服务基地址；`actant doctor` 的服务探针也读取",
     ),
     (
         "ACT_SERVICE_AUTH_KEY_FILE",
-        "actant/cli.py",
+        "actant/cli_common.py",
         "`actant-service` 在线命令与 `actant doctor` 的 HMAC 鉴权密钥文件；"
         "优先于 `ACT_SERVICE_AUTH_KEY`",
     ),
     (
         "ACT_SERVICE_AUTH_KEY",
-        "actant/cli.py",
+        "actant/cli_common.py",
         "HMAC 鉴权密钥（兼容 act-tui；建议改用 `ACT_SERVICE_AUTH_KEY_FILE`）",
     ),
     (

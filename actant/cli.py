@@ -15,14 +15,13 @@
 ``worker`` 通过 ``--service-host/--service-port`` 可同时暴露 act-service 控制面；
 ``--import`` 在启动前导入 flow 模块并注册定义。
 
-核心 CLI 的写操作限于 worker 生命周期与 `backup restore`；破坏性写命令要求
-显式 ``--yes``。在线写命令的确认语义由 ``actant-service`` 维护。
+核心 CLI 的写操作限于 worker 生命周期、``identity init`` 与 ``backup restore``；
+破坏性写命令要求显式 ``--yes``。在线写命令的确认语义由 ``actant-service`` 维护。
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import http.server
 import importlib
 import json
@@ -32,7 +31,7 @@ import signal
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import actant
@@ -58,35 +57,35 @@ from actant.actant import (
     metrics_text,
 )
 from actant.capabilities import BUILTIN_CAPABILITIES, TaskEvent
+from actant.cli_common import (
+    ENV_SERVICE_URL,
+    EXIT_CONFIRM_REQUIRED,
+    EXIT_ERROR,
+    EXIT_NOT_FOUND,
+    EXIT_OK,
+    EXIT_USAGE,
+    CliError,
+    add_output_args,
+    add_service_args,
+    emit_error,
+    emit_json,
+    json_mode,
+    read_secret_file,
+    resolve_auth_key,
+)
 from actant.driver import EventLoopDriver
 from actant.exceptions import BackupError
 from actant.workflow import FLOW_REGISTRY
 
 _logger = logging.getLogger("actant.cli")
 
-#: ``--json`` 输出的 schema 版本；字段增删必须递增。
-CLI_SCHEMA_VERSION = 1
-
-#: 稳定退出码，供脚本判断失败类别。
-EXIT_OK = 0
-EXIT_ERROR = 1
-EXIT_USAGE = 2
-EXIT_NOT_FOUND = 3
-EXIT_UNREACHABLE = 4
-EXIT_TIMEOUT = 5
-EXIT_CONFIRM_REQUIRED = 6
-
 # --- 通用默认值 ---
 DEFAULT_METRICS_PORT = 9100
 
 # --- 超时 ---
-DEFAULT_SERVICE_TIMEOUT_S = 30.0
 DOCTOR_SERVICE_TIMEOUT_S = 2.0
 
-# --- 环境变量名（运行时代码只在此声明；参考页描述同一组变量） ---
-ENV_SERVICE_URL = "ACTANT_SERVICE_URL"
-ENV_SERVICE_AUTH_KEY_FILE = "ACT_SERVICE_AUTH_KEY_FILE"
-ENV_SERVICE_AUTH_KEY = "ACT_SERVICE_AUTH_KEY"
+# --- 环境变量名（payload 签名；服务连接变量在 cli_common） ---
 ENV_PAYLOAD_KEY_FILE = "ACTANT_PAYLOAD_KEY_FILE"
 ENV_PAYLOAD_KEY = "ACTANT_PAYLOAD_KEY"
 
@@ -150,164 +149,6 @@ def _print_task_event(event: TaskEvent) -> None:
     )
 
 
-def _json_mode(args: argparse.Namespace) -> bool:
-    """命令是否请求结构化输出（读取命令共用 ``--json``）。"""
-    return bool(getattr(args, "json", False))
-
-
-def _json_safe(value: Any) -> Any:
-    """把服务客户端返回的 Python 对象转为可 JSON 序列化的稳定结构。
-
-    ``bytes`` 统一编码为 ``{"$bytes": "<base64>"}``（与服务协议一致），
-    其他不可序列化对象退化为 ``str``，避免诊断命令因单个字段失败。
-    """
-    if value is None or isinstance(value, (str, bool, int, float)):
-        return value
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return {"$bytes": base64.b64encode(bytes(value)).decode("ascii")}
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return str(value)
-
-
-def _emit_json(kind: str, data: Any) -> None:
-    """输出稳定的单对象 JSON；仅数据写 stdout。"""
-    payload = {
-        "schema_version": CLI_SCHEMA_VERSION,
-        "kind": kind,
-        "ok": True,
-        "data": _json_safe(data),
-    }
-    print(json.dumps(payload, ensure_ascii=False))
-
-
-def _emit_error(
-    args: argparse.Namespace,
-    kind: str,
-    code: str,
-    message: str,
-    *,
-    hint: str = "",
-    exit_code: int = EXIT_ERROR,
-) -> int:
-    """输出稳定错误并返回退出码。
-
-    ``--json`` 时把错误写进 stdout 的 ``error`` 对象；文本模式写 stderr。
-    """
-    if _json_mode(args):
-        payload = {
-            "schema_version": CLI_SCHEMA_VERSION,
-            "kind": kind,
-            "ok": False,
-            "data": None,
-            "error": {"code": code, "message": message, "hint": hint},
-        }
-        print(json.dumps(payload, ensure_ascii=False))
-    else:
-        print(f"error: {message}", file=sys.stderr)
-        if hint:
-            print(f"hint: {hint}", file=sys.stderr)
-    return exit_code
-
-
-class _CliError(Exception):
-    """命令层可预期的失败：带稳定错误码与退出码。"""
-
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        hint: str = "",
-        exit_code: int = EXIT_ERROR,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.hint = hint
-        self.exit_code = exit_code
-
-
-def _read_secret_file(path: str) -> str:
-    """读取密钥文件并去掉首尾空白；失败转 ``ValueError`` 由命令层报告。"""
-    try:
-        with open(path, encoding="utf-8") as f:
-            return f.read().strip()
-    except OSError as e:
-        raise ValueError(f"failed to read secret file {path!r}: {e}") from e
-
-
-def _resolve_service_url(args: argparse.Namespace) -> str:
-    """解析服务基地址：``--service-url`` > ``ACTANT_SERVICE_URL``。"""
-    url = getattr(args, "service_url", None) or os.environ.get(ENV_SERVICE_URL, "").strip()
-    if not url:
-        raise _CliError(
-            "service_url_missing",
-            "service URL is not configured",
-            hint="pass --service-url or set ACTANT_SERVICE_URL",
-            exit_code=EXIT_USAGE,
-        )
-    return str(url)
-
-
-def _resolve_auth_key(
-    args: argparse.Namespace, *, key_file_attr: str = "auth_key_file"
-) -> str | None:
-    """解析鉴权密钥：密钥文件优先，其次 ``ACT_SERVICE_AUTH_KEY``。
-
-    不接受 argv 直接传密钥；``--auth-key-file`` / ``--service-auth-key-file``
-    与对应的 ``*_KEY_FILE`` 环境变量避免密钥进入命令历史。
-    """
-    key_file = getattr(args, key_file_attr, None) or os.environ.get(
-        ENV_SERVICE_AUTH_KEY_FILE, ""
-    ).strip()
-    if key_file:
-        try:
-            return _read_secret_file(str(key_file))
-        except ValueError as e:
-            raise _CliError(
-                "auth_key_unreadable", str(e), exit_code=EXIT_USAGE
-            ) from e
-    key = os.environ.get(ENV_SERVICE_AUTH_KEY, "").strip()
-    return key or None
-
-
-def _open_service_client(args: argparse.Namespace) -> Any:
-    """构造 act-service 客户端；扩展未安装时给出可执行提示。"""
-    url = _resolve_service_url(args)
-    try:
-        from act_ext_service.protocol import ServiceClient  # type: ignore[import-not-found]
-    except ImportError as e:
-        raise _CliError(
-            "service_client_unavailable",
-            "act-service is not installed",
-            hint="install it with `pip install -e extensions/act-service`",
-            exit_code=EXIT_ERROR,
-        ) from e
-    return ServiceClient(
-        url,
-        timeout_s=float(getattr(args, "timeout", DEFAULT_SERVICE_TIMEOUT_S)),
-        auth_key=_resolve_auth_key(args),
-    )
-
-
-def _service_failure(exc: Exception) -> tuple[str, int]:
-    """把协议客户端异常映射为稳定错误码与退出码。"""
-    name = type(exc).__name__
-    kind = str(getattr(exc, "kind", ""))
-    if name == "NotFoundError" or kind == "not_found":
-        return "not_found", EXIT_NOT_FOUND
-    if name == "AuthError":
-        return "service_unauthorized", EXIT_ERROR
-    if name in {"ActantTimeoutError", "TimeoutError"} or isinstance(exc, TimeoutError):
-        return "timeout", EXIT_TIMEOUT
-    if name == "NetworkError" or kind == "network":
-        return "service_unreachable", EXIT_UNREACHABLE
-    return "service_error", EXIT_ERROR
-
-
 def _payload_signing_key(args: argparse.Namespace) -> str:
     """解析 payload 签名密钥。
 
@@ -321,10 +162,10 @@ def _payload_signing_key(args: argparse.Namespace) -> str:
     """
     key_file = getattr(args, "payload_signing_key_file", None)
     if key_file:
-        return _read_secret_file(str(key_file))
+        return read_secret_file(str(key_file))
     env_file = os.environ.get(ENV_PAYLOAD_KEY_FILE, "").strip()
     if env_file:
-        return _read_secret_file(env_file)
+        return read_secret_file(env_file)
     if args.payload_signing_key:
         return str(args.payload_signing_key)
     env_key = os.environ.get(ENV_PAYLOAD_KEY, "").strip()
@@ -337,10 +178,10 @@ def _payload_signing_key_for_doctor(args: argparse.Namespace) -> str:
     """``doctor`` 只暴露密钥文件入口，按同一优先级解析。"""
     key_file = getattr(args, "payload_signing_key_file", None)
     if key_file:
-        return _read_secret_file(str(key_file))
+        return read_secret_file(str(key_file))
     env_file = os.environ.get(ENV_PAYLOAD_KEY_FILE, "").strip()
     if env_file:
-        return _read_secret_file(env_file)
+        return read_secret_file(env_file)
     return os.environ.get(ENV_PAYLOAD_KEY, "").strip()
 
 
@@ -657,10 +498,10 @@ def cmd_worker(args: argparse.Namespace) -> int:
     service_auth_key: str | None = None
     if getattr(args, "service_host", None):
         try:
-            service_auth_key = _resolve_auth_key(
+            service_auth_key = resolve_auth_key(
                 args, key_file_attr="service_auth_key_file"
             )
-        except _CliError as e:
+        except CliError as e:
             print(f"error: {e.message}", file=sys.stderr)
             if e.hint:
                 print(f"hint: {e.hint}", file=sys.stderr)
@@ -808,7 +649,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
 def _service_server_cls() -> Any:
     """延迟导入 act-service 的 ServiceServer；测试可替换此入口。"""
-    from act_ext_service.protocol import ServiceServer
+    from act_ext_service.protocol import (  # type: ignore[import-not-found]
+        ServiceServer,
+    )
 
     return ServiceServer
 
@@ -856,8 +699,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     若提供了 ``--data-dir``，尝试从持久化存储中读取节点信息。
     """
     data = _status_data(args)
-    if _json_mode(args):
-        _emit_json("actant.status", data)
+    if json_mode(args):
+        emit_json("actant.status", data)
         return EXIT_OK
 
     print(f"actant version: {data['version']}")
@@ -883,7 +726,7 @@ def cmd_identity_show(args: argparse.Namespace) -> int:
     try:
         peer_id = _identity_peer_id(args.data_dir)
     except ValueError as e:
-        return _emit_error(
+        return emit_error(
             args,
             "actant.identity.show",
             "identity_corrupt",
@@ -891,7 +734,7 @@ def cmd_identity_show(args: argparse.Namespace) -> int:
             exit_code=EXIT_ERROR,
         )
     if peer_id is None:
-        return _emit_error(
+        return emit_error(
             args,
             "actant.identity.show",
             "identity_not_found",
@@ -899,8 +742,8 @@ def cmd_identity_show(args: argparse.Namespace) -> int:
             hint=f"run `actant identity init --data-dir {args.data_dir}` first",
             exit_code=EXIT_NOT_FOUND,
         )
-    if _json_mode(args):
-        _emit_json("actant.identity.show", {"peer_id": peer_id, "data_dir": args.data_dir})
+    if json_mode(args):
+        emit_json("actant.identity.show", {"peer_id": peer_id, "data_dir": args.data_dir})
     else:
         print(peer_id)
     return EXIT_OK
@@ -915,23 +758,23 @@ def cmd_identity_init(args: argparse.Namespace) -> int:
     try:
         peer_id = _ensure_identity(args.data_dir)
     except ValueError as e:
-        return _emit_error(
+        return emit_error(
             args,
             "actant.identity.init",
             "identity_init_failed",
             f"identity init failed: {e}",
             exit_code=EXIT_ERROR,
         )
-    if _json_mode(args):
-        _emit_json("actant.identity.init", {"peer_id": peer_id, "data_dir": args.data_dir})
+    if json_mode(args):
+        emit_json("actant.identity.init", {"peer_id": peer_id, "data_dir": args.data_dir})
     else:
         print(peer_id)
     return EXIT_OK
 
 
 def cmd_version(args: argparse.Namespace) -> int:
-    if _json_mode(args):
-        _emit_json("actant.version", {"version": actant.__version__})
+    if json_mode(args):
+        emit_json("actant.version", {"version": actant.__version__})
     else:
         print(actant.__version__)
     return EXIT_OK
@@ -943,15 +786,15 @@ def cmd_backup_create(args: argparse.Namespace) -> int:
     try:
         result = create_backup(args.data_dir, args.path)
     except BackupError as e:
-        return _emit_error(
+        return emit_error(
             args, kind, e.code, e.message, hint=e.hint, exit_code=EXIT_ERROR
         )
     except Exception as exc:  # CLI 边界：备份失败统一转为结构化错误
-        return _emit_error(
+        return emit_error(
             args, kind, "backup_create_failed", str(exc), exit_code=EXIT_ERROR
         )
-    if _json_mode(args):
-        _emit_json(kind, result)
+    if json_mode(args):
+        emit_json(kind, result)
     else:
         print(
             f"backup created: {result['dest_dir']} "
@@ -972,7 +815,7 @@ def cmd_backup_verify(args: argparse.Namespace) -> int:
     try:
         result = verify_backup(args.path)
     except BackupError as e:
-        return _emit_error(
+        return emit_error(
             args,
             kind,
             e.code,
@@ -981,11 +824,11 @@ def cmd_backup_verify(args: argparse.Namespace) -> int:
             exit_code=_backup_exit_code(e),
         )
     except Exception as exc:  # CLI 边界：校验失败统一转为结构化错误
-        return _emit_error(
+        return emit_error(
             args, kind, "backup_verify_failed", str(exc), exit_code=EXIT_ERROR
         )
-    if _json_mode(args):
-        _emit_json(kind, result)
+    if json_mode(args):
+        emit_json(kind, result)
     else:
         print(f"ok: {result['ok']}")
         print(f"workflows: {result['workflow_count']}")
@@ -1002,7 +845,7 @@ def cmd_backup_restore(args: argparse.Namespace) -> int:
             args.path, args.data_dir, confirmed=bool(getattr(args, "yes", False))
         )
     except BackupError as e:
-        return _emit_error(
+        return emit_error(
             args,
             kind,
             e.code,
@@ -1011,11 +854,11 @@ def cmd_backup_restore(args: argparse.Namespace) -> int:
             exit_code=_backup_exit_code(e),
         )
     except Exception as exc:  # CLI 边界：文件系统失败统一转为结构化错误
-        return _emit_error(
+        return emit_error(
             args, kind, "backup_restore_failed", str(exc), exit_code=EXIT_ERROR
         )
-    if _json_mode(args):
-        _emit_json(kind, result)
+    if json_mode(args):
+        emit_json(kind, result)
     else:
         for restored in result["restored"]:
             print(f"restored: {restored}")
@@ -1150,8 +993,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ).strip()
 
     try:
-        auth_key = _resolve_auth_key(args)
-    except _CliError as e:
+        auth_key = resolve_auth_key(args)
+    except CliError as e:
         _doctor_check(checks, "service_auth", "fail", e.message, e.hint)
     else:
         if auth_key:
@@ -1174,28 +1017,42 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     if url:
         try:
-            health = _open_service_client(args).health()
-        except _CliError as e:
-            _doctor_check(checks, "service", "fail", e.message, e.hint)
-        except Exception as exc:  # CLI 边界：服务检查失败只降级为诊断项
-            code, _ = _service_failure(exc)
-            # hint 是修复建议字段，不能塞稳定错误码；码放 detail 前缀供检索。
+            from act_ext_service.client import (  # type: ignore[import-not-found]
+                open_service_client,
+                service_failure,
+            )
+        except ImportError:
             _doctor_check(
                 checks,
                 "service",
                 "fail",
-                f"[{code}] {exc}",
-                "检查服务进程是否启动、地址是否正确，以及鉴权密钥是否一致",
+                "act-service is not installed",
+                "install it with `pip install -e extensions/act-service`",
             )
         else:
-            ready = bool(health.get("ready"))
-            _doctor_check(
-                checks,
-                "service",
-                "ok" if ready else "warn",
-                f"{url} reachable",
-                "" if ready else "service is reachable but not ready",
-            )
+            try:
+                health = open_service_client(args).health()
+            except CliError as e:
+                _doctor_check(checks, "service", "fail", e.message, e.hint)
+            except Exception as exc:  # CLI 边界：服务检查失败只降级为诊断项
+                code, _ = service_failure(exc)
+                # hint 是修复建议字段，不能塞稳定错误码；码放 detail 前缀供检索。
+                _doctor_check(
+                    checks,
+                    "service",
+                    "fail",
+                    f"[{code}] {exc}",
+                    "检查服务进程是否启动、地址是否正确，以及鉴权密钥是否一致",
+                )
+            else:
+                ready = bool(health.get("ready"))
+                _doctor_check(
+                    checks,
+                    "service",
+                    "ok" if ready else "warn",
+                    f"{url} reachable",
+                    "" if ready else "service is reachable but not ready",
+                )
     else:
         _doctor_check(
             checks,
@@ -1206,8 +1063,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
 
     ok = not any(check["status"] == "fail" for check in checks)
-    if _json_mode(args):
-        _emit_json("actant.doctor", {"ok": ok, "checks": checks})
+    if json_mode(args):
+        emit_json("actant.doctor", {"ok": ok, "checks": checks})
     else:
         for check in checks:
             print(f"[{check['status']}] {check['name']}: {check['detail']}")
@@ -1228,48 +1085,6 @@ def _add_log_level_arg(p: Any) -> None:
 def _add_data_dir_arg(p: Any, help_text: str = "持久化数据目录", *, required: bool = False) -> None:
     """数据目录参数：所有需要持久化路径的命令共用同一默认值与文案。"""
     p.add_argument("--data-dir", default=None, required=required, help=help_text)
-
-
-def _add_output_args(p: Any, *, ndjson: bool = False) -> None:
-    """结构化输出开关：读取命令共用同一组定义。"""
-    group = p.add_mutually_exclusive_group()
-    group.add_argument(
-        "--json",
-        action="store_true",
-        help="输出稳定 JSON 对象（schema_version/kind/ok/data/error）",
-    )
-    if ndjson:
-        group.add_argument(
-            "--ndjson",
-            action="store_true",
-            help="一行一个 JSON 对象（适合管道与逐条消费）",
-        )
-
-
-
-def _add_service_args(
-    p: Any, *, timeout_default: float = DEFAULT_SERVICE_TIMEOUT_S
-) -> None:
-    """act-service 连接参数：doctor 的可选服务探针使用。"""
-    p.add_argument(
-        "--service-url",
-        default=None,
-        help="服务协议 v1 基地址（默认读 ACTANT_SERVICE_URL）",
-    )
-    p.add_argument(
-        "--auth-key-file",
-        default=None,
-        help=(
-            "HMAC 鉴权密钥文件（默认读 ACT_SERVICE_AUTH_KEY_FILE；"
-            "兼容 ACT_SERVICE_AUTH_KEY）"
-        ),
-    )
-    p.add_argument(
-        "--timeout",
-        type=float,
-        default=timeout_default,
-        help=f"单次请求超时秒数（默认 {timeout_default:g}）",
-    )
 
 
 def _add_payload_key_file_arg(p: Any) -> None:
@@ -1512,7 +1327,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p_status,
         "持久化数据目录（读取 node_meta.json 获取节点信息）",
     )
-    _add_output_args(p_status)
+    add_output_args(p_status)
     p_status.set_defaults(func=cmd_status)
 
     p_identity = sub.add_parser(
@@ -1524,13 +1339,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "show", help="显示已持久化的 endpoint id（只读）"
     )
     _add_data_dir_arg(p_identity_show, required=True)
-    _add_output_args(p_identity_show)
+    add_output_args(p_identity_show)
     p_identity_show.set_defaults(func=cmd_identity_show)
     p_identity_init = identity_sub.add_parser(
         "init", help="不存在时生成身份并显示 endpoint id"
     )
     _add_data_dir_arg(p_identity_init, required=True)
-    _add_output_args(p_identity_init)
+    add_output_args(p_identity_init)
     p_identity_init.set_defaults(func=cmd_identity_init)
 
     p_backup = sub.add_parser(
@@ -1543,13 +1358,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_backup_create.add_argument("path", help="备份输出目录（必须为空或不存在）")
     _add_data_dir_arg(p_backup_create, required=True)
-    _add_output_args(p_backup_create)
+    add_output_args(p_backup_create)
     p_backup_create.set_defaults(func=cmd_backup_create)
     p_backup_verify = backup_sub.add_parser(
         "verify", help="校验备份目录并用临时 Runtime 打开 LMDB"
     )
     p_backup_verify.add_argument("path", help="备份目录（backup_data_dir 的输出）")
-    _add_output_args(p_backup_verify)
+    add_output_args(p_backup_verify)
     p_backup_verify.set_defaults(func=cmd_backup_verify)
     p_backup_restore = backup_sub.add_parser(
         "restore", help="把备份恢复到目标 data_dir（需 --yes，先停止节点）"
@@ -1561,7 +1376,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="确认覆盖目标 store；旧目录会改名为 store.bak-<时间>",
     )
-    _add_output_args(p_backup_restore)
+    add_output_args(p_backup_restore)
     p_backup_restore.set_defaults(func=cmd_backup_restore)
 
     p_doctor = sub.add_parser(
@@ -1571,12 +1386,12 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_data_dir_arg(p_doctor)
     p_doctor.add_argument("--config", default=None, help="worker JSON 配置路径（可选预检）")
     _add_payload_key_file_arg(p_doctor)
-    _add_service_args(p_doctor, timeout_default=DOCTOR_SERVICE_TIMEOUT_S)
-    _add_output_args(p_doctor)
+    add_service_args(p_doctor, timeout_default=DOCTOR_SERVICE_TIMEOUT_S)
+    add_output_args(p_doctor)
     p_doctor.set_defaults(func=cmd_doctor)
 
     p_version = sub.add_parser("version", help="显示版本号")
-    _add_output_args(p_version)
+    add_output_args(p_version)
     p_version.set_defaults(func=cmd_version)
 
     return parser

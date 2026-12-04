@@ -180,7 +180,7 @@ class _FakeClient:
 
 
 def _use_client(monkeypatch: pytest.MonkeyPatch, client: _FakeClient) -> None:
-    monkeypatch.setattr("act_ext_service.cli._open_service_client", lambda args: client)
+    monkeypatch.setattr("act_ext_service.cli.open_service_client", lambda args: client)
 
 
 def _run_json(capsys: pytest.CaptureFixture[str], argv: list[str]) -> dict[str, Any]:
@@ -792,7 +792,7 @@ def test_service_unreachable_maps_to_exit_4(
     def _boom(args: Any) -> Any:
         raise NetworkError("connection refused")
 
-    monkeypatch.setattr("act_ext_service.cli._open_service_client", _boom)
+    monkeypatch.setattr("act_ext_service.cli.open_service_client", _boom)
     assert main(["health", "--service-url", "http://x", "--json"]) == 4
     payload = json.loads(capsys.readouterr().out)
     assert payload["error"]["code"] == "service_unreachable"
@@ -804,7 +804,7 @@ def test_service_timeout_maps_to_exit_5(
     def _boom(args: Any) -> Any:
         raise TimeoutError("request timed out")
 
-    monkeypatch.setattr("act_ext_service.cli._open_service_client", _boom)
+    monkeypatch.setattr("act_ext_service.cli.open_service_client", _boom)
     assert main(["health", "--service-url", "http://x", "--json"]) == 5
     payload = json.loads(capsys.readouterr().out)
     assert payload["error"]["code"] == "timeout"
