@@ -378,10 +378,8 @@
       "raise_for_kind"
     ],
     "actant.ext": [
-      "Dialer",
       "Extension",
       "NodeView",
-      "PeerBeacon",
       "PlacementContext",
       "PlacementDecision",
       "PlacementPolicy",

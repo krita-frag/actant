@@ -1,4 +1,4 @@
-"""``actant.ext.discovery`` 的单元测试。
+"""``examples/lan_discovery_lib.py`` 的单元测试。
 
 纯逻辑用例用 FakeRuntime（不触网）；beacon 用例用真实 UDP 组播回环
 （单机两实例互发现，验证 socket 装配与载荷解析全链路）。
@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from actant.ext.discovery import Dialer, PeerBeacon, parse_announcement
+from examples.lan_discovery_lib import Dialer, PeerBeacon, parse_announcement
 from tests.python._helpers.network import wait_until
 
 

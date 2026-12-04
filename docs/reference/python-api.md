@@ -19,7 +19,7 @@
 | 异常 | `actant.exceptions` | 全部具名异常与 `raise_for_kind` |
 | 观测 | `actant` | `metrics_text`（Prometheus exposition 文本） |
 | 备份与恢复 | `actant` | `Runtime.verify_backup` `Runtime.restore_backup`（离线，恢复前停止节点） |
-| 扩展契约 | `actant.ext` | `NodeView` `PlacementContext` `PlacementDecision` `PlacementPolicy` `Pool` `bind_placement_policy` `Extension` `explain` `runtime_config` `RuntimeConfigBuilder` `PeerBeacon` `Dialer` |
+| 扩展契约 | `actant.ext` | `NodeView` `PlacementContext` `PlacementDecision` `PlacementPolicy` `Pool` `bind_placement_policy` `Extension` `explain` `runtime_config` `RuntimeConfigBuilder` |
 | 测试台 | `actant.testkit` | `close_peer` `reopen_peer` `delay_heartbeat` `stop_node` |
 
 流程只有一个 `@flow` 装饰器：函数写成 `def` 走阻塞重放，写成 `async def`

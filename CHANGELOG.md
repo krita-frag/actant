@@ -97,6 +97,8 @@ CHANGELOG 保留**每个版本的摘要**：破坏性变更、用户可见行为
 - 删除零消费者的 `ClusterView` / `ClusterDiff`（用 `peers()` +
   `NodeView.from_peer` 组合）；`collected_results()` →
   `collected_result_slices()`（借用切片，避免双拷贝）。
+- **`actant.ext` 只保留类型适配与装配契约**：`PeerBeacon` / `Dialer` 移出核心包，
+  作为 `examples/lan_discovery.py` 的示例实现（不属于公共 API）。
 
 ### 服务层与 CLI
 

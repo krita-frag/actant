@@ -127,13 +127,13 @@ rt.stop()            # 逆序 close：server.stop()
 
 ## 内网组网参考实现
 
-`actant.ext.PeerBeacon` / `actant.ext.Dialer` 是纯公开 API 组合而成的局域网发现与直连
-参考实现（UDP 组播广播心跳 → 心跳解析出 endpoint 后按需拨号），不引入新的核心缝。
-用法见 `examples/lan_discovery.py`。发现策略由 `config.network.discovery_mode`
-在内置实现中选择（见[框架契约](../architecture/framework-contract.md)）：
-自定义发现语义当前没有 Rust 注入缝，用 `PeerBeacon`/`Dialer` 组合实现，
-出现真实嵌入需求时再以「缝 + 接线测试」重新引入。若目标不是"补一种发现"而是
-"整层换掉"（内存总线、消息队列、自研 P2P），用 `RuntimeBuilder::with_transport`：
+`examples/lan_discovery.py` 演示用纯公开 API 组合的局域网发现与直连（UDP 组播广播
+心跳 → 解析 endpoint 后按需拨号），不属于核心包公共 API，也不引入新的核心缝。
+发现策略由 `config.network.discovery_mode` 在内置实现中选择（见
+[框架契约](../architecture/framework-contract.md)）：自定义发现语义当前没有 Rust
+注入缝，示例中的 `PeerBeacon` / `Dialer` 可作为组合起点，出现真实嵌入需求时再以
+「缝 + 接线测试」重新引入。若目标不是"补一种发现"而是"整层换掉"（内存总线、
+消息队列、自研 P2P），用 `RuntimeBuilder::with_transport`：
 `Transport` 覆盖 gossip、直连请求-响应、地址与发现，fabric 自带发现语义；
 验收示例 `crates/actant-core/examples/memory_fabric.rs`。
 

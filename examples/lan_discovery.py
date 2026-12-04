@@ -19,7 +19,7 @@ import tempfile
 import time
 
 from actant import Runtime
-from actant.ext import PeerBeacon
+from lan_discovery_lib import PeerBeacon
 
 
 def main() -> None:

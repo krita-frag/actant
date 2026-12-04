@@ -1,4 +1,4 @@
-"""LAN 内网节点发现（纯 Python 参考实现）。
+"""LAN 内网节点发现（示例实现，不属于核心包公共 API）。
 
 在 n0/DNS 自动发现受阻的内网环境（组播受限、无 DNS、无 relay）中，
 用「自建发现源 + ``rt.dial(addr)``」组合完成组网：Rust 核心改动为零，
@@ -39,7 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-_logger = logging.getLogger("actant.ext.discovery")
+_logger = logging.getLogger("examples.lan_discovery")
 
 __all__ = ["Dialer", "PeerBeacon"]
 
