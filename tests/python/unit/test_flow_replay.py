@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-import actant._internal.runtime
+import actant._internal.context as context_mod
 from actant import Runtime, flow, host_flows
 from actant._internal.flow import (
     _FlowState,
@@ -64,7 +64,7 @@ class TestSettleFlowFailure:
     """业务异常 → Failed；协程取消 → Cancelled，不能混为一谈。"""
 
     def test_business_exception_marks_failed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: None)
+        monkeypatch.setattr(context_mod, "get_current_runtime", lambda: None)
         rt = _SettleRuntime()
         state = _FlowState("wf-fail")
         state.workflow_created = True
@@ -77,7 +77,7 @@ class TestSettleFlowFailure:
     def test_cancelled_error_marks_cancelled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import asyncio
 
-        monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: None)
+        monkeypatch.setattr(context_mod, "get_current_runtime", lambda: None)
         rt = _SettleRuntime()
         state = _FlowState("wf-cancel")
         state.workflow_created = True
@@ -120,7 +120,7 @@ class TestFlowRegistry:
         assert definition.func.__name__ == "pipeline"
 
     def test_host_flows_requires_runtime(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: None)
+        monkeypatch.setattr(context_mod, "get_current_runtime", lambda: None)
         with pytest.raises(InvalidStateError):
             host_flows()
 

@@ -72,6 +72,12 @@ from actant._internal.base import (
     WORKFLOW_STATE_COMPLETED,
     WORKFLOW_STATE_FAILED,
 )
+from actant._internal.context import (
+    _require_runtime,
+    _set_current_runtime,
+    get_current_runtime,
+    use_runtime,
+)
 from actant._internal.dispatch import is_async_fn, run_coro_as_sync
 from actant._internal.persistence import _decode_successor_id
 from actant._internal.placement import PlacementDecl, compile_placement
@@ -79,10 +85,6 @@ from actant._internal.pool import Pool, resolve_pool_name
 from actant._internal.runtime import (
     Runtime,
     _cancel_workflow_tasks,
-    _require_runtime,
-    _set_current_runtime,
-    get_current_runtime,
-    use_runtime,
 )
 from actant._internal.tasks.helpers import CallbackErrorPolicy, _emit_capability_event
 from actant._internal.tasks.result import _raise_if_blocking_in_loop
@@ -460,9 +462,9 @@ def _cancel_flow_tasks(workflow_id: str) -> None:
     ``Runtime._cancel_workflow_tasks``：两者都是「按 workflow 取本地任务并逐个
     提交取消请求」，差别只在失败路径没有发起方句柄可跳过。
     """
-    # 函数级导入是刻意的测试缝：测试对 actant._internal.runtime 模块属性
+    # 函数级导入是刻意的测试缝：测试对 actant._internal.context 模块属性
     # 打补丁，调用时重新解析才能命中（模块级绑定在导入时已冻结）。
-    from actant._internal.runtime import get_current_runtime
+    from actant._internal.context import get_current_runtime
 
     runtime = get_current_runtime()
     if runtime is None:

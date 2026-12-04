@@ -312,7 +312,7 @@ def train(model): ...
 namespace / 容器隔离：
 
 ```python
-Pool.cpu("sandbox", workers=2, launcher=("/usr/bin/nsjail", "-Mo", "--"))
+Pool("sandbox", workers=2, launcher=("/usr/bin/nsjail", "-Mo", "--"))
 ```
 
 实际命令为 `<launcher...> <python> -m actant._internal.tasks.worker`，因此
@@ -320,7 +320,7 @@ launcher 必须把 stdin/stdout/stderr 原样透传给 Python worker，并透传
 信号（取消/强杀依赖它）。容器示例：
 
 ```python
-Pool.cpu("container", launcher=("docker", "run", "--rm", "-i", "my-actant-worker:latest"))
+Pool("container", launcher=("docker", "run", "--rm", "-i", "my-actant-worker:latest"))
 ```
 
 限制与注意：

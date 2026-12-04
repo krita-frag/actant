@@ -70,6 +70,39 @@ class _FakeClient:
             return self._state
         return None
 
+    def task(
+        self,
+        task_id: str,
+        *,
+        workflow_id: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any] | None:
+        candidates = (
+            [workflow_id] if workflow_id else self._workflows[:limit]
+        )
+        for candidate in candidates:
+            state = self.state(candidate)
+            tasks = state.get("tasks") if isinstance(state, dict) else None
+            if not isinstance(tasks, dict) or task_id not in tasks:
+                continue
+            payload = tasks[task_id] if isinstance(tasks[task_id], dict) else {}
+            result = payload.get("result")
+            return {
+                "task_id": task_id,
+                "workflow_id": candidate,
+                "state": payload.get("state"),
+                "error": payload.get("error"),
+                "retry_count": payload.get("retry_count"),
+                "attempt": payload.get("attempt"),
+                "has_result": result is not None,
+                "result_bytes": (
+                    len(result)
+                    if isinstance(result, (bytes, bytearray, memoryview))
+                    else 0
+                ),
+            }
+        return None
+
     def list_workflows(self, *, include_archived: bool = False) -> list[str]:
         return self._workflows
 

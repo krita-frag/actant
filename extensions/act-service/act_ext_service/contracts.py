@@ -22,6 +22,7 @@ __all__ = [
     "parse_definition_spec",
     "parse_submit_args",
     "progress_counts",
+    "task_row",
     "workflow_view",
 ]
 
@@ -83,6 +84,24 @@ def workflow_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         "total_count": total,
         "started_at_ms": summary.get("started_at_ms"),
         "error": str(error) if error else "",
+    }
+
+
+def task_row(task_id: str, task: Any) -> dict[str, Any]:
+    """任务快照 → 有界诊断行；不输出 result 字节本身。"""
+    payload = task if isinstance(task, Mapping) else {}
+    result = payload.get("result")
+    result_bytes = (
+        len(result) if isinstance(result, (bytes, bytearray, memoryview)) else 0
+    )
+    return {
+        "task_id": task_id,
+        "state": payload.get("state"),
+        "error": payload.get("error"),
+        "retry_count": payload.get("retry_count"),
+        "attempt": payload.get("attempt"),
+        "has_result": result is not None,
+        "result_bytes": result_bytes,
     }
 
 

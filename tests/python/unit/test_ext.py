@@ -167,7 +167,7 @@ def test_runtime_config_builder_validation() -> None:
         runtime_config().pools(Pool.default(workers=0))
     # 必须包含 default 池：普通任务在那里执行。
     with pytest.raises(ValueError):
-        runtime_config().pools(Pool.cpu("batch"))
+        runtime_config().pools(Pool("batch"))
     with pytest.raises(ValueError):
         runtime_config().pools(Pool.default(), Pool.default())
     with pytest.raises(ValueError):

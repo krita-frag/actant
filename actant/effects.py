@@ -19,8 +19,9 @@ from __future__ import annotations
 
 from typing import Any, Literal, NoReturn, cast
 
+from actant._internal.context import _require_runtime
 from actant._internal.dispatch import context_dual
-from actant._internal.runtime import Runtime, _require_runtime
+from actant._internal.runtime import Runtime
 from actant.capabilities import CapabilityMeta, EffectKind
 from actant.exceptions import InternalError, InvalidStateError
 

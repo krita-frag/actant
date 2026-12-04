@@ -50,6 +50,8 @@ CHANGELOG 保留**每个版本的摘要**：破坏性变更、用户可见行为
   `claim[池名] = 1` 注入，未声明时路由到 `default` 池。
 - **`RuntimeConfigBuilder`**：移除 `worker()` / `worker_launcher()`，新增
   `pools(*pools)` 与 `submit_only()`（纯提交节点，`max_concurrent_tasks = 0`）。
+- **移除 `Pool.cpu()` 别名**：`Pool(name, ...)` 是唯一构造入口；启动前缀与
+  env 语义不变。
 - **跨池队头阻塞消除**：多池部署时调度器按池分 lane、Worker 票据按池隔离，
   主循环只从有空闲票据的池出队；某池排队任务不再阻塞其他池。多池与注入
   `scheduler` 互斥（启动期报配置错误），`set_max_concurrent_tasks` 在多池
@@ -102,6 +104,8 @@ CHANGELOG 保留**每个版本的摘要**：破坏性变更、用户可见行为
   字段统一 `400 bad_request`；SSE 纳入 HMAC 鉴权并支持精确游标。
 - CLI 收口：`backup create|verify|restore`、`bundle`、`doctor`、`tui`、`why`、
   `inspect ...`；在线命令延迟导入扩展包。
+- **单点任务查询**：新增 `GET /v1/tasks/{id}`（可选 `workflow` 限定、`limit`
+  有界扫描），CLI `inspect task` 不再逐工作流拉取全量状态。
 
 ### 行为变化与修复（摘要）
 

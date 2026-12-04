@@ -459,7 +459,7 @@ from actant.ext import Pool, runtime_config
 
 cfg = runtime_config().pools(
     Pool.default(workers=2),
-    Pool.cpu("sandbox", workers=1, launcher=("/usr/bin/nsjail", "-Mo", "--")),
+    Pool("sandbox", workers=1, launcher=("/usr/bin/nsjail", "-Mo", "--")),
 ).build()
 # 每个池的实际命令：<launcher...> <python> -m actant._internal.tasks.worker
 ```

@@ -152,6 +152,31 @@ def test_submit_query_result_journal_and_subscribe(tmp_path: Path) -> None:
         runtime.stop()
 
 
+def test_task_endpoint_scopes_and_scans(tmp_path: Path) -> None:
+    """`GET /v1/tasks/{id}` 支持按 workflow 限定与有界扫描。"""
+    runtime, server, client = _serve(tmp_path)
+    try:
+        ref = DefinitionResolver().reference("service-echo")
+        workflow_id = client.submit(ref, 41)
+        _host(runtime)
+        state = client.state(workflow_id)
+        assert state is not None
+        task_id = next(iter(state["tasks"]))
+
+        scoped = client.task(task_id, workflow_id=workflow_id)
+        assert scoped is not None
+        assert scoped["workflow_id"] == workflow_id
+        assert scoped["state"] == "Completed"
+
+        scanned = client.task(task_id)
+        assert scanned is not None
+        assert scanned["workflow_id"] == workflow_id
+        assert client.task("missing-task", workflow_id=workflow_id) is None
+    finally:
+        server.stop()
+        runtime.stop()
+
+
 def test_submit_idempotency_key_reuses_workflow(tmp_path: Path) -> None:
     runtime, server, client = _serve(tmp_path)
     try:

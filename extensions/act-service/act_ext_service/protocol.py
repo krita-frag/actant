@@ -62,7 +62,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, NoReturn, cast
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 import cloudpickle
 
@@ -72,7 +72,7 @@ from act_ext_service.auth import (
     AuthSigner,
     AuthVerifier,
 )
-from act_ext_service.contracts import is_terminal
+from act_ext_service.contracts import is_terminal, task_row
 from act_ext_service.definitions import (
     DefinitionError,
     DefinitionHashMismatchError,
@@ -342,6 +342,14 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 return
             raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
 
+        if parts[:2] == [PROTOCOL_VERSION, "tasks"]:
+            if len(parts) == 3 and method == "GET":
+                self._handle_task(parts[2], query)
+                return
+            if len(parts) != 3:
+                raise _HTTPError(404, "not_found", f"unknown endpoint {self.path!r}")
+            raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
+
         if parts[:2] == [PROTOCOL_VERSION, "bundle"]:
             if method == "GET":
                 self._handle_bundle(query)
@@ -505,6 +513,32 @@ class _RequestHandler(BaseHTTPRequestHandler):
             raise ValueError("query parameter 'task_id' is required")
         reason = self._context().runtime.why_pending(task_id)
         self._send_json(200, {"task_id": task_id, "reason": reason})
+
+    def _handle_task(self, task_id: str, query: dict[str, list[str]]) -> None:
+        """按 task_id 单点查询；可选 ``workflow`` 限定范围，否则扫描最近 ``limit`` 个。"""
+        if not task_id:
+            raise ValueError("task_id must not be empty")
+        runtime = self._context().runtime
+        workflow_id = _query_value(query, "workflow")
+        limit = _query_int(query, "limit", default=100, minimum=1, maximum=1000)
+        candidates = (
+            [workflow_id]
+            if workflow_id
+            else runtime.list_workflows(include_archived=True)[:limit]
+        )
+        for candidate in candidates:
+            state = runtime.get_workflow_state(candidate)
+            tasks = state.get("tasks") if isinstance(state, dict) else None
+            if isinstance(tasks, Mapping) and task_id in tasks:
+                self._send_json(
+                    200,
+                    {
+                        "workflow_id": candidate,
+                        "task": task_row(task_id, tasks[task_id]),
+                    },
+                )
+                return
+        self._send_json(200, {"workflow_id": None, "task": None})
 
     def _handle_bundle(self, query: dict[str, list[str]]) -> None:
         """生成有界诊断包；只读快照，不触发重放或任务执行。"""
@@ -1072,6 +1106,32 @@ class ServiceClient:
         if not isinstance(state, dict):
             raise InternalError("service response has invalid 'state'")
         return cast("dict[str, Any]", state)
+
+    def task(
+        self,
+        task_id: str,
+        *,
+        workflow_id: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any] | None:
+        """按 task_id 单点查询；不存在时返回 ``None``。
+
+        ``workflow_id`` 省略时由服务端扫描最近 ``limit`` 个工作流，避免客户端
+        逐工作流发起请求。
+        """
+        params: dict[str, Any] = {"limit": int(limit)}
+        if workflow_id:
+            params["workflow"] = workflow_id
+        path = f"{_PREFIX}/tasks/{_path_id(task_id)}?{urlencode(params)}"
+        response = self._request("GET", path)
+        task = _from_jsonable(response.get("task"))
+        if task is None:
+            return None
+        if not isinstance(task, dict):
+            raise InternalError("service response has invalid 'task'")
+        row = dict(task)
+        row["workflow_id"] = response.get("workflow_id")
+        return cast("dict[str, Any]", row)
 
     def result(self, workflow_id: str) -> Any:
         """读取工作流持久化返回值。"""

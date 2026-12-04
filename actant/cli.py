@@ -1056,28 +1056,13 @@ def _print_row(row: Any) -> None:
     print(" ".join(parts))
 
 
-def _task_row(task_id: str, task: Any) -> dict[str, Any]:
-    """把完整任务快照压成有界诊断行，不输出 result 字节本身。"""
-    payload = task if isinstance(task, Mapping) else {}
-    result = payload.get("result")
-    result_bytes = len(result) if isinstance(result, (bytes, bytearray, memoryview)) else 0
-    return {
-        "task_id": task_id,
-        "state": payload.get("state"),
-        "error": payload.get("error"),
-        "retry_count": payload.get("retry_count"),
-        "attempt": payload.get("attempt"),
-        "has_result": result is not None,
-        "result_bytes": result_bytes,
-    }
-
-
 def _workflow_summary(state: Mapping[str, Any], limit: int) -> dict[str, Any]:
     """把完整工作流状态压成有界摘要（任务行受 ``limit`` 约束）。"""
     raw_tasks = state.get("tasks")
     tasks: Mapping[str, Any] = raw_tasks if isinstance(raw_tasks, Mapping) else {}
     task_ids = sorted(str(task_id) for task_id in tasks)
     shown = task_ids[:limit]
+    task_row = _contracts().task_row
     data: dict[str, Any] = {
         "workflow_id": state.get("workflow_id"),
         "state": state.get("state"),
@@ -1086,7 +1071,7 @@ def _workflow_summary(state: Mapping[str, Any], limit: int) -> dict[str, Any]:
         "succeeded_count": state.get("succeeded_count"),
         "total_count": state.get("total_count"),
         "task_count": len(task_ids),
-        "tasks": [_task_row(task_id, tasks[task_id]) for task_id in shown],
+        "tasks": [task_row(task_id, tasks[task_id]) for task_id in shown],
         "truncated": len(task_ids) > limit,
     }
     return data
@@ -1376,36 +1361,13 @@ def cmd_inspect_task(args: argparse.Namespace) -> int:
         limit = _positive_limit(args)
         task_id = args.task_id
         workflow_id = getattr(args, "workflow", None)
-        state: Mapping[str, Any] | None = None
-        if workflow_id:
-            state = client.state(workflow_id)
-            if state is None:
-                raise _CliError(
-                    "workflow_not_found",
-                    f"workflow {workflow_id!r} not found",
-                    exit_code=EXIT_NOT_FOUND,
-                )
-        else:
-            for candidate_id in client.list_workflows(include_archived=True)[:limit]:
-                candidate = client.state(candidate_id)
-                if candidate is None:
-                    continue
-                tasks = candidate.get("tasks")
-                if isinstance(tasks, Mapping) and task_id in tasks:
-                    state = candidate
-                    workflow_id = candidate_id
-                    break
-        tasks = state.get("tasks") if isinstance(state, Mapping) else None
-        task = tasks.get(task_id) if isinstance(tasks, Mapping) else None
-        if task is None:
+        data = client.task(task_id, workflow_id=workflow_id, limit=limit)
+        if data is None:
             raise _CliError(
                 "task_not_found",
                 f"task {task_id!r} not found",
-                hint="pass --workflow to scope the scan",
                 exit_code=EXIT_NOT_FOUND,
             )
-        data = _task_row(task_id, task)
-        data["workflow_id"] = workflow_id
         if _json_mode(args):
             _emit_json(kind, data)
             return EXIT_OK

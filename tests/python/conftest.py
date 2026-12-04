@@ -193,7 +193,7 @@ def _isolate_runtime_between_tests():
     """
     # 测试前：清除线程局部 Runtime 残留（防上一个测试 with 块异常退出泄漏）
     try:
-        from actant._internal.runtime import _runtime_local
+        from actant._internal.context import _runtime_local
 
         if getattr(_runtime_local, "runtime", None) is not None:
             _runtime_local.runtime = None

@@ -50,8 +50,8 @@ import os
 import shutil
 import tempfile
 import threading
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
@@ -65,6 +65,10 @@ from actant._internal.base import (
     _RuntimeBase,
 )
 from actant._internal.config import build_actant_config
+from actant._internal.context import (
+    _runtime_local,
+    use_runtime,
+)
 from actant._internal.layout import NODE_META_FILE
 from actant._internal.persistence import IdempotencyLedger, TerminalRecordStore
 from actant._internal.tasks.frame import (
@@ -110,12 +114,9 @@ if TYPE_CHECKING:
     from actant.ext.extension import Extension
     from actant.tasks import Future, SubmissionProgress
 
-# 当前线程的 Runtime 上下文。使用 threading.local 保证每个线程有独立的活跃 Runtime。
-# `Task.submit` 沿途的 perform/ask 请求经本变量解析活跃 Runtime；任务本身在 worker
-# 子进程执行，不共享本局部。父进程侧结果回调（`_on_task_result`）与 TaskLifecycle
-# 事件发布显式经 `use_runtime(rt)` 注入自身作为活跃 Runtime。
-_runtime_local = threading.local()
-
+# 当前线程的 Runtime 上下文由 `actant._internal.context` 维护；本模块经
+# `use_runtime` / `_runtime_local` 注入自身，低层模块（如 tasks.ref）直接依赖
+# context，不再反向导入 runtime。
 _logger = logging.getLogger("actant.runtime")
 
 # 运行时元数据写入 node_meta.json 时使用；扩展版本在模块加载时确定。
@@ -124,39 +125,6 @@ _PACKAGE_VERSION = _get_extension_version()
 #: ``Runtime.test()`` 的默认 drain 超时（秒）。测试进程退出应快速，
 #: 避免命中生产默认的 30s 等待。
 TEST_DRAIN_TIMEOUT_SECS = 5
-
-
-def get_current_runtime() -> Runtime | None:
-    """返回当前线程的活跃 Runtime，无则返回 `None`。
-
-    仅查询 ``threading.local``；子线程需通过 ``use_runtime(rt)`` 显式继承。
-    任务在 worker 子进程执行，不解析本局部；父进程侧 ``_on_task_result`` 回调
-    用 ``use_runtime(self)`` 显式注入运行时后发布 TaskLifecycle 事件。
-    """
-    return getattr(_runtime_local, "runtime", None)
-
-
-def _require_runtime(op: str) -> Runtime:
-    """取当前线程绑定的 Runtime；缺失时抛 ``InvalidStateError``。
-
-    ``op`` 为调用点描述（如 ``"task.submit"``），统一拼入错误文案。
-    """
-    runtime = get_current_runtime()
-    if runtime is None:
-        raise InvalidStateError(
-            f"{op}: no active Runtime; wrap your code in `with actant.Runtime() as rt:`"
-        )
-    return runtime
-
-
-def _set_current_runtime(rt: Runtime | None) -> None:
-    """把当前线程的活跃 Runtime 绑定为 ``rt``，**不恢复旧值**。
-
-    供异步驱动使用：其 event loop 线程在生命周期内固定服务一个 Runtime，
-    绑定一次即可覆盖该线程上的全部协程。需要成对恢复的场景请用
-    :func:`use_runtime`。
-    """
-    _runtime_local.runtime = rt
 
 
 class _DefaultValueStoreHandler:
@@ -375,8 +343,8 @@ def _offload_result_frame(task_id: str, raw: bytes, runtime: Any) -> tuple[bytes
         return raw, raw[1:]
     if len(raw) <= REF_INLINE_THRESHOLD or raw[:1] != RESULT_FLAG_SUCCESS:
         return raw, None
-    # ref 模块模块级依赖本模块（get_current_runtime），无法上提；且仅
-    # 大结果路径需要——小结果热路径零延迟导入开销。
+    # ref 模块只依赖 context 与 frame，不反向依赖本模块；小结果热路径
+    # 零延迟导入开销。
     from actant._internal.tasks.ref import _value_store
 
     try:
@@ -3036,17 +3004,6 @@ class Runtime(
             with suppress(Exception):
                 node_id = f", node_id={self._rust_core.node_id()!r}"
         return f"Runtime(capabilities={len(self._metas)}, started={self._started}{node_id})"
-
-
-@contextmanager
-def use_runtime(rt: Runtime) -> Iterator[None]:
-    """临时切换当前线程的活跃 Runtime。"""
-    prev = getattr(_runtime_local, "runtime", None)
-    _runtime_local.runtime = rt
-    try:
-        yield
-    finally:
-        _runtime_local.runtime = prev
 
 
 # 分层纪律（放置类策略不进 Python handler；数据面 capability 可经 `layer().chain()`

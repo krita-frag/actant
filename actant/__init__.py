@@ -40,8 +40,9 @@ import importlib
 from typing import Any
 
 from actant import workflow  # noqa: F401  注册常用子命名空间属性
+from actant._internal.context import get_current_runtime, use_runtime
 from actant._internal.flow import FlowHandle, flow, host_flows, start_flow
-from actant._internal.runtime import Runtime, get_current_runtime, use_runtime
+from actant._internal.runtime import Runtime
 from actant.actant import get_version as _get_version
 from actant.actant import metrics_text
 from actant.effects import ask, emit, perform, perform_batch

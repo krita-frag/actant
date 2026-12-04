@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Mapping
 from functools import wraps
 from typing import Any, Generic, ParamSpec, Protocol, TypeVar, overload
 
+from actant._internal.context import _require_runtime
 from actant._internal.nodebuild import build_node, retry_policy_for
 from actant._internal.placement import (
     PlacementDecl,
@@ -21,7 +22,6 @@ from actant._internal.placement import (
     validate_task_params,
 )
 from actant._internal.pool import Pool, resolve_pool_name, with_pool_claim
-from actant._internal.runtime import _require_runtime
 from actant._internal.tasks.context import TaskContext
 from actant._internal.tasks.helpers import _safe_serialize
 from actant._internal.tasks.ref import _materialize_refs, _value_fetch

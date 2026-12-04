@@ -75,18 +75,6 @@ class Pool:
         return cls(DEFAULT_POOL_NAME, workers, tuple(launcher), dict(env or {}))
 
     @classmethod
-    def cpu(
-        cls,
-        name: str,
-        *,
-        workers: int = 1,
-        launcher: Sequence[str] = (),
-        env: Mapping[str, str] | None = None,
-    ) -> Pool:
-        """通用 CPU 池（与直接构造等价，提供语义化入口）。"""
-        return cls(name, workers, tuple(launcher), dict(env or {}))
-
-    @classmethod
     def gpu(
         cls,
         index: int,

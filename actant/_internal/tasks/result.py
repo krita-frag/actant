@@ -21,12 +21,8 @@ from typing import Any, overload
 
 import cloudpickle
 
-from actant._internal.runtime import (
-    Runtime,
-    _request_cancel,
-    get_current_runtime,
-    use_runtime,
-)
+from actant._internal.context import get_current_runtime, use_runtime
+from actant._internal.runtime import Runtime, _request_cancel
 from actant._internal.tasks.context import (
     TERMINAL_TASK_STATES,
     TaskContext,

@@ -106,6 +106,7 @@ for event in client.subscribe(workflow_id):
 | `POST` | `/v1/workflows/{id}/signal` | 递交等待点信号 |
 | `GET` | `/v1/workflows/{id}/journal` | 稳定 journal；`?after=<seq>:<ts>:<logical>` 只返回增量，响应含 `next_cursor`；`raw=1` 读底层事件历史（同样支持 `after`） |
 | `GET` | `/v1/workflows/{id}/pending` | 尚未开始的节点与阻塞原因（上游依赖 / 放置延后） |
+| `GET` | `/v1/tasks/{task_id}?workflow=<id>&limit=<n>` | 按任务 id 单点查询；省略 `workflow` 时扫描最近 `limit` 个工作流 |
 | `GET` | `/v1/workflows/{id}/events` | SSE 订阅 journal 增量，终态后发送 `event: end` |
 | `GET` | `/v1/nodes` | 集群视图（本节点快照 + 在线 peer） |
 | `PATCH` | `/v1/nodes/self` | 更新本节点运行状态（draining） |

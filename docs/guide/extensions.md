@@ -17,7 +17,7 @@ Rust 缝，也不做插件自动发现或热插拔。完整边界见[框架契�
 3. **capability handler**：是否需要新的 `ask` / `perform` / `emit`？
 4. **`route_policy`**：是否需要自定义候选排序/选择？
 5. **进程启动形态**：需要独立容量或容器 / namespace 包装 worker 时，用
-   执行池（`runtime_config().pools(Pool.default(...), Pool.cpu("name", launcher=(...)))`，
+   执行池（`runtime_config().pools(Pool.default(...), Pool("name", launcher=(...)))`，
    `default` 池必选），不新增核心缝。
 6. **外部控制面 / 读模型**：用 `get_workflow_state` 建基线 + journal 游标增量
    投影；不替换 `Store` 后端。

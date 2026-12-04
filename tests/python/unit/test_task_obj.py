@@ -82,10 +82,10 @@ def test_task_submit_requires_runtime() -> None:
 
 
 def test_task_submit_sets_remote_target(monkeypatch: pytest.MonkeyPatch) -> None:
-    import actant._internal.runtime
+    import actant._internal.context as context_mod
 
     fake_runtime = _FakeRuntime()
-    monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: fake_runtime)
+    monkeypatch.setattr(context_mod, "get_current_runtime", lambda: fake_runtime)
 
     @task
     def add(a: int, b: int) -> int:
@@ -102,10 +102,10 @@ def test_task_submit_sets_remote_target(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_task_submit_inside_flow_rejects_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """flow 节点没有 pin 字段：静默忽略 target 会给出错误的放置保证。"""
-    import actant._internal.runtime
+    import actant._internal.context as context_mod
     from actant._internal import flow as flow_mod
 
-    monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: _FakeRuntime())
+    monkeypatch.setattr(context_mod, "get_current_runtime", lambda: _FakeRuntime())
     monkeypatch.setattr(flow_mod, "_current_flow_state", lambda: object())
 
     @task

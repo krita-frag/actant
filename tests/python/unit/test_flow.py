@@ -357,7 +357,7 @@ def test_cancel_flow_tasks_continues_on_single_failure(
     替身只提供「任务表 + Rust core」这两样能力，因此这里验证的是 flow 失败
     兜底真实走的代码路径。
     """
-    import actant._internal.runtime
+    import actant._internal.context as context_mod
     from actant import Runtime
     from actant._internal.tasks.result import Future
 
@@ -371,7 +371,7 @@ def test_cancel_flow_tasks_continues_on_single_failure(
     }
     for task_id, handle in handles.items():
         rt._tasks[task_id] = handle
-    monkeypatch.setattr(actant._internal.runtime, "get_current_runtime", lambda: rt)
+    monkeypatch.setattr(context_mod, "get_current_runtime", lambda: rt)
 
     _flow_module._cancel_flow_tasks("wf1")
 
@@ -383,11 +383,11 @@ def test_cancel_flow_tasks_continues_on_single_failure(
 
 def test_cancel_flow_tasks_no_runtime_returns() -> None:
     """无活跃 Runtime 时直接返回。"""
-    import actant._internal.runtime
+    import actant._internal.context as context_mod
 
     monkeypatch = pytest.MonkeyPatch()
     with monkeypatch.context() as m:
-        m.setattr(actant._internal.runtime, "get_current_runtime", lambda: None)
+        m.setattr(context_mod, "get_current_runtime", lambda: None)
         _flow_module._cancel_flow_tasks("wf1")
 
 

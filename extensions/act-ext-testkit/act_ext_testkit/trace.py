@@ -280,12 +280,6 @@ class TraceRecorder:
                 seen.setdefault(event.task_id, None)
         return list(seen)
 
-    def for_task(self, task_id: str) -> list[TraceEvent]:
-        return self.query(task_id=task_id)
-
-    def for_node(self, node: str) -> list[TraceEvent]:
-        return self.query(node=node)
-
     def terminal_state(self, task_id: str) -> str | None:
         """返回任务的终态；无终态返回 ``None``（不判断是否重复）。"""
         terminals = [

@@ -8,7 +8,7 @@ import pytest
 
 import actant
 from actant import Runtime
-from actant._internal.runtime import get_current_runtime, use_runtime
+from actant._internal.context import get_current_runtime, use_runtime
 from actant._internal.tasks.result import Future
 from actant.actant import _NetworkConfig
 from actant.capabilities import TaskEvent

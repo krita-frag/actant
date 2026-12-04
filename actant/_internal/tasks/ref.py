@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 from actant._internal.base import REF_INLINE_THRESHOLD
-from actant._internal.runtime import _require_runtime, get_current_runtime
+from actant._internal.context import _require_runtime, get_current_runtime
 from actant._internal.tasks.frame import decode_result_value as _decode_result_value
 from actant._internal.tasks.walk import walk_args
 from actant.capabilities import VALUE_STORE, ValueStoreReq
