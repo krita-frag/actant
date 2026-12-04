@@ -9,13 +9,14 @@ CHANGELOG 保留**每个版本的摘要**：破坏性变更、用户可见行为
 
 | 版本 | tag | 主题 |
 | --- | --- | --- |
+| 0.6.0 | `v0.6.0` | 在线命令迁入 `actant-service`、共享 CLI 契约、Placement 与执行池 |
 | 0.5.0 | `v0.5.0` | 异步/同步入口收敛、flow 重放统一、运行状态视图、公开面收缩 |
 | 0.4.0 | `v0.4.0` | 服务层外移、顶层 API 收敛、通用化（放置/配额/batch）、身份与信任 |
 | 0.3.1–0.3.5 | 见 0.4.0 段 | 基座硬化、值引用、工作流历史与等待点、身份信任、重构收尾 |
 
 0.3.1–0.3.5 未逐版本拆分 CHANGELOG：累积变更以摘要记录在下方 0.4.0 段。
 
-## [Unreleased](https://github.com/krita-frag/actant/compare/v0.5.0...HEAD)
+## [0.6.0](https://github.com/krita-frag/actant/compare/v0.5.0...v0.6.0) - 2026-12-05
 
 > 本版本引入统一的放置声明 `Placement`：`where`（硬条件）、`needs`（命名配额）
 > 与 `wait_timeout_ms`（等待上限）。以下按主题给出摘要；实现细节以提交历史为准。
@@ -104,10 +105,13 @@ CHANGELOG 保留**每个版本的摘要**：破坏性变更、用户可见行为
 
 - 服务层提交支持 `idempotency_key`（同键重试返回首次 `workflow_id`）；畸形
   字段统一 `400 bad_request`；SSE 纳入 HMAC 鉴权并支持精确游标。
-- CLI 收口：`backup create|verify|restore`、`bundle`、`doctor`、`tui`、`why`、
-  `inspect ...`；在线命令延迟导入扩展包。
+- **CLI 拆分**：核心 `actant` 只保留离线命令（`worker` / `metrics serve` /
+  `status` / `identity` / `backup` / `doctor` / `version`）；在线命令迁入可选扩展，
+  由 `actant-service` 提供（`health` / `inspect` / `journal` / `pending` /
+  `deferred` / `why` / `cancel` / `signal` / `drain` / `submit` / `resubmit` /
+  `bundle` / `tui`）。两个入口共享 `actant.cli_common` 的输出契约与稳定退出码。
 - **单点任务查询**：新增 `GET /v1/tasks/{id}`（可选 `workflow` 限定、`limit`
-  有界扫描），CLI `inspect task` 不再逐工作流拉取全量状态。
+  有界扫描），`actant-service inspect task` 不再逐工作流拉取全量状态。
 
 ### 行为变化与修复（摘要）
 
