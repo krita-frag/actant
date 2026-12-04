@@ -141,9 +141,24 @@ class AuthVerifier:
 
         self._record_nonce(nonce, ts)
 
+    def has_credentials(self, headers: Any) -> bool:
+        """是否携带完整鉴权头（不验签；供读请求体前的快速拒绝使用）。"""
+        return bool(
+            headers.get("X-Act-Timestamp")
+            and headers.get("X-Act-Nonce")
+            and headers.get("X-Act-Signature")
+        )
+
     def _record_nonce(self, nonce: str, ts: int) -> None:
         with self._lock:
             now = int(time.time())
+            if nonce in self._seen:
+                raise AuthRejected("replay detected")
+            self._seen[nonce] = ts
+            # 插入后裁剪，保证缓存任意时刻不超过硬上限：先按 TTL 淘汰过期
+            # 项；持密者高频请求时窗口内条目全部存活，仍超限按最旧淘汰
+            # （重放防护不受影响——TTL 窗口外的重放本就被时间窗校验拒绝，
+            # 牺牲的只是超高频下最早的 nonce 缓存）。
             if len(self._seen) > _NONCE_CACHE_LIMIT:
                 cutoff = now - self._nonce_ttl_s
                 self._seen = {
@@ -151,6 +166,5 @@ class AuthVerifier:
                     for seen_nonce, seen_ts in self._seen.items()
                     if seen_ts >= cutoff
                 }
-            if nonce in self._seen:
-                raise AuthRejected("replay detected")
-            self._seen[nonce] = ts
+                while len(self._seen) > _NONCE_CACHE_LIMIT:
+                    self._seen.pop(next(iter(self._seen)))

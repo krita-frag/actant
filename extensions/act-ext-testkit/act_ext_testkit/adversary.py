@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -20,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from actant.actant import _ActantConfig
 
-    from .cluster import TestCluster
 
 
 class AdversaryError(RuntimeError):
@@ -66,14 +64,11 @@ class TrustDomain:
         heartbeat_interval_ms: int = 500,
         failure_timeout_ms: int = 3_000,
     ) -> _ActantConfig:
-        """构造该信任域的 ``_ActantConfig``。"""
-        from actant.actant import (
-            _ActantConfig,
-            _FailoverConfig,
-            _NetworkConfig,
-            _StoreConfig,
-        )
+        """构造该信任域的 ``_ActantConfig``（经 ``actant.ext.runtime_config`` 公共构建器）。"""
+        from actant.ext import Pool, runtime_config
 
+        if max_concurrent_tasks < 0:
+            raise ValueError("max_concurrent_tasks must be non-negative")
         if self.require_payload_signing and not self.signing_key:
             raise AdversaryError("require_payload_signing=True requires a non-empty signing_key")
         network_kwargs: dict[str, Any] = dict(self.extra_network)
@@ -82,18 +77,25 @@ class TrustDomain:
             network_kwargs["allowed_peer_ids"] = list(self.allowed_peer_ids)
         if self.require_signed_records:
             network_kwargs["require_signed_records"] = True
-        return _ActantConfig(
-            payload_signing_key=self.signing_key,
-            require_payload_signing=self.require_payload_signing,
-            network=_NetworkConfig(**network_kwargs),
-            failover=_FailoverConfig(
+        builder = (
+            runtime_config()
+            .network(**network_kwargs)
+            .failover(
                 heartbeat_interval_ms=heartbeat_interval_ms,
                 failure_timeout_ms=failure_timeout_ms,
-            ),
-            node_labels=dict(labels or {}),
-            max_concurrent_tasks=max_concurrent_tasks,
-            store=_StoreConfig(data_dir=data_dir),
+            )
+            .store(data_dir=data_dir)
+            .labels(labels or {})
         )
+        if max_concurrent_tasks <= 0:
+            builder = builder.submit_only()
+        else:
+            builder = builder.pools(Pool.default(workers=max_concurrent_tasks))
+        if self.signing_key:
+            builder = builder.signing(self.signing_key)
+        if self.require_payload_signing:
+            builder = builder.require_payload_signing()
+        return builder.build()
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -145,31 +147,3 @@ def assert_rejected(
     raise AssertionError(
         f"{description} was expected to be rejected but returned normally"
     )
-
-
-def assert_peer_absent(
-    cluster: TestCluster,
-    observer: str,
-    peer: str,
-    *,
-    timeout_s: float = 10.0,
-) -> None:
-    """断言 ``observer`` 始终看不到 ``peer``（持续观察到超时）。"""
-    peer_id = cluster.node_ids()[peer]
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        visible = any(p["node_id"] == peer_id for p in cluster.handle(observer).peers())
-        if visible:
-            raise AssertionError(f"{observer} unexpectedly sees rejected peer {peer}")
-        time.sleep(0.1)
-
-
-def assert_peer_visible(
-    cluster: TestCluster,
-    observer: str,
-    peer: str,
-    *,
-    timeout_s: float = 10.0,
-) -> None:
-    """断言 ``observer`` 最终能看到 ``peer``。"""
-    cluster.wait_peer_visible(observer, peer, timeout_s=timeout_s)

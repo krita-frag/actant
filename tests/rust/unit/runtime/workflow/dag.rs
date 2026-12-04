@@ -18,8 +18,8 @@ fn make_node(id: &str, name: &str) -> DagNode {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
+        inputs: Vec::new(),
     }
 }
 
@@ -31,6 +31,55 @@ fn make_linear_dag() -> Dag {
     dag.add_edge(TaskId::from("a"), TaskId::from("b")).unwrap();
     dag.add_edge(TaskId::from("b"), TaskId::from("c")).unwrap();
     dag
+}
+
+// --- 放置校验 ---
+
+#[test]
+fn add_node_rejects_invalid_placement() {
+    use std::collections::BTreeMap;
+
+    use crate::common::placement::{Sexp, PLACEMENT_MAX_CLAIM_KEYS};
+    use crate::common::ActantError;
+
+    // 非法树：`label` 多给了一个操作数（元数错误）。Rust 嵌入方在登记节点时
+    // 就必须失败，而不是等路由期 Defer 耗满 starvation 超时。
+    let mut bad_expr = make_node("bad-expr", "bad_expr");
+    bad_expr.placement.require = Some(Sexp::List(vec![
+        Sexp::Str("label".into()),
+        Sexp::Str("gpu".into()),
+        Sexp::Str("extra".into()),
+    ]));
+    assert!(matches!(
+        empty_dag().add_node(bad_expr),
+        Err(ActantError::Config(_))
+    ));
+
+    // needs 越界：0 值、空键、超量键都由 validate_claim 拦下。
+    for claim in [
+        BTreeMap::from([("gpu".to_string(), 0u32)]),
+        BTreeMap::from([(String::new(), 1u32)]),
+        (0..=PLACEMENT_MAX_CLAIM_KEYS)
+            .map(|i| (format!("r{i}"), 1))
+            .collect(),
+    ] {
+        let mut bad_claim = make_node("bad-claim", "bad_claim");
+        bad_claim.placement.claim = claim;
+        assert!(matches!(
+            empty_dag().add_node(bad_claim),
+            Err(ActantError::Config(_))
+        ));
+    }
+
+    // 合法放置照常登记。
+    let mut ok = make_node("ok", "ok");
+    ok.placement.claim = BTreeMap::from([("gpu".to_string(), 1u32)]);
+    ok.placement.require = Some(Sexp::List(vec![
+        Sexp::Str("=".into()),
+        Sexp::List(vec![Sexp::Str("label".into()), Sexp::Str("gpu".into())]),
+        Sexp::Str("a100".into()),
+    ]));
+    assert!(empty_dag().add_node(ok).is_ok());
 }
 
 // --- Phase 测试 ---
@@ -348,7 +397,7 @@ fn cancel_before_seal_does_not_terminate_workflow() {
 }
 
 #[test]
-fn collected_results_sorts_by_task_id() {
+fn collected_result_slices_sort_by_task_id() {
     let mut wf = WorkflowExecution::new(
         WorkflowId::from("wf-1".to_string()),
         vec![
@@ -361,7 +410,7 @@ fn collected_results_sorts_by_task_id() {
     wf.mark_task_completed(&TaskId::from("c"), b"result-c".to_vec(), None);
     wf.mark_task_completed(&TaskId::from("a"), b"result-a".to_vec(), None);
     wf.mark_task_completed(&TaskId::from("b"), b"result-b".to_vec(), None);
-    let results = wf.collected_results();
+    let results = wf.collected_result_slices();
     assert_eq!(results.len(), 3);
     // 应按 task_id 升序：a,b,c
     assert_eq!(results[0], b"result-a");
@@ -902,4 +951,30 @@ fn late_cancel_after_workflow_failed_does_not_rewrite_pending_tasks() {
         "Pending 兄弟不得被迟到的取消改写"
     );
     assert_eq!(wf.state, Phase::Failed, "工作流终态不得改变");
+}
+
+// ─────────────── task_id 键长预算 ───────────────
+
+/// 结果分槽键 `orch:task_result:{wf_len}:{wf}:{task_id}` 受 LMDB 511 字节键限：
+/// 预算按 workflow_id 上限预留，超预算 id 必须在入图边界拒绝——否则 flush
+/// 整批失败并按重试节奏无限循环（工作流永久停摆），不能等到落盘才暴露。
+#[test]
+fn oversized_task_id_rejected_at_add_node() {
+    let mut dag = Dag::new();
+    let oversized = "x".repeat(MAX_TASK_ID_LEN + 1);
+    let err = dag
+        .add_node(make_node(&oversized, "too-long"))
+        .expect_err("超预算 task_id 必须在 add_node 拒绝");
+    assert!(
+        err.to_string().contains("key budget"),
+        "错误信息应说明键长预算: {err}"
+    );
+}
+
+#[test]
+fn boundary_task_id_at_budget_accepted() {
+    let mut dag = Dag::new();
+    let at_budget = "x".repeat(MAX_TASK_ID_LEN);
+    dag.add_node(make_node(&at_budget, "boundary"))
+        .expect("预算上界的 task_id 应被接受");
 }

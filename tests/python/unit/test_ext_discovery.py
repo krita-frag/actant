@@ -11,6 +11,7 @@ import time
 import pytest
 
 from actant.ext.discovery import Dialer, PeerBeacon, parse_announcement
+from tests.python._helpers.network import wait_until
 
 
 class _FakeRuntime:
@@ -43,12 +44,8 @@ class _FakeRuntime:
 
 
 def _wait_until(pred, *, timeout_s: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if pred():
-            return
-        time.sleep(0.05)
-    raise AssertionError("condition not met within timeout")
+    wait_until(pred, timeout_s=timeout_s, interval_s=0.05,
+               raise_on_timeout=True, description="dial view condition")
 
 
 # ---- parse_announcement ----

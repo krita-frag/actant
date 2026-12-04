@@ -28,7 +28,6 @@ def _config() -> _ActantConfig:
         payload_signing_key="",
         network=_NetworkConfig(preset="none"),
         max_concurrent_tasks=2,
-        num_worker_processes=2,
         starvation_timeout_ms=500,
         role="both",
     )
@@ -57,14 +56,17 @@ class TestPythonRoutePolicy:
         assert calls, "python route_policy was never invoked by the routing path"
         ctx, candidates = calls[0]
         assert ctx["local_role"] == "both"
+        assert isinstance(ctx["local_node_id"], str) and ctx["local_node_id"]
         assert ctx["local_draining"] is False
         assert isinstance(ctx["local_available_slots"], int)
         assert isinstance(ctx["local_max_slots"], int)
         assert isinstance(ctx["heartbeat_ttl_ms"], int)
         assert isinstance(ctx["local_labels"], dict)
-        assert isinstance(ctx["required_tags"], list)
         assert isinstance(ctx["local_available_quotas"], dict)
         assert isinstance(candidates, list)
+        # 放置声明（where / needs）不暴露给策略：判定在引擎里统一完成。
+        assert "where" not in ctx
+        assert "needs" not in ctx
 
     def test_none_defers_to_builtin_policy(self) -> None:
         seen: list[int] = []

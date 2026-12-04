@@ -7,7 +7,7 @@
 //! - `HybridLogicalClock`: 混合逻辑时钟
 //! - `EventLog`: 按 topic 分区的事件溯源抽象
 
-pub mod event_log;
+pub mod log;
 
 pub use crate::common::{HlcTimestamp, HybridLogicalClock};
 
@@ -20,6 +20,7 @@ use heed::types::{Bytes, Str};
 use heed::{Database, Env, EnvOpenOptions};
 
 use crate::common::{ActantError, Result, StoreConfig};
+use crate::runtime::layout::LMDB_DATA_FILE;
 
 pub(crate) struct LmdbStore {
     env: Arc<Env>,
@@ -44,7 +45,10 @@ const MAX_READERS: u32 = 512;
 const MAP_USAGE_WARN_RATIO: f64 = 0.75;
 
 /// LMDB 默认最大键长（字节）。heed 未启用 `longer-keys` feature。
-const MAX_KEY_BYTES: usize = 511;
+///
+/// `pub(crate)` 供 `dag.rs` 的 `MAX_TASK_ID_LEN` 预算推导引用：键长校验的
+/// 执行点在 [`validate_key`]，但标识符的预算必须在入图边界就完成。
+pub(crate) const MAX_KEY_BYTES: usize = 511;
 
 /// 将 heed 错误映射为语义化 [`ActantError`]。
 ///
@@ -67,7 +71,9 @@ fn map_storage_error(err: heed::Error, map_size: usize) -> ActantError {
                     .into(),
             )
         }
-        other => ActantError::Heed(other),
+        // 其余 LMDB 错误（IO / 损坏 / 参数类）：kind 归 `storage`，与容量
+        // 错误同落 Python `StorageError`；原始错误文本保留在消息里。
+        other => ActantError::Storage(format!("LMDB error: {other}")),
     }
 }
 
@@ -78,7 +84,10 @@ fn read_storage_stats(env: &Env, db: &Database<Str, Bytes>) -> Result<StorageSta
     let used_bytes = env
         .non_free_pages_size()
         .map_err(|e| map_storage_error(e, info.map_size))?;
-    let file_bytes = (info.last_page_number as u64).saturating_mul(stat.page_size as u64);
+    // 页号 0 基：实际文件占用是「最后一页号 + 1」页，少算一页会让
+    // utilization 与告警阈值系统性低估。
+    let file_bytes =
+        (info.last_page_number.saturating_add(1) as u64).saturating_mul(stat.page_size as u64);
     let rtxn = env
         .read_txn()
         .map_err(|e| map_storage_error(e, info.map_size))?;
@@ -147,13 +156,19 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
 fn ensure_fmt_version(db: &Database<Str, Bytes>, env: &Env) -> Result<()> {
     let expected = STORE_FMT_VERSION.to_le_bytes();
     let current = {
-        let rtxn = env.read_txn()?;
-        db.get(&rtxn, STORE_FMT_VERSION_KEY)?.map(|b| b.to_vec())
+        let rtxn = env
+            .read_txn()
+            .map_err(|e| map_storage_error(e, env.info().map_size))?;
+        db.get(&rtxn, STORE_FMT_VERSION_KEY)
+            .map_err(|e| map_storage_error(e, env.info().map_size))?
+            .map(|b| b.to_vec())
     };
     match current {
         None => {
             let existing_entries = {
-                let rtxn = env.read_txn()?;
+                let rtxn = env
+                    .read_txn()
+                    .map_err(|e| map_storage_error(e, env.info().map_size))?;
                 db.stat(&rtxn)
                     .map_err(|e| map_storage_error(e, env.info().map_size))?
                     .entries
@@ -166,9 +181,13 @@ fn ensure_fmt_version(db: &Database<Str, Bytes>, env: &Env) -> Result<()> {
                      and has no migration path; use a fresh data directory"
                 )));
             }
-            let mut wtxn = env.write_txn()?;
-            db.put(&mut wtxn, STORE_FMT_VERSION_KEY, &expected)?;
-            wtxn.commit()?;
+            let mut wtxn = env
+                .write_txn()
+                .map_err(|e| map_storage_error(e, env.info().map_size))?;
+            db.put(&mut wtxn, STORE_FMT_VERSION_KEY, &expected)
+                .map_err(|e| map_storage_error(e, env.info().map_size))?;
+            wtxn.commit()
+                .map_err(|e| map_storage_error(e, env.info().map_size))?;
         }
         Some(bytes) if bytes == expected => {}
         Some(bytes) => {
@@ -213,19 +232,26 @@ impl LmdbStore {
         // `config.max_dbs` 均为来自已验证 `ActantConfig` 的有限正值，不触发
         // LMDB 的整数溢出路径。LMDB 自身的内部锁保证多线程安全访问 env 句柄。
         //
-        // `SyncMode::NoSync` 设置 `MDB_NOSYNC`：写事务 commit 时跳过 fsync,
-        // 由 OS page cache 异步刷盘。这是 LMDB 官方支持的运行时配置,
-        // 不影响 mmap 内存布局或多线程安全性，仅改变持久性语义
-        // （丢失窗口为 OS 崩溃/断电级别，进程崩溃不丢）。
+        // `NoSync` 设置 `MDB_NOSYNC`（跳过全部 fsync）；`NoMetaSync` 设置
+        // `MDB_NOMETASYNC`（数据页仍 fsync，仅 meta 页异步刷盘）。两者都是
+        // LMDB 官方支持的运行时配置，不影响 mmap 内存布局或多线程安全性，
+        // 仅改变持久性语义（丢失窗口为 OS 崩溃/断电级别，进程崩溃不丢）。
         let env = unsafe {
             let mut opts = EnvOpenOptions::new();
             opts.max_dbs(config.max_dbs)
                 .map_size(config.map_size)
                 .max_readers(MAX_READERS);
-            if matches!(config.sync_mode, crate::common::SyncMode::NoSync) {
-                opts.flags(heed::EnvFlags::NO_SYNC);
+            match config.sync_mode {
+                crate::common::SyncMode::Sync => {}
+                crate::common::SyncMode::NoMetaSync => {
+                    opts.flags(heed::EnvFlags::NO_META_SYNC);
+                }
+                crate::common::SyncMode::NoSync => {
+                    opts.flags(heed::EnvFlags::NO_SYNC);
+                }
             }
-            opts.open(path)?
+            opts.open(path)
+                .map_err(|e| map_storage_error(e, config.map_size))?
         };
 
         // 清理上次进程异常退出遗留的 reader 槽位，避免其被长期占用后
@@ -243,9 +269,14 @@ impl LmdbStore {
             }
         }
 
-        let mut wtxn = env.write_txn()?;
-        let default_db = env.create_database(&mut wtxn, Some("default"))?;
-        wtxn.commit()?;
+        let mut wtxn = env
+            .write_txn()
+            .map_err(|e| map_storage_error(e, config.map_size))?;
+        let default_db = env
+            .create_database(&mut wtxn, Some("default"))
+            .map_err(|e| map_storage_error(e, config.map_size))?;
+        wtxn.commit()
+            .map_err(|e| map_storage_error(e, config.map_size))?;
 
         // 打开时校验（或首次创建时写入）store 格式版本，不匹配即拒绝启动。
         ensure_fmt_version(&default_db, &env)?;
@@ -253,7 +284,7 @@ impl LmdbStore {
         // LMDB 在 env.open 时以默认模式（受 umask 影响）创建 data.mdb / lock.mdb。
         // 此处显式收紧至 0o600，防止同机其他用户读取 actor 状态 / 检查点等敏感数据。
         // 仅对已存在的文件操作——若 LMDB 使用了非默认文件名（未来扩展），跳过。
-        restrict_file_permissions(&path.join("data.mdb"))?;
+        restrict_file_permissions(&path.join(LMDB_DATA_FILE))?;
         restrict_file_permissions(&path.join("lock.mdb"))?;
 
         // 容量水位：last_page_number 是已使用的最高页号，乘以页大小即
@@ -337,19 +368,31 @@ impl LmdbStore {
         Ok(existed)
     }
 
-    #[tracing::instrument(level = "trace", skip(self, entries), fields(count = entries.len()))]
-    pub fn put_batch(&self, entries: &[(String, Vec<u8>)]) -> Result<()> {
-        for (key, _) in entries {
-            validate_key(key)?;
-        }
+    /// 批量写入的唯一实现：校验与写事务只在这里维护一次。
+    ///
+    /// 键校验在写事务内完成；校验失败时事务未提交，等价于“整批拒绝”。
+    fn put_batch_raw<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<()> {
         let mut wtxn = self.env.write_txn().map_err(|e| self.storage_error(e))?;
         for (key, value) in entries {
+            validate_key(key)?;
             self.default_db
-                .put(&mut wtxn, key.as_str(), value.as_slice())
+                .put(&mut wtxn, key, value)
                 .map_err(|e| self.storage_error(e))?;
         }
         wtxn.commit().map_err(|e| self.storage_error(e))?;
         Ok(())
+    }
+
+    #[tracing::instrument(level = "trace", skip(self, entries), fields(count = entries.len()))]
+    pub fn put_batch(&self, entries: &[(String, Vec<u8>)]) -> Result<()> {
+        self.put_batch_raw(
+            entries
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_slice())),
+        )
     }
 
     /// 批量删除：所有键在同一写事务提交。
@@ -381,26 +424,91 @@ impl LmdbStore {
     /// 共享，用本方法可省掉「`Arc` → 临时 `Vec`」的一次全量拷贝。
     #[tracing::instrument(level = "trace", skip(self, entries), fields(count = entries.len()))]
     pub fn put_batch_shared(&self, entries: &[(String, Arc<Vec<u8>>)]) -> Result<()> {
-        for (key, _) in entries {
-            validate_key(key)?;
-        }
-        let mut wtxn = self.env.write_txn().map_err(|e| self.storage_error(e))?;
-        for (key, value) in entries {
-            self.default_db
-                .put(&mut wtxn, key.as_str(), value.as_slice())
-                .map_err(|e| self.storage_error(e))?;
-        }
-        wtxn.commit().map_err(|e| self.storage_error(e))?;
-        Ok(())
+        self.put_batch_raw(
+            entries
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_slice())),
+        )
     }
 
     pub fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let rtxn = self.env.read_txn()?;
+        let rtxn = self.env.read_txn().map_err(|e| self.storage_error(e))?;
         let mut results = Vec::new();
-        let iter = self.default_db.prefix_iter(&rtxn, prefix)?;
+        let iter = self
+            .default_db
+            .prefix_iter(&rtxn, prefix)
+            .map_err(|e| self.storage_error(e))?;
         for item in iter {
-            let (key, value) = item?;
+            let (key, value) = item.map_err(|e| self.storage_error(e))?;
             results.push((key.to_string(), value.to_vec()));
+        }
+        Ok(results)
+    }
+
+    /// keys-only 前缀扫描：只取键名，不读值。
+    ///
+    /// 删除路径（`delete_all_workflow_keys` / `delete_task_result_keys`）用
+    /// 它收集待删键：结果分槽的值可达 MB 级/条，keys-only 避免为取键名把
+    /// 全部值拷入内存。
+    pub fn scan_prefix_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.collect_prefix_keys(prefix, None, usize::MAX)
+    }
+
+    /// keys-only 分页扫描：从 `start_after` 之后继续，单次读事务最多 `limit` 条。
+    ///
+    /// 事件计数与历史裁剪只需要键序；值可能是 MB 级事件载荷，分页 + 不读值
+    /// 避免把整段前缀的载荷搬进内存。
+    pub(crate) fn scan_prefix_keys_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.collect_prefix_keys(prefix, start_after, limit)
+    }
+
+    /// [`Self::scan_prefix_keys`] / [`Self::scan_prefix_keys_page`] 的唯一实现。
+    ///
+    /// `limit == usize::MAX` 表示单事务扫描全量（调用方无需分页重试）。
+    fn collect_prefix_keys(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rtxn = self.env.read_txn().map_err(|e| self.storage_error(e))?;
+        let start = match start_after {
+            Some(key) => Bound::Excluded(key),
+            None => Bound::Included(prefix),
+        };
+        let upper = prefix_upper_bound(prefix);
+        let end = match upper.as_deref() {
+            Some(upper) => Bound::Excluded(upper),
+            None => Bound::Unbounded,
+        };
+
+        let mut results = Vec::with_capacity(limit.min(256));
+        for item in self
+            .default_db
+            .range(&rtxn, &(start, end))
+            .map_err(|e| self.storage_error(e))?
+        {
+            let (key, _value) = item.map_err(|e| self.storage_error(e))?;
+            if !key.starts_with(prefix) {
+                // 上界无法构造时（前缀全为 0xFF）退化为无界扫描：
+                // 键有序，一旦越过前缀区间即可停止。
+                if upper.is_none() && key > prefix {
+                    break;
+                }
+                continue;
+            }
+            results.push(key.to_string());
+            if results.len() >= limit {
+                break;
+            }
         }
         Ok(results)
     }
@@ -418,7 +526,7 @@ impl LmdbStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let rtxn = self.env.read_txn()?;
+        let rtxn = self.env.read_txn().map_err(|e| self.storage_error(e))?;
         let start = match start_after {
             Some(key) => Bound::Excluded(key),
             None => Bound::Included(prefix),
@@ -430,8 +538,12 @@ impl LmdbStore {
         };
 
         let mut results = Vec::with_capacity(limit.min(256));
-        for item in self.default_db.range(&rtxn, &(start, end))? {
-            let (key, value) = item?;
+        for item in self
+            .default_db
+            .range(&rtxn, &(start, end))
+            .map_err(|e| self.storage_error(e))?
+        {
+            let (key, value) = item.map_err(|e| self.storage_error(e))?;
             if !key.starts_with(prefix) {
                 // 上界无法构造时（前缀全为 0xFF）退化为无界扫描：
                 // 键有序，一旦越过前缀区间即可停止。
@@ -452,13 +564,16 @@ impl LmdbStore {
     ///
     /// 通过前缀上界 + 反向 range 直接定位最后一条，避免遍历整段前缀。
     pub fn scan_prefix_last(&self, prefix: &str) -> Result<Option<(String, Vec<u8>)>> {
-        let rtxn = self.env.read_txn()?;
+        let rtxn = self.env.read_txn().map_err(|e| self.storage_error(e))?;
         if let Some(upper) = prefix_upper_bound(prefix) {
             let bounds = (Bound::Included(prefix), Bound::Excluded(upper.as_str()));
-            let mut iter = self.default_db.rev_range(&rtxn, &bounds)?;
+            let mut iter = self
+                .default_db
+                .rev_range(&rtxn, &bounds)
+                .map_err(|e| self.storage_error(e))?;
             return match iter.next() {
                 Some(item) => {
-                    let (key, value) = item?;
+                    let (key, value) = item.map_err(|e| self.storage_error(e))?;
                     Ok(Some((key.to_string(), value.to_vec())))
                 }
                 None => Ok(None),
@@ -466,10 +581,13 @@ impl LmdbStore {
         }
 
         // 无法构造上界的极端前缀（全部字节为 0xFF）：回退到前向遍历。
-        let iter = self.default_db.prefix_iter(&rtxn, prefix)?;
+        let iter = self
+            .default_db
+            .prefix_iter(&rtxn, prefix)
+            .map_err(|e| self.storage_error(e))?;
         let mut last = None;
         for item in iter {
-            let (key, value) = item?;
+            let (key, value) = item.map_err(|e| self.storage_error(e))?;
             last = Some((key.to_string(), value.to_vec()));
         }
         Ok(last)
@@ -593,7 +711,7 @@ impl Store {
 
     /// 使用自定义配置异步打开 LMDB 存储。
     ///
-    /// `config.sync_mode` 由 [`LmdbStore::open_with_config`] 消费：
+    /// `config.sync_mode` 由 `LmdbStore::open_with_config` 消费：
     /// - `Sync`：每次 `put` / `delete` 独立事务 + fsync（默认）。
     /// - `NoSync`：LMDB 以 `MDB_NOSYNC` 打开，commit 不 fsync。
     pub async fn open_with_config(path: &Path, config: StoreConfig) -> Result<Self> {
@@ -609,8 +727,8 @@ impl Store {
     ///
     /// # 同步模式行为
     ///
-    /// - [`SyncMode::Sync`]：独占写事务 + commit + fsync（~2.9ms）。
-    /// - [`SyncMode::NoSync`]：独占写事务 + commit（无 fsync，~50µs）。
+    /// - [`crate::common::SyncMode::Sync`]：独占写事务 + commit + fsync（~2.9ms）。
+    /// - [`crate::common::SyncMode::NoSync`]：独占写事务 + commit（无 fsync，~50µs）。
     ///
     /// 批量写入场景应使用 [`Store::put_batch`]，后者始终单事务批量提交。
     pub async fn put(&self, key: &str, value: &[u8]) -> Result<()> {
@@ -692,6 +810,36 @@ impl Store {
             .map_err(|e| ActantError::Storage(format!("store scan_prefix task panicked: {e}")))?
     }
 
+    /// keys-only 前缀扫描（异步包装，见内层 [`Self::scan_prefix_keys`]）。
+    pub async fn scan_prefix_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let store = self.inner.clone();
+        let prefix = prefix.to_string();
+        tokio::task::spawn_blocking(move || store.scan_prefix_keys(&prefix))
+            .await
+            .map_err(|e| {
+                ActantError::Storage(format!("store scan_prefix_keys task panicked: {e}"))
+            })?
+    }
+
+    /// keys-only 分页扫描（异步包装，见内层 [`Store::scan_prefix_keys_page`]）。
+    pub(crate) async fn scan_prefix_keys_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let store = self.inner.clone();
+        let prefix = prefix.to_string();
+        let start_after = start_after.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            store.scan_prefix_keys_page(&prefix, start_after.as_deref(), limit)
+        })
+        .await
+        .map_err(|e| {
+            ActantError::Storage(format!("store scan_prefix_keys_page task panicked: {e}"))
+        })?
+    }
+
     pub async fn scan_prefix_last(&self, prefix: &str) -> Result<Option<(String, Vec<u8>)>> {
         let store = self.inner.clone();
         let prefix = prefix.to_string();
@@ -722,7 +870,7 @@ impl Store {
     /// 在单个写事务内删除闭区间 `[start, end_inclusive]` 的所有键。
     ///
     /// 仅测试用（生产路径的区间删除走同步 `LmdbStore::delete_range`，见
-    /// `event_log`），以 `cfg(test)` 收口避免暴露未接线的 API。
+    /// `log`），以 `cfg(test)` 收口避免暴露未接线的 API。
     #[cfg(test)]
     pub async fn delete_range(&self, start: &str, end_inclusive: &str) -> Result<usize> {
         let store = self.inner.clone();
@@ -785,8 +933,7 @@ fn restrict_dir_permissions(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-#[allow(unused_variables)]
-fn restrict_dir_permissions(path: &Path) -> Result<()> {
+fn restrict_dir_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -815,8 +962,7 @@ fn restrict_file_permissions(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-#[allow(unused_variables)]
-fn restrict_file_permissions(path: &Path) -> Result<()> {
+fn restrict_file_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 

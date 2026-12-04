@@ -12,8 +12,9 @@ pub mod gossip;
 pub mod messaging;
 pub mod orchestrator;
 pub mod route;
-pub mod runtime;
 pub mod scheduler;
+pub mod semantics;
+pub mod worker;
 
 pub use actor::{
     gossip_methods, workflow_methods, DagGossipActor, TaskCompletionResponse, WorkflowActor,
@@ -26,15 +27,20 @@ pub use dag::{
 };
 pub use failover::{FailoverManager, PeerInfo};
 pub use gossip::DagGossip;
+pub use semantics::{
+    AllOfSemantics, GraphSemantics, GraphSemanticsRegistry, GraphSemanticsSpec, GraphView,
+    TerminalSummary,
+};
 // 该 re-export 的唯一消费者是绑定层（`src/py/runtime.rs`）——core 内部
 // （`orchestrator/execution.rs`）经 `super::types::*` 直接取用，不经过此处。
 pub use orchestrator::types::AddNodeOutcome;
 pub use orchestrator::FailureOutcome;
 pub(crate) use orchestrator::Orchestrator;
 pub use route::{
-    labels_match, quota_available, unschedulable_quota_reason, unschedulable_reason,
     DefaultRoutePolicy, LabelAffinityRoutePolicy, RouteCandidate, RouteContext, RouteDecision,
     RoutePolicy,
 };
-pub use runtime::{Worker, WorkerState};
-pub use scheduler::{Scheduler, TaskQueue, DEFAULT_MAX_QUEUED_TASKS};
+pub use scheduler::{
+    settle_unconsumed, EnqueueFailure, Scheduler, TaskQueue, DEFAULT_MAX_QUEUED_TASKS,
+};
+pub use worker::{Worker, WorkerState};

@@ -23,7 +23,7 @@
 - 公共 API 必须有类型注解，使用 `from __future__ import annotations`。
 - 私有实现使用 `_` 前缀。
 - 避免延迟导入，除非为打破循环依赖。
-- 异常层级镜像 Rust `ActantError`，通过 `raise_for_kind()` / `raise_for_state()` 抛出。
+- 异常层级镜像 Rust `ActantError`，通过 `raise_for_kind()` 抛出。
 - 禁止裸 `except Exception` 吞错误。`emit` 等批量回调允许捕获但须提供可配置错误策略（`"log"` / `"raise"` / `"collect"`）；`Runtime.stop()` 等关键路径捕获后必须向上传播。
 - 资源对象须实现 `__enter__` / `__exit__` 或使用 `try/finally`。
 

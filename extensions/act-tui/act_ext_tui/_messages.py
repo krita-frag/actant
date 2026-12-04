@@ -6,11 +6,19 @@ Textual 的 ``post_message`` 线程安全，后台 worker/泵线程经它把结�
 
 from __future__ import annotations
 
+from typing import Any
+
 from textual.message import Message
 
 from act_ext_tui.model import JournalLine, WorkflowRow
 
-__all__ = ["FleetUpdated", "JournalAppended", "JournalEnded", "JournalLost"]
+__all__ = [
+    "FleetUpdated",
+    "JournalAppended",
+    "JournalEnded",
+    "JournalLost",
+    "NodesUpdated",
+]
 
 
 class FleetUpdated(Message):
@@ -19,6 +27,17 @@ class FleetUpdated(Message):
     def __init__(self, rows: list[WorkflowRow]) -> None:
         super().__init__()
         self.rows = rows
+
+
+class NodesUpdated(Message):
+    """集群视图刷新 worker 的结果：本节点快照与在线 peer。"""
+
+    def __init__(
+        self, self_node: dict[str, Any], peers: list[dict[str, Any]]
+    ) -> None:
+        super().__init__()
+        self.self_node = self_node
+        self.peers = peers
 
 
 class JournalAppended(Message):

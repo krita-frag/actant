@@ -190,6 +190,7 @@ class TestRuntimeHealth:
         assert snapshot["ready"] is False
         assert snapshot["worker_state"] == "stopped"
         assert snapshot["store"] is None
+        assert snapshot["lifecycle_dropped"] == 0
 
     def test_started_snapshot_is_ready(self) -> None:
         with actant.Runtime() as rt:
@@ -201,6 +202,7 @@ class TestRuntimeHealth:
             assert snapshot["peer_count"] == 0
             assert snapshot["store"] is not None
             assert snapshot["store_error"] is None
+            assert snapshot["lifecycle_dropped"] == 0
 
     def test_draining_marks_not_ready(self) -> None:
         with actant.Runtime() as rt:

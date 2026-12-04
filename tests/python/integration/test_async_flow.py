@@ -50,8 +50,20 @@ def _big_result() -> bytes:
 @flow(name="async-basic")
 async def _basic(ctx, value: int) -> int:
     pending = _echo.submit(value)  # 直接 submit：验证异步上下文中的 Task 路径
-    first = await ctx.submit(_echo, pending)  # AsyncResult 依赖由 await 解析
+    first = await ctx.submit(_echo, pending)  # Future 依赖由 await 解析
     return await ctx.submit(_echo, first + 1)
+
+
+@flow(name="async-submission-map")
+async def _submission_map(ctx, values: list[int]) -> list[int]:
+    submission = _echo.map(values)
+    return await submission
+
+
+def test_async_flow_awaits_submission_results() -> None:
+    """async flow 内 ``map`` 返回的 Submission 可整体 ``await``。"""
+    with Runtime() as rt, use_runtime(rt):
+        assert asyncio.run(_submission_map([1, 2, 3])) == [1, 2, 3]
 
 
 @flow(name="async-sleep")

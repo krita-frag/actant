@@ -19,7 +19,7 @@ from act_ext_service.auth import (
 from act_ext_service.definitions import DefinitionResolver
 from act_ext_service.protocol import ServiceClient, ServiceServer
 
-from actant import Runtime, flow
+from actant import Runtime, flow, use_runtime
 
 _SIGNED_HEADERS = {"X-Act-Timestamp", "X-Act-Nonce", "X-Act-Signature"}
 
@@ -209,3 +209,82 @@ class TestServerEnforcement:
         finally:
             server.stop()
             runtime.stop()
+
+
+class TestAuthenticatedStream:
+    """SSE 与"读 body 前拒绝"两条鉴权边界。"""
+
+    def test_subscribe_with_auth_key_receives_events(self, tmp_path: Path) -> None:
+        key = generate_auth_key()
+        runtime, server = _serve_signed(tmp_path, key)
+        try:
+            handle = runtime.start_flow("auth-echo", 7)
+            with use_runtime(runtime):
+                runtime.host_flows()
+            client = ServiceClient(server.base_url, auth_key=key)
+            kinds = [
+                event["kind"]
+                for event in client.subscribe(handle.workflow_id)
+            ]
+            assert kinds, "authenticated SSE returned no events"
+            assert "completed" in kinds
+        finally:
+            server.stop()
+            runtime.stop()
+
+    def test_subscribe_with_wrong_key_fails_fast(self, tmp_path: Path) -> None:
+        key = generate_auth_key()
+        runtime, server = _serve_signed(tmp_path, key)
+        try:
+            client = ServiceClient(server.base_url, auth_key=generate_auth_key())
+            with pytest.raises(AuthError, match="鉴权失败"):
+                list(client.subscribe("does-not-matter"))
+        finally:
+            server.stop()
+            runtime.stop()
+
+    def test_unsigned_large_body_rejected_before_read(self, tmp_path: Path) -> None:
+        """未带签名头的大 Content-Length 必须直接 401（不能先分配 body）。"""
+        key = generate_auth_key()
+        runtime, server = _serve_signed(tmp_path, key)
+        host, port = server.address
+        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        try:
+            conn.putrequest("POST", "/v1/workflows")
+            conn.putheader("Content-Length", str(64 * 1024 * 1024))
+            conn.endheaders()
+            response = conn.getresponse()
+            assert response.status == 401
+        finally:
+            conn.close()
+            server.stop()
+            runtime.stop()
+
+
+def test_nonce_cache_hard_cap_evicts_oldest() -> None:
+    """TTL 淘汰后仍超限时按最旧裁到硬上限。
+
+    持密者高频请求时窗口内条目全部存活，缓存会随请求速率增长；硬上限保证
+    内存占用有界。重放防护不受影响：TTL 窗口外的重放本就由时间窗校验拒绝。
+    """
+    # nonce 缓存在服务端验签器上（客户端签名器无状态）。
+    signer = AuthVerifier(generate_auth_key(), window_s=600)
+    # 压小上限，直接驱动 _record_nonce：插入 distinct nonce 超过上限后
+    # 缓存规模不得继续增长，且最早写入的 nonce 被优先淘汰。
+    limit = 8
+    import act_ext_service.auth as auth_module
+
+    original = auth_module._NONCE_CACHE_LIMIT
+    auth_module._NONCE_CACHE_LIMIT = limit
+    try:
+        for i in range(limit * 3):
+            signer._record_nonce(f"nonce-{i}", int(time.time()))
+            assert len(signer._seen) <= limit, (i, len(signer._seen))
+        assert "nonce-0" not in signer._seen, "最旧的 nonce 应被淘汰"
+        assert "nonce-1" not in signer._seen
+        assert f"nonce-{limit * 3 - 1}" in signer._seen
+    finally:
+        auth_module._NONCE_CACHE_LIMIT = original
+    # 硬上限不破坏重放检测：未淘汰的 nonce 重复记录仍抛 AuthRejected。
+    with pytest.raises(AuthRejected, match="replay"):
+        signer._record_nonce(f"nonce-{limit * 3 - 1}", int(time.time()))

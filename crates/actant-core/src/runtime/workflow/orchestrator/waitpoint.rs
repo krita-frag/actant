@@ -78,7 +78,8 @@ impl Orchestrator {
                 // 已注册等待点从未收到该信号，丢弃会让 park 在其上的 flow 体
                 // 永久阻塞。回填后 signal 原语从缓冲返回同一 payload（历史里
                 // 的 `SignalReceived` 条目不变，重放一致）；若等待点已
-                // Signaled，回填的 payload 与其一致，无副作用。
+                // Signaled，回填的 payload 与其一致，无副作用。缓冲条目
+                // 随工作流删除一并回收，生命周期有界。
                 if let Some(payload) = buffered {
                     if let Some(buf) = self.state.pending_signals.get(workflow_id) {
                         buf.insert(wait_key.to_string(), payload);
@@ -149,6 +150,9 @@ impl Orchestrator {
     ///   [`Self::register_wait_point`] 注册同 `wait_key` 时会立即命中；
     /// - `Err(NotFound)`：工作流不存在——递交错误，信号无处可去
     ///   （不静默返回 `None`）。已终态的工作流**不拒绝**递交，缓冲随工作流移除清除。
+    /// - `Err(Serialization)`：`payload` 超过 [`crate::common::MAX_DECODE_SIZE`]
+    ///   （4 MiB）内联上限。信号在内存缓冲与历史中各有副本，更大载荷应改传
+    ///   Ref/值句柄，而不是整体内联。
     ///
     /// 缓冲是**闩锁**：同一 `wait_key` 已有缓冲或已唤醒时重复递交不追加事件、
     /// **不覆盖已有 payload**（首次递交胜出），这让"按返回值重试"变安全。
@@ -167,6 +171,17 @@ impl Orchestrator {
         // 不再与"缓冲成功"同形于 `None`。
         if wait_key.is_empty() {
             return Err(ActantError::Config("wait_key must not be empty".into()));
+        }
+        // 信号载荷会同时进入内存缓冲与三处 `SignalReceived` 历史副本，且核心
+        // 没有其它上限。与 actor 报文一致地卡在 `MAX_DECODE_SIZE`，避免一条
+        // 超大信号在执行路径上放大成数倍峰值内存；大载荷应改传 Ref/值句柄。
+        if payload.len() > crate::common::MAX_DECODE_SIZE {
+            return Err(ActantError::Serialization(format!(
+                "signal payload for wait key {wait_key:?} is {} bytes, exceeding the \
+                 {} byte inline limit; pass a Ref/value handle instead",
+                payload.len(),
+                crate::common::MAX_DECODE_SIZE
+            )));
         }
         if !self.state.slots.contains_key(workflow_id) {
             return Err(ActantError::NotFound(format!(
@@ -480,7 +495,7 @@ impl Orchestrator {
         // 注册与 park 之间工作流可能已终态/被移除：终态释放（release_wait_waiters）
         // 只发生在进入终态那一刻，此后注册的句柄不会被任何路径唤醒。注销刚注册
         // 的 sender（receiver 立即得到 Err），让 park 方走"未唤醒 → 查终态"路径。
-        let terminal_or_missing = match self.state.slots.get(&workflow_id) {
+        let terminal_or_missing = match self.state.lock_slot_read(&workflow_id) {
             Some(slot) => slot.execution.is_terminal(),
             None => true,
         };

@@ -130,6 +130,19 @@ class TestFlowRegistry:
             rt._submit_workflow("orphan-abcdef12")
             assert host_flows(runtime=rt) == []
 
+    def test_host_flows_ignores_driver_close_after_runtime_stop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Runtime 先于 host 停止时，自动驱动的 close 失败属于关停次序。"""
+
+        class _ClosingDriver:
+            def close(self) -> None:
+                raise InvalidStateError("Runtime not started")
+
+        monkeypatch.setattr(_FLOW_MODULE, "EventLoopDriver", _ClosingDriver)
+        with Runtime() as rt:
+            assert host_flows(runtime=rt, once=True) == []
+
 
 class TestReplayNodeOutcome:
     """``add_workflow_node`` 返回 ``created=False`` 时的四分支句柄重建。"""
@@ -181,17 +194,19 @@ def test_replay_node_outcome_accepts_simplenamespace_shape() -> None:
     _replay_node_outcome(rt, handle, {"state": outcome.state, "result": outcome.result})
     assert rt.results[0].result == b"x"
 
-def test_flow_name_with_colon_rejected_at_decoration() -> None:
-    """flow 名含 ':' 会在装饰期被拒绝（Rust 侧 validate_workflow_id 的根因前移）。"""
-    import pytest as _pytest
+def test_flow_name_with_colon_is_accepted() -> None:
+    """flow 名可含 ':'（如 `team:job`）：字符集不限，存储层用长度前缀编码。
 
+    workflow_id 进入 `workflow:{id}` journal 话题与结果分槽键，前缀扫描的
+    歧义由长度前缀消除，因此无需在装饰期禁用分隔符。
+    """
     from actant._internal.flow import flow
 
-    with _pytest.raises(ValueError, match="must not contain ':'"):
+    @flow(name="a:b")
+    def _some_flow() -> None:  # pragma: no cover - 仅验证装饰期不抛
+        pass
 
-        @flow(name="a:b")
-        def _some_flow() -> None:  # pragma: no cover - 装饰即抛
-            pass
+    assert _some_flow.__actant_flow_name__ == "a:b"
 
 
 def test_emit_terminal_cancelled_publishes_cancelled_kind(monkeypatch) -> None:

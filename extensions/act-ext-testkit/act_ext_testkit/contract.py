@@ -39,20 +39,25 @@ class BackendUnavailable(BackendError):
 
 
 class IsolationLevel(str, enum.Enum):
-    """节点进程/资源隔离等级（由弱到强）。"""
+    """节点进程/资源隔离等级（由弱到强）。
+
+    只保留仓库内后端能实际声明的等级；容器/netns 等级等第二个后端出现
+    时再引入（git 历史可考），避免永远无法被验证满足的死枚举。
+    """
 
     NONE = "none"
     PROCESS = "process"
-    CONTAINER = "container"
-    NETNS = "netns"
 
 
 class NetworkFidelity(str, enum.Enum):
-    """网络故障模拟保真度（由弱到强）。"""
+    """网络故障模拟保真度（由弱到强）。
+
+    `KERNEL` 有真实实现（`CommandFabric` / `DnctlFabric`）；`PROXY` 等其余
+    保真度等对应 fabric 出现时再引入。
+    """
 
     NONE = "none"
     SEMANTIC = "semantic"
-    PROXY = "proxy"
     KERNEL = "kernel"
 
 
@@ -61,11 +66,15 @@ class ClockMode(str, enum.Enum):
 
     SHARED = "shared"
     HLC = "hlc"
-    REAL = "real"
 
 
 class FaultKind(str, enum.Enum):
-    """故障类型。后端通过 :attr:`BackendCapabilities.faults` 声明支持范围。"""
+    """故障类型。后端通过 :attr:`BackendCapabilities.faults` 声明支持范围。
+
+    只保留当前后端能实际注入的故障（`SEMANTIC_FAULTS` / `PROCESS_FAULTS`）；
+    OOM / netem 包级故障等内核级能力等后端真支持时再引入，避免任何场景
+    `require` 它们都必然 `CapabilityError` 的死枚举。
+    """
 
     CUSTOM = "custom"
     KILL = "kill"
@@ -75,34 +84,21 @@ class FaultKind(str, enum.Enum):
     PARTITION = "partition"
     HEAL = "heal"
     ISOLATE = "isolate"
-    SPLIT = "split"
     PAUSE_HEARTBEAT = "pause_heartbeat"
-    PACKET_LOSS = "packet_loss"
-    PACKET_DELAY = "packet_delay"
-    BANDWIDTH = "bandwidth"
-    DUPLICATE = "duplicate"
-    REORDER = "reorder"
-    OOM = "oom"
-    DISK_FULL = "disk_full"
-    CPU_THROTTLE = "cpu_throttle"
 
 
 _ISOLATION_RANK = {
     IsolationLevel.NONE: 0,
     IsolationLevel.PROCESS: 1,
-    IsolationLevel.CONTAINER: 2,
-    IsolationLevel.NETNS: 3,
 }
 _NETWORK_RANK = {
     NetworkFidelity.NONE: 0,
     NetworkFidelity.SEMANTIC: 1,
-    NetworkFidelity.PROXY: 2,
-    NetworkFidelity.KERNEL: 3,
+    NetworkFidelity.KERNEL: 2,
 }
 _CLOCK_RANK = {
     ClockMode.SHARED: 0,
     ClockMode.HLC: 1,
-    ClockMode.REAL: 2,
 }
 
 
@@ -160,7 +156,6 @@ class NodeSpec:
     max_concurrent_tasks: int | None = None
     mode: str = "in-process"
     config: Any = None
-    image: str | None = None
     command: tuple[str, ...] | None = None
     env: dict[str, str] = field(default_factory=dict)
     resources: ResourceLimits | None = None
@@ -172,7 +167,6 @@ class NodeSpec:
             "labels": dict(self.labels),
             "max_concurrent_tasks": self.max_concurrent_tasks,
             "mode": self.mode,
-            "image": self.image,
             "command": list(self.command) if self.command else None,
             "env": dict(self.env),
             "resources": self.resources.to_dict() if self.resources else None,
@@ -359,7 +353,6 @@ SEMANTIC_FAULTS = frozenset(
         FaultKind.PARTITION,
         FaultKind.HEAL,
         FaultKind.ISOLATE,
-        FaultKind.SPLIT,
         FaultKind.PAUSE_HEARTBEAT,
     }
 )

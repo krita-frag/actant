@@ -5,3 +5,4 @@
 
 mod dag;
 mod payload;
+mod placement_claims;

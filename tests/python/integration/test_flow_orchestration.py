@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
 import time
 
 import pytest
@@ -52,6 +54,11 @@ def _partition(a: int, b: int, *, fail: bool = False) -> str:
 @task(name="it_store")
 def _store(payload: str) -> str:
     return f"stored[{payload}]"
+
+
+@task(name="it_size")
+def _size(blob: bytes) -> int:
+    return len(blob)
 
 
 class TestFlowOrchestration:
@@ -295,8 +302,8 @@ class TestFlowOrchestration:
         with Runtime() as rt:
             assert rt.get_dag("no-such-workflow") is None
 
-    def test_get_workflow_journal_raw_exposes_event_stream(self) -> None:
-        """``get_workflow_journal(raw=True)`` 暴露事件流（审计出口）。
+    def test_get_workflow_history_exposes_event_stream(self) -> None:
+        """``get_workflow_history`` 暴露事件流（审计出口）。
 
         历史是**事实源**：``recover`` = 快照 + 其后事件重放，等待点与信号也进同一
         历史。本方法是它的对外读取出口。
@@ -314,7 +321,7 @@ class TestFlowOrchestration:
 
         with Runtime() as rt:
             assert pipeline(5) == "stored[5]"
-            history = rt.get_workflow_journal(seen[0], raw=True)
+            history = rt.get_workflow_history(seen[0])
 
             kinds = [e["kind"] for e in history]
             assert "Submitted" in kinds, kinds
@@ -331,9 +338,15 @@ class TestFlowOrchestration:
             seqs = [e["sequence"] for e in history]
             assert seqs == sorted(seqs), seqs
 
-            # 游标：从中间读取应恰好是剩余部分（必须同一实例，历史才可见）。
-            cursor = (history[2]["sequence"], history[2]["timestamp_ns"])
-            tail = rt.get_workflow_journal(seen[0], raw=True, after=cursor)
+            # 游标是 (sequence, timestamp_ns, logical)：HLC 同一纳秒内多次写入
+            # 靠 logical 区分，缺它就可能在同瞬时事件间重复或跳跃。
+            # 必须用同一 Runtime 实例读（历史在内存 slot 里，换实例要靠持久化）。
+            cursor = (
+                history[2]["sequence"],
+                history[2]["timestamp_ns"],
+                history[2]["logical"],
+            )
+            tail = rt.get_workflow_history(seen[0], after=cursor)
         assert [e["sequence"] for e in tail] == [
             e["sequence"] for e in history[3:]
         ]
@@ -356,7 +369,7 @@ class TestFlowOrchestration:
         with Runtime() as rt:
             start_ns = time.time_ns()
             assert pipeline(7) == 7
-            history = rt.get_workflow_journal(seen[0], raw=True)
+            history = rt.get_workflow_history(seen[0])
             journal = rt.get_workflow_journal(seen[0])
             end_ns = time.time_ns()
 
@@ -375,13 +388,76 @@ class TestFlowOrchestration:
             ]
 
             # 游标取上一项的 (sequence, timestamp_ns)，续读必须恰好是剩余部分。
-            cursor = (history[2]["sequence"], history[2]["timestamp_ns"])
-            tail = rt.get_workflow_journal(seen[0], raw=True, after=cursor)
+            # 游标是 (sequence, timestamp_ns, logical)：HLC 同一纳秒内多次
+            # 写入靠 logical 区分，缺它就可能在同毫秒事件间重复或跳跃。
+            cursor = (
+                history[2]["sequence"],
+                history[2]["timestamp_ns"],
+                history[2]["logical"],
+            )
+            tail = rt.get_workflow_history(seen[0], after=cursor)
         assert [e["sequence"] for e in tail] == [
             e["sequence"] for e in history[3:]
         ], "游标续读必须无重叠、无遗漏"
 
-    def test_get_workflow_journal_raw_returns_empty_for_unknown_workflow(self) -> None:
+    def test_get_workflow_history_returns_empty_for_unknown_workflow(self) -> None:
         """未知工作流 → 空列表（历史是**可选**观测面，缺失不构成错误）。"""
         with Runtime() as rt:
-            assert rt.get_workflow_journal("no-such-workflow", raw=True) == []
+            assert rt.get_workflow_history("no-such-workflow") == []
+
+    def test_map_prepare_failure_leaves_no_workflow(self) -> None:
+        """序列化阶段失败时不得留下已持久化的半批节点。"""
+
+        @flow(name="wf-submission-prepare-fail")
+        def pipeline() -> str:
+            workflow_id = current_workflow_id() or ""
+            # 第二项不可序列化：第一项也不得被落成节点。
+            with contextlib.suppress(Exception):
+                _fetch.map([1, threading.Lock()])
+            return workflow_id
+
+        with Runtime() as rt:
+            workflow_id = pipeline()
+            assert rt.get_workflow_state(workflow_id) is None
+
+    def test_map_in_flow_collects_all_results(self) -> None:
+        """flow 内 ``map`` 走批量节点提交，结果全部可读。
+
+        批量入口一次 actor 调用登记整批节点（journal 单批次），所有就绪任务
+        由 Rust 侧统一入队；这里验证端到端结果与工作流终态。
+        """
+
+        @flow(name="wf-submission-fan")
+        def pipeline() -> tuple[list[int], list[str], str]:
+            workflow_id = current_workflow_id() or ""
+            submission = _fetch.map([1, 2, 3, 4])
+            # flow 内批量节点由 orchestrator 派发，不注册提交进度。
+            assert submission.submission_id is None
+            assert submission.progress() is None
+            mapped = _partition.map([1, 2], [10, 20])
+            return (list(submission), list(mapped), workflow_id)
+
+        with Runtime() as rt:
+            values, mapped_values, workflow_id = pipeline()
+            assert values == [1, 2, 3, 4]
+            assert mapped_values == ["ok:1:10", "ok:2:20"]
+            state = rt.get_workflow_state(workflow_id)
+            assert state is not None
+            assert state["state"] == "Completed"
+
+    def test_map_in_flow_chunks_large_payloads(self) -> None:
+        """批量节点载荷超过 actor 报文上限时按字节切块提交。
+
+        6 × ~900KB 的节点总载荷超过 4 MiB 解码上限；若未切块，整批会被 actor
+        拒绝。切块后每块独立落一次 journal，结果仍按输入顺序返回。
+        """
+        blob = b"x" * (900 * 1024)
+
+        @flow(name="wf-submission-large")
+        def pipeline() -> list[int]:
+            submission = _size.map([blob] * 6)
+            return list(submission)
+
+        with Runtime():
+            sizes = pipeline()
+            assert sizes == [len(blob)] * 6

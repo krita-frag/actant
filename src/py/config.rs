@@ -4,8 +4,8 @@ use super::error::actant_error_to_pyerr;
 use pyo3::prelude::*;
 
 use actant_core::common::{
-    ActantConfig, DiscoveryMode, FailoverConfig, GossipConfig, NetworkConfig, NodeRole,
-    RetryPolicy, StoreConfig,
+    ActantConfig, ActantError, DiscoveryMode, FailoverConfig, GossipConfig, NetworkConfig,
+    NodeRole, RetryPolicy, StoreConfig,
 };
 /// 将用户提供的网络 preset 字符串解析为内部 `DiscoveryMode`：此处接受任何非空
 /// 字符串，启动时由 `DiscoveryMode::validate` 以 `Config` 错误拒绝未知名称。
@@ -328,7 +328,7 @@ pub struct PyStoreConfig {
     /// LMDB 最大子数据库数。
     #[pyo3(get)]
     pub max_dbs: u32,
-    /// 落盘同步策略：``"sync"`` / ``"no_sync"``。
+    /// 落盘同步策略：``"sync"`` / ``"no_meta_sync"`` / ``"no_sync"``。
     #[pyo3(get)]
     pub sync_mode: String,
 }
@@ -394,6 +394,9 @@ fn scheduler_kind_from_str(kind: &str) -> PyResult<actant_core::common::Schedule
     Ok(actant_core::common::SchedulerKind::new_unchecked(kind))
 }
 
+/// Python 侧池声明：``(池名, worker 数, 启动前缀, 额外环境变量)``。
+type PyWorkerPool = (String, usize, Vec<String>, BTreeMap<String, String>);
+
 #[pyclass(name = "_ActantConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyActantConfig {
@@ -404,6 +407,10 @@ pub struct PyActantConfig {
     pub failover: PyFailoverConfig,
     #[pyo3(get)]
     pub gossip: PyGossipConfig,
+    /// 本地并发上限（信号量背压与远端转发判断）。
+    ///
+    /// 显式声明 `worker_pools` 时由核心归一化为各池 worker 数之和；`0` 表示
+    /// submit-only 节点（不执行本地任务）。
     #[pyo3(get)]
     pub max_concurrent_tasks: usize,
     #[pyo3(get)]
@@ -416,7 +423,7 @@ pub struct PyActantConfig {
     /// `0` 表示不设上限（任务持续等待配额归还或匹配节点出现）。
     #[pyo3(get)]
     pub starvation_timeout_ms: u64,
-    /// 本节点声明的命名配额容量（如 `{"gpu": 2}`）。任务 `quota` 在本地扣减。
+    /// 本节点声明的命名配额容量（如 `{"gpu": 2}`）。任务 `needs` 在本地扣减。
     #[pyo3(get)]
     pub node_quotas: BTreeMap<String, u32>,
     #[pyo3(get)]
@@ -428,11 +435,14 @@ pub struct PyActantConfig {
     /// 默认 `false`（开发/测试的宽容语义，仅 warn 日志；生产环境应显式置 `true`）。
     #[pyo3(get)]
     pub require_payload_signing: bool,
-    /// worker 子进程数（进程池大小）。每个 worker 同一时刻执行一个任务，
-    /// 杀进程即精确终止一个任务。`None` = 跟随 `max_concurrent_tasks`，
-    /// 保持信号量与进程池容量一致。
+    /// 本地执行池声明：``(池名, worker 数, 启动前缀, 额外环境变量)``。
+    ///
+    /// 空列表：``max_concurrent_tasks > 0`` 时核心合成单个 ``default`` 池；
+    /// ``0`` 表示 submit-only（不合成池、不拉起 worker）。每个池的启动命令由绑定层
+    /// 拼装为 ``<前缀...> <解释器> -m actant._internal.tasks.worker`` 并注入
+    /// 模块搜索路径；池名同时是节点配额键。
     #[pyo3(get)]
-    pub num_worker_processes: usize,
+    pub worker_pools: Vec<PyWorkerPool>,
     /// worker 进程崩溃后任务重路由的最大执行次数（含首次）。默认取 Rust
     /// `WorkerConfig::default`（3）。
     #[pyo3(get)]
@@ -483,7 +493,7 @@ impl PyActantConfig {
     /// 构造 `_ActantConfig`；字段默认值与类型见 `actant/actant.pyi`，字段含义与
     /// 运行时行为见 `docs/reference/configuration.md`。
     #[new]
-    #[pyo3(signature = (payload_signing_key, network=None, failover=None, gossip=None, max_concurrent_tasks=None, default_task_timeout_ms=None, drain_timeout_secs=None, remote_fallback_delay_ms=None, scheduler=None, require_payload_signing=false, num_worker_processes=None, crash_failover_max_attempts=None, node_labels=None, *, store=None, prefetch_min=None, prefetch_max=None, worker_cancel_grace_ms=None, pending_result_channel_capacity=None, completed_retention_count=None, max_history_events=None, persist_flush_interval_ms=None, state_poll_interval_ms=None, starvation_timeout_ms=None, node_quotas=None, role=None))]
+    #[pyo3(signature = (payload_signing_key, network=None, failover=None, gossip=None, max_concurrent_tasks=None, default_task_timeout_ms=None, drain_timeout_secs=None, remote_fallback_delay_ms=None, scheduler=None, require_payload_signing=false, crash_failover_max_attempts=None, node_labels=None, *, store=None, prefetch_min=None, prefetch_max=None, worker_cancel_grace_ms=None, pending_result_channel_capacity=None, completed_retention_count=None, max_history_events=None, persist_flush_interval_ms=None, state_poll_interval_ms=None, starvation_timeout_ms=None, node_quotas=None, role=None, worker_pools=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         payload_signing_key: String,
@@ -496,7 +506,6 @@ impl PyActantConfig {
         remote_fallback_delay_ms: Option<u64>,
         scheduler: Option<String>,
         require_payload_signing: bool,
-        num_worker_processes: Option<usize>,
         crash_failover_max_attempts: Option<u32>,
         node_labels: Option<BTreeMap<String, String>>,
         store: Option<PyStoreConfig>,
@@ -511,6 +520,7 @@ impl PyActantConfig {
         starvation_timeout_ms: Option<u64>,
         node_quotas: Option<BTreeMap<String, u32>>,
         role: Option<String>,
+        worker_pools: Option<Vec<PyWorkerPool>>,
     ) -> Self {
         Self::from_args(
             payload_signing_key,
@@ -523,7 +533,6 @@ impl PyActantConfig {
             remote_fallback_delay_ms,
             scheduler,
             require_payload_signing,
-            num_worker_processes,
             crash_failover_max_attempts,
             node_labels,
             store,
@@ -538,6 +547,7 @@ impl PyActantConfig {
             starvation_timeout_ms,
             node_quotas,
             role,
+            worker_pools,
         )
     }
 }
@@ -557,7 +567,6 @@ impl PyActantConfig {
         remote_fallback_delay_ms: Option<u64>,
         scheduler: Option<String>,
         require_payload_signing: bool,
-        num_worker_processes: Option<usize>,
         crash_failover_max_attempts: Option<u32>,
         node_labels: Option<BTreeMap<String, String>>,
         store: Option<PyStoreConfig>,
@@ -572,6 +581,7 @@ impl PyActantConfig {
         starvation_timeout_ms: Option<u64>,
         node_quotas: Option<BTreeMap<String, u32>>,
         role: Option<String>,
+        worker_pools: Option<Vec<PyWorkerPool>>,
     ) -> Self {
         let default_worker = actant_core::common::WorkerConfig::default();
         let default_workflow = actant_core::common::WorkflowConfig::default();
@@ -594,11 +604,9 @@ impl PyActantConfig {
             scheduler: scheduler
                 .unwrap_or_else(|| default_worker.scheduler_kind.as_str().to_string()),
             require_payload_signing,
-            // 默认跟随 max_concurrent_tasks：进程池模型中并发信号量须与
-            // 进程池容量一致（见 TryFrom<&PyActantConfig>）。
-            num_worker_processes: num_worker_processes
-                .map(|n| n.max(1))
-                .unwrap_or(max_concurrent),
+            // 空列表：max_concurrent_tasks > 0 时由核心合成 default 池；0 为
+            // submit-only（不合成池、不拉起 worker）。
+            worker_pools: worker_pools.unwrap_or_default(),
             crash_failover_max_attempts: crash_failover_max_attempts
                 .unwrap_or(default_worker.crash_failover_max_attempts),
             node_labels: node_labels.unwrap_or_default(),
@@ -659,6 +667,7 @@ impl Default for PyActantConfig {
 fn default_sync_mode_name() -> &'static str {
     match actant_core::common::SyncMode::default() {
         actant_core::common::SyncMode::Sync => "sync",
+        actant_core::common::SyncMode::NoMetaSync => "no_meta_sync",
         actant_core::common::SyncMode::NoSync => "no_sync",
     }
 }
@@ -677,21 +686,30 @@ impl TryFrom<&PyActantConfig> for ActantConfig {
 
     fn try_from(c: &PyActantConfig) -> PyResult<Self> {
         let default = ActantConfig::default();
-        // 进程池模型：worker 子进程数决定有效本地并发。用户未显式指定
-        // num_worker_processes 时其值已在构造期跟随 max_concurrent_tasks，
-        // 保证并发背压信号量与进程池容量一致。
+        let worker_pools = build_worker_pools(&c.worker_pools)?;
+        // 无显式执行池时由核心合成 default 池，启动规格取全局字段（解释器 +
+        // 模块入口 + 模块搜索路径）；显式声明池时每个池自带规格，全局字段不参与。
+        let (worker_program, worker_args, worker_env) = if worker_pools.is_empty() {
+            let (program, args) = worker_launch_command(&[], &python_executable())?;
+            (program, args, worker_python_env())
+        } else {
+            (String::new(), Vec::new(), BTreeMap::new())
+        };
         Ok(Self {
             network: NetworkConfig::try_from(&c.network)?,
             failover: FailoverConfig::from(c.failover.clone()),
             gossip: GossipConfig::from(c.gossip.clone()),
             worker: actant_core::common::WorkerConfig {
-                max_concurrent_tasks: c.max_concurrent_tasks.max(1),
-                num_worker_processes: c.num_worker_processes.max(1),
+                // `0` 是 submit-only 节点的合法值：不在 Python 边界抬成 1，
+                // 由 `RuntimeBuilder::build` 的池归一化决定进程数（合成池至少
+                // 1 个 worker，但并发上限保持 0）。
+                max_concurrent_tasks: c.max_concurrent_tasks,
                 // Python 语义在绑定层拼装：解释器 + 模块入口 + 模块搜索路径。
                 // 核心只认「可执行文件 + 参数 + 环境变量」三要素。
-                worker_program: python_executable(),
-                worker_args: vec!["-m".into(), "actant._internal.tasks.worker".into()],
-                worker_env: worker_python_env(),
+                worker_program,
+                worker_args,
+                worker_env,
+                worker_pools,
                 default_task_timeout_ms: c.default_task_timeout_ms,
                 drain_timeout_secs: c.drain_timeout_secs,
                 remote_fallback_delay_ms: c.remote_fallback_delay_ms,
@@ -720,6 +738,84 @@ impl TryFrom<&PyActantConfig> for ActantConfig {
             ..default
         })
     }
+}
+
+/// 把 Python 的池声明转换为 Rust `WorkerPoolSpec`。
+///
+/// 每个池的 ``launcher`` 作为受信任启动前缀（首项为 program，其余项前置到
+/// 模块入口之前），额外环境变量与 Python 运行环境（``PYTHONPATH`` /
+/// ``PYTHONUTF8``）合并，同键以池声明为准。
+fn build_worker_pools(
+    pools: &[PyWorkerPool],
+) -> PyResult<Vec<actant_core::common::WorkerPoolSpec>> {
+    let mut specs = Vec::with_capacity(pools.len());
+    // 每个池共享同一份 Python 运行环境（PYTHONPATH / PYTHONUTF8），只读一次
+    // `sys.path`；池声明里的同键条目覆盖它。
+    let base_env = if pools.is_empty() {
+        BTreeMap::new()
+    } else {
+        worker_python_env()
+    };
+    // 空 launcher 的池共用当前解释器路径；只读一次 sys.executable。
+    let python = if pools.iter().any(|(_, _, launcher, _)| launcher.is_empty()) {
+        python_executable()
+    } else {
+        String::new()
+    };
+    for (name, workers, launcher, env) in pools {
+        if name.trim().is_empty() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "worker pool name must not be empty",
+            ));
+        }
+        if *workers == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "worker pool '{name}' must have at least one worker"
+            )));
+        }
+        let (program, args) = worker_launch_command(launcher, &python)?;
+        let mut merged = base_env.clone();
+        for (key, value) in env {
+            merged.insert(key.clone(), value.clone());
+        }
+        specs.push(actant_core::common::WorkerPoolSpec {
+            name: name.clone(),
+            workers: *workers,
+            worker_program: program,
+            worker_args: args,
+            worker_env: merged,
+        });
+    }
+    Ok(specs)
+}
+
+/// 解析池的 ``launcher`` 并拼出 worker 子进程的启动命令。
+///
+/// 返回 `(program, args)`：launcher 为空时使用调用方传入的解释器路径
+/// （`python`，只解析一次）；非空时以首项为 program，其余项前置到模块入口
+/// 之前。空条目或含 NUL 的条目直接以 `Config` 错误拒绝，不静默回退——静默
+/// 回退会让调用方误以为隔离前缀已生效。
+fn worker_launch_command(launcher: &[String], python: &str) -> PyResult<(String, Vec<String>)> {
+    let program = if launcher.is_empty() {
+        python.to_string()
+    } else {
+        for (index, entry) in launcher.iter().enumerate() {
+            if entry.is_empty() || entry.contains('\0') {
+                return Err(actant_error_to_pyerr(ActantError::Config(format!(
+                    "worker pool launcher[{index}] must be a non-empty string without NUL bytes"
+                ))));
+            }
+        }
+        launcher[0].clone()
+    };
+    let mut args: Vec<String> = if launcher.is_empty() {
+        Vec::new()
+    } else {
+        launcher[1..].to_vec()
+    };
+    args.push("-m".into());
+    args.push("actant._internal.tasks.worker".into());
+    Ok((program, args))
 }
 
 /// 当前解释器路径（``sys.executable``），用于拉起 worker 子进程。
@@ -820,9 +916,10 @@ fn python_sys_path() -> Vec<String> {
 fn sync_mode_from_str(name: &str) -> PyResult<actant_core::common::SyncMode> {
     match name {
         "sync" => Ok(actant_core::common::SyncMode::Sync),
+        "no_meta_sync" => Ok(actant_core::common::SyncMode::NoMetaSync),
         "no_sync" => Ok(actant_core::common::SyncMode::NoSync),
         other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "invalid store sync_mode '{}': expected \"sync\" or \"no_sync\"",
+            "invalid store sync_mode '{}': expected \"sync\", \"no_meta_sync\" or \"no_sync\"",
             other
         ))),
     }

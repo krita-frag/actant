@@ -1,14 +1,19 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, final
 
 def get_version() -> str: ...
 def metrics_text() -> str: ...
 def _record_capability_invocation(capability: str, effect: str) -> None: ...
 def _record_capability_invocations(entries: list[tuple[str, str]]) -> None: ...
+def _validate_placement(where: list[Any]) -> None: ...
+def _render_placement(where: list[Any]) -> str: ...
 def _ensure_identity(data_dir: str) -> str: ...
 def _identity_peer_id(data_dir: str) -> str | None: ...
+def _storage_layout() -> dict[str, str]: ...
+def _core_enums() -> dict[str, Any]: ...
+def _protocol_limits() -> dict[str, int]: ...
 
 # Rust-exposed exceptions (register_exceptions in src/py/error.rs)
 # 从 actant.exceptions 导入的 Python 端异常类，与 Rust ActantError 一一对应。
@@ -65,13 +70,20 @@ class _NetworkConfig:
     ``ACTANT_DISCOVERY=none`` 强制离线）。跨机内网组网可配合
     ``bootstrap_nodes``（自包含 NodeAddr，无 DNS/relay 依赖）。
 
-    ``max_message_size``（默认 16 MiB）只是**传输帧层**上限：所有远端输入
-    随后还要过解码层 4 MiB 上限，4–16 MiB 的消息能过帧检查但必在解码处
-    失败，调大本值不解除限制——超过 4 MiB 的载荷应走 blob 通道（独立
-    ALPN，不受此约束）。
+    ``max_message_size``（默认 16 MiB）是**传输帧层**上限。两个上层通道对它的
+    消费方式不同：
 
-    ``allowed_peer_ids`` 元素必须是 iroh endpoint id（z32）；写成完整
-    ``endpoint_addr`` 会在启动时报 Config 错误。
+    - **直连请求/响应**（任务结果、状态全量拉取）按本值解码，调大即放宽；
+    - **gossip 控制面**（心跳、claim、DAG 增量）受解码层 4 MiB 上限约束，
+      门禁取 ``min(本值, 4 MiB)``，因此调大本值不会放宽 gossip。
+
+    超过上限的**数据**应走 blob 通道（独立 ALPN，不受此约束）；gossip 只承载
+    控制面消息，超限即被丢弃并计入 ``gossip_updates_dropped``。
+
+    ``allowed_peer_ids`` 元素是节点身份字符串（iroh 传输下为 endpoint id / z32，
+    即 ``Runtime.peer_id``；自定义 fabric 下为 fabric 的节点名）；空条目或含
+    空白的条目会在启动时报 Config 错误。``require_signed_records`` 开启时
+    ``payload_signing_key`` 必须非空：心跳与 claim 以集群共享密钥计算 MAC。
     """
     def __new__(
         cls,
@@ -120,9 +132,7 @@ class _NetworkConfig:
         """自定义 relay 集群 URL 列表；非空时覆盖 preset 自带的 relay 配置。"""
     @property
     def require_signed_records(self) -> bool:
-        """强制校验心跳节点记录签名。"""
-    @require_signed_records.setter
-    def require_signed_records(self, value: bool) -> None: ...
+        """强制校验心跳节点记录签名（构造后不可变；开启用 ``with_required_signatures``）。"""
     def with_required_signatures(self) -> _NetworkConfig:
         """返回 ``require_signed_records=True`` 的副本，不改动原对象。"""
 
@@ -160,8 +170,9 @@ class _StoreConfig:
     """本地持久化配置（LMDB）。
 
     ``map_size`` 是 mmap 虚拟地址上限，不预分配磁盘；``sync_mode`` 取
-    ``"sync"``（提交即 fsync，默认）或 ``"no_sync"``（跳过 fsync，依赖
-    OS page cache 刷盘）。
+    ``"sync"``（提交即 fsync，默认）、``"no_meta_sync"``（数据页 fsync、
+    meta 页异步刷盘，OS 崩溃时可能回退到上一个 meta）或 ``"no_sync"``
+    （跳过 fsync，依赖 OS page cache 刷盘）。
     """
 
     def __new__(
@@ -186,9 +197,10 @@ class _ActantConfig:
 
     Worker 相关默认值（均取自 Rust 侧默认值）：
     - ``max_concurrent_tasks`` 默认 ``num_cpus``；
-    - ``num_worker_processes`` 默认跟随 ``max_concurrent_tasks``（保持并发
-      信号量与进程池容量一致）；
-    - ``crash_failover_max_attempts`` 默认 3。
+    - ``worker_pools`` 为空且 ``max_concurrent_tasks > 0`` 时核心合成单个
+      ``default`` 池，容量取该值；``0`` 表示 submit-only（不拉起 worker）；
+    - ``crash_failover_max_attempts`` 默认 3；
+    - ``starvation_timeout_ms`` 默认 ``30000``（``0`` 表示不设上限）。
     """
 
     def __new__(
@@ -203,7 +215,6 @@ class _ActantConfig:
         remote_fallback_delay_ms: int | None = None,
         scheduler: str | None = None,
         require_payload_signing: bool = False,
-        num_worker_processes: int | None = None,
         crash_failover_max_attempts: int | None = None,
         node_labels: dict[str, str] | None = None,
         *,
@@ -219,6 +230,7 @@ class _ActantConfig:
         starvation_timeout_ms: int | None = None,
         node_quotas: dict[str, int] | None = None,
         role: str | None = None,
+        worker_pools: Sequence[tuple[str, int, Sequence[str], dict[str, str]]] | None = None,
     ) -> _ActantConfig: ...
     @property
     def payload_signing_key(self) -> str: ...
@@ -231,10 +243,11 @@ class _ActantConfig:
     @property
     def gossip(self) -> _GossipConfig: ...
     @property
-    def max_concurrent_tasks(self) -> int: ...
+    def max_concurrent_tasks(self) -> int:
+        """本地并发上限；声明 ``worker_pools`` 时核心归一化为各池容量之和，``0`` 表示 submit-only。"""
     @property
-    def num_worker_processes(self) -> int:
-        """worker 子进程数（进程池大小）；``None`` 构造时跟随 ``max_concurrent_tasks``。"""
+    def worker_pools(self) -> list[tuple[str, int, list[str], dict[str, str]]]:
+        """本地执行池声明 ``(池名, worker 数, 启动前缀, 额外环境变量)``；空 = 按 max_concurrent_tasks 合成 default 池（0 = submit-only）。"""
     @property
     def crash_failover_max_attempts(self) -> int:
         """worker 崩溃后任务重路由的最大执行次数（含首次）。"""
@@ -246,7 +259,7 @@ class _ActantConfig:
     def remote_fallback_delay_ms(self) -> int: ...
     @property
     def starvation_timeout_ms(self) -> int:
-        """任务无匹配节点（Defer）时最长等待毫秒数，超时转 Failed；0 表示不设上限。"""
+        """任务无匹配节点（Defer）时最长等待毫秒数，超时转 Failed；默认 30000，0 表示不设上限。"""
     @property
     def scheduler(self) -> str: ...
     @property
@@ -274,7 +287,7 @@ class _ActantConfig:
         """终态工作流保留条数上限，``0`` 表示终态即淘汰；``None`` 构造时不覆盖 Rust 默认 ``1000``。"""
     @property
     def max_history_events(self) -> int:
-        """每个工作流保留的已被快照吸收事件上限，``0`` 表示不裁剪；``None`` 构造时不覆盖 Rust 默认 ``0``。"""
+        """每个工作流保留的已被快照吸收事件上限，``0`` 表示不裁剪；``None`` 构造时不覆盖 Rust 默认 ``10000``。"""
     @property
     def persist_flush_interval_ms(self) -> int:
         """脏工作流状态批量落盘间隔；``None`` 构造时不覆盖 Rust 默认 ``200``。"""
@@ -310,6 +323,12 @@ class _TaskCompletion:
     @property
     def result(self) -> bytes | None: ...
     @property
+    def payload(self) -> bytes | None:
+        """失败任务的异常帧（宿主编码），供结果解码还原原异常类型。
+
+        仅本地结算携带；跨节点失败只有 `error` 文本。
+        """
+    @property
     def error(self) -> str | None: ...
     @property
     def target_node(self) -> str | None: ...
@@ -324,7 +343,8 @@ class _DagNode:
     `task_id` 是节点在 DAG 中的唯一标识（对应 Orchestrator 侧 TaskId），
     flow 路径下由提交序号确定性生成（重放身份）；`name` 为人类可读名称。
     `priority` 为有符号整数；语义由 Python 层定义。
-    `tags`/`quota` 为放置诉求，随节点派发为 `TaskDefinition` 的对应字段。
+    `where`（嵌套列表形式的 s-表达式）与 `needs`（键 -> 正整数）构成放置
+    声明，随节点派发为 `TaskDefinition::placement`；均为 `None` 表示无诉求。
     """
     task_id: str
     name: str
@@ -332,8 +352,10 @@ class _DagNode:
     retry: _RetryPolicy | None
     timeout_ms: int | None
     priority: int | None
-    tags: list[str]
-    quota: str | None
+    #: 数据依赖的任务 id，顺序即载荷里 `_DeferredInput` 的下标。
+    #:
+    #: 由 `DagNodeSpec` 的 `DependsOn` 推导；为空表示载荷完全内联（默认）。
+    inputs: list[str]
 
     def __new__(
         cls,
@@ -342,8 +364,9 @@ class _DagNode:
         payload: bytes,
         timeout_ms: int | None = None,
         priority: int | None = None,
-        tags: list[str] | None = None,
-        quota: str | None = None,
+        where: list[Any] | None = None,
+        needs: dict[str, int] | None = None,
+        placement_wait_ms: int | None = None,
     ) -> _DagNode: ...
 
 @final
@@ -363,12 +386,7 @@ class _TaskDef:
     target_node: str | None
     target_endpoint_addr: str | None
     timeout_ms: int | None
-    tags: list[str]
-    quota: str | None
     priority: int
-    # `pinned_target` 由 Rust 侧按构造时的 `target_node` 推断：Python 传入
-    # 非空 target_node 即视为 `submit_to` 的持久指定，路由层不会覆盖。
-    pinned_target: bool
 
     def __new__(
         cls,
@@ -379,9 +397,10 @@ class _TaskDef:
         target_node: str | None = None,
         target_endpoint_addr: str | None = None,
         timeout_ms: int | None = None,
-        tags: list[str] | None = None,
-        quota: str | None = None,
+        where: list[Any] | None = None,
+        needs: dict[str, int] | None = None,
         priority: int | None = None,
+        placement_wait_ms: int | None = None,
     ) -> _TaskDef: ...
 
 @final
@@ -467,8 +486,6 @@ class _RuntimeCore:
     def listen_addresses(self) -> _ListenAddresses: ...
     def storage_stats(self) -> _StoreStats:
         """返回本地存储容量与使用情况快照；启动时已同步上报一次 ``actant.store.*`` 指标。"""
-    def backup_to(self, path: str) -> int:
-        """在线热备份本地存储到 ``path``，返回备份文件字节数。"""
     def backup_data_dir(self, dest_dir: str) -> int:
         """在线备份主 Store 与 orchestrator Store 到目录，返回总字节数。
 
@@ -492,25 +509,29 @@ class _RuntimeCore:
     ) -> None:
         """运行时更新节点状态（标签 / 配额容量 / draining）。"""
     def set_max_concurrent_tasks(self, new_max: int) -> bool:
-        """扩容返回 ``True``；缩容（``new_max <= 当前值``）不支持，返回 ``False``。"""
+        """扩容返回 ``True``；缩容（``new_max <= 当前值``）与多执行池返回 ``False``。"""
     def max_concurrent_tasks(self) -> int: ...
     def is_draining(self) -> bool:
         """本节点是否处于 soft-drain（不再接收本地路由，在途任务继续完成）。"""
     def broadcast_cancel(self, task_id: str, workflow_id: str) -> None: ...
     def submit_task(self, task: _TaskDef) -> None: ...
-    def submit_tasks_batch(self, tasks: list[_TaskDef]) -> None:
+    def submit_tasks(self, tasks: list[_TaskDef]) -> None:
         """批量提交任务（性能优化路径）：比循环调用 ``submit_task`` 快 10-50x。
 
-        仅在批量场景使用（如 ``gather``）；要求已调用 ``serve()``。
+        仅在批量场景使用（如 ``Task.map``）；要求已调用 ``serve()``。
         """
-    def register_batch(self, batch_id: str, task_ids: list[str]) -> dict[str, Any]:
-        """注册 batch/array job，返回初始进度快照。"""
-    def batch_progress(self, batch_id: str) -> dict[str, Any] | None:
-        """查询 batch 进度；未注册返回 ``None``。"""
-    def record_batch_terminal(self, task_id: str, state: str) -> dict[str, Any] | None:
-        """记录 batch 成员终态（completed/failed/cancelled）。"""
-    def remove_batch(self, batch_id: str) -> bool:
-        """移除 batch 注册与成员索引。"""
+    def register_submission(
+        self, submission_id: str, task_ids: list[str]
+    ) -> dict[str, Any]:
+        """注册一次提交，返回初始进度快照。"""
+    def submission_progress(self, submission_id: str) -> dict[str, Any] | None:
+        """查询一次提交的进度；未注册返回 ``None``。"""
+    def record_submission_terminals(
+        self, entries: list[tuple[str, str]]
+    ) -> None:
+        """批量记录提交成员终态（整批一次边界穿越）。"""
+    def remove_submission(self, submission_id: str) -> bool:
+        """移除提交注册与成员索引。"""
     def submit_workflow(
         self,
         workflow_id: str,
@@ -526,6 +547,36 @@ class _RuntimeCore:
         作为 ``WorkflowInvocation`` 写入 journal 的 ``Submitted`` 事件；其余提交
         路径不伪造调用描述。
         """
+    def submit_dag(
+        self,
+        workflow_id: str,
+        nodes: list[_DagNode],
+        edges: list[tuple[str, str]],
+        failure_strategy: str | None = None,
+        timeout_ms: int = 0,
+        semantics: str | None = None,
+    ) -> None:
+        """整图提交并启动：一次写入内登记、封口、置 Running，根任务入队。
+
+        与 `submit_workflow` + `add_workflow_node` 的区别：journal 只有一个
+        批次（N 节点图恒为一次 `append_events`，不再逐节点一次 fsync），图在
+        执行前完整可见，且不存在「已登记但未启动」的中间态。
+
+        不写 `WorkflowInvocation`：声明式 DAG 由内核自己推进，标记为 flow
+        调用会让 `host_flows` 试图用 flow 函数体重建它（等于二次提交节点）。
+
+        `nodes` 用 `_DagNode`（载荷由调用方构造），`edges` 是 `(from, to)`
+        依赖边；两者必须自洽。`_DagNode.inputs` 非空时，派发前会把这些任务的
+        结果字节前置到载荷（`[0x03][n][len,data]...`），worker 按 `inputs`
+        的同一下标取值；这些 id 必须同时是 DAG 前驱。整图序列化超过 actor 报文上限（4 MiB）时报
+        `ConfigError`——需要拆成多个工作流或改用 flow 增量提交。
+
+        `semantics` 是图语义声明，随 DAG 持久化并跨节点传输：
+        `"all_of"`（默认，全部前驱成功）/ `"any_of"`（任一成功即派发，
+        其余分支剪枝）/ `"quorum:<k>"`（k-of-n）/ `"named:<name>"`（宿主
+        经 `RuntimeBuilder::with_graph_semantics` 注册的实现）。名字未注册时
+        报 `ConfigError`，不会静默回落到默认实现。
+        """
     def add_workflow_node(
         self,
         workflow_id: str,
@@ -539,6 +590,19 @@ class _RuntimeCore:
         结果与失败信息；``created=True`` 时三项均为 ``None``）。节点已存在但定义
         与本次提交的指纹不一致时抛 ``FlowReplayError``——提交序列的确定性契约被
         破坏，显式失败而不是继续跑一份混合了两次代码的历史。
+        """
+    def add_workflow_nodes(
+        self,
+        workflow_id: str,
+        nodes: list[_DagNode],
+        deps: list[list[str]],
+    ) -> list[dict[str, Any]]:
+        """批量增量加入 DAG 节点（flow 扇出提交，一次 journal 批次）。
+
+        与 :meth:`add_workflow_node` 语义一致（重放命中返回历史状态、指纹不
+        一致报错），但本次调用只做一次 actor 来回与一次事件落盘。``nodes`` 与
+        ``deps`` 必须等长且一一对应，返回等长的结果字典列表；就绪任务定义由
+        本方法统一入队调度器。超过 actor 报文上限时由调用方切块后多次调用。
         """
     def cancel_workflow(self, workflow_id: str) -> None: ...
     def fail_workflow(self, workflow_id: str, error: str) -> None:
@@ -628,25 +692,20 @@ class _RuntimeCore:
         语义与 ``wait_wait_point`` 一致，但返回 awaitable，等待期间不占用线程、
         不阻塞 event loop。
         """
-    def report_task_result(
+    def report_task_results_batch(
         self,
-        workflow_id: str,
-        task_id: str,
-        state: str,
-        attempt: int,
-        result: bytes | None = None,
-        error: str | None = None,
-    ) -> dict[str, Any]:
-        """上报本地 flow 任务终态结果（Python 事件泵调用）。
+        reports: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """批量上报本地 flow 任务终态结果（Python 结果泵按批调用）。
 
-        `workflow_id` 为空串表示独立 ``@task``（非编排任务），直接返回无裁决。
-        `attempt` 必须原样取自 `_TaskCompletion.attempt`（不得自行构造）：编排器
-        据此丢弃被放弃那次执行的迟到结果。返回 ``{"verdict", "delay_ms"}``，各
-        裁决对提交方句柄的含义见 `docs/architecture/execution-model.md`
-        「结果回灌与裁决」。
+        每个 dict 含 ``workflow_id`` / ``task_id`` / ``state`` / ``attempt`` /
+        ``result`` / ``error``。整批经一次 actor 调用结算并合并 journal 落盘，
+        返回与输入等长的 ``[{"verdict", "delay_ms"}]``；单条上报失败时该位置为
+        ``"none"``（无裁决，调用方按无后续帧结算）。``workflow_id`` 为空串表示
+        独立 ``@task``（非编排任务），该位置返回无裁决。
 
-        抛 ``ValueError``（`state` 不是已知终态，fail-fast 避免静默错分）与
-        ``RuntimeError``（Runtime 未启动或 Worker 未初始化）。
+        抛 ``ValueError``（任一条目的 `state` 不是已知终态，或 `Completed` 未
+        携带 `result`）与 ``RuntimeError``（Runtime 未启动或 Worker 未初始化）。
         """
     def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None: ...
     def get_workflow_state_summary(self, workflow_id: str) -> dict[str, Any] | None:
@@ -670,23 +729,32 @@ class _RuntimeCore:
         """
 
     def get_workflow_history(
-        self, workflow_id: str, *, after: tuple[int, int] | None = None
+        self, workflow_id: str, *, after: tuple[int, int, int] | None = None
     ) -> list[dict[str, Any]]:
         """读取工作流事件历史（审计出口）。
 
-        每项 ``{sequence, timestamp_ns, kind, task_id, error, payload}``；``kind``
-        / ``task_id`` / ``error`` 供筛选，``payload`` 为不透明字节。`after` 是
-        ``(sequence, timestamp_ns)`` 游标（``timestamp_ns`` 为 epoch 纳秒），
-        ``None`` 从头读取。无 event_log 或工作流不存在时返回空列表——历史是
-        **可选**的观测面。
+        每项 ``{sequence, timestamp_ns, logical, kind, task_id, error, payload}``；
+        ``kind`` / ``task_id`` / ``error`` 供筛选，``payload`` 为不透明字节。
+        `after` 是 ``(sequence, timestamp_ns, logical)`` 游标（``timestamp_ns``
+        为 epoch 纳秒，``logical`` 为 HLC 逻辑计数），``None`` 从头读取。无
+        event_log 或工作流不存在时返回空列表——历史是**可选**的观测面。
         """
 
-    def get_workflow_journal(self, workflow_id: str) -> list[dict[str, Any]]:
+    def get_workflow_journal(
+        self,
+        workflow_id: str,
+        *,
+        after: tuple[int, int, int] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         """读取工作流的稳定 journal（跨语言消费面）。
 
-        每项固定含 ``seq`` / ``timestamp_ns`` / ``kind`` / ``workflow_id`` /
-        ``task_id`` / ``wait_key`` / ``error`` / ``payload``，并按事件类型附带
-        ``condition``（等待点标签）与 ``invocation``（提交描述 dict / ``None``）。
+        每项固定含 ``seq`` / ``timestamp_ns`` / ``logical`` / ``kind`` /
+        ``workflow_id`` / ``task_id`` / ``wait_key`` / ``error`` / ``payload``，
+        并按事件类型附带 ``condition``（等待点标签）与 ``invocation``（提交描述
+        dict / ``None``）。``after`` 传上一项的 ``(seq, timestamp_ns, logical)``
+        只取增量；``None`` 从头读取。``limit`` 取返回集的**尾部 n 条**
+        （最近的事件；诊断端点用它避免全量拉取造成内存尖峰）；``None`` 全量。
         ``kind`` 为小写稳定事件名（如 ``"submitted"`` / ``"task_completed"``）；
         ``payload`` 是该事件的业务字节。取值集合大于 lifecycle 事件（含
         ``nodes_sealed`` / ``deadline_set`` / ``started_at`` / ``evicted`` 等编排
@@ -704,6 +772,21 @@ class _RuntimeCore:
 
     def list_workflows(self, include_archived: bool = False) -> list[str]: ...
     def peers(self) -> list[dict[str, Any]]: ...
+    def peer_count(self) -> int:
+        """当前在线 peer 数量（只取计数，不构造完整 peer dict）。"""
+    def last_defer_reason(self, task_id: str) -> str | None:
+        """返回任务最近一次延后的原因；未在延后（或未知 id）为 ``None``。"""
+    def deferred_tasks(self) -> list[dict[str, Any]]:
+        """当前处于延后状态的任务快照，按已等时长降序。
+
+        每项为 ``{task_id, reason, waited_ms}``；任务被放置或终态后即消失。
+        """
+    def _pending_nodes(self, workflow_id: str) -> list[dict[str, Any]] | None:
+        """尚未开始执行的节点及其未满足的上游（``pending_nodes`` 的数据源）。
+
+        每项为 ``{task_id, name, waiting_on}``，``waiting_on`` 每项为
+        ``{task_id, state}``；工作流不存在时为 ``None``。
+        """
     def delete_workflow(self, workflow_id: str) -> None:
         """删除工作流及其持久化状态；不存在时为 no-op。
 
@@ -716,7 +799,14 @@ class _RuntimeCore:
         task_id: str | None = None,
     ) -> None: ...
     def register_worker_state_callback(self, callback: Callable[[dict[str, Any]], None]) -> None: ...
-    def register_task_result_callback(self, callback: Callable[[_TaskCompletion], None]) -> None: ...
+    def register_task_result_callback(
+        self, callback: Callable[[list[_TaskCompletion]], None]
+    ) -> None:
+        """注册任务结果回调（批量契约）。
+
+        回调在结果泵的分片阻塞线程中执行，参数为一批 ``_TaskCompletion``
+        （同一任务的 Started 与终态按 task 级 FIFO 保序）。
+        """
     def value_store(self, data: bytes) -> bytes:
         """将字节存入本节点内容寻址 blob 存储，返回 BlobRef wire 编码。"""
     def value_fetch(self, ref_bytes: bytes) -> bytes:

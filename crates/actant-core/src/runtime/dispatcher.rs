@@ -21,6 +21,11 @@ use tokio::sync::Semaphore;
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 
+use crate::common::frames::{
+    cancel_body, frame_bytes, frame_header, split_failure_body, validate_frame_length,
+    FRAME_CANCEL, FRAME_DISPATCH, FRAME_HEADER_LEN, FRAME_RESULT, FRAME_RESULT_CANCELLED,
+    FRAME_RESULT_FAILED,
+};
 use crate::common::{ActantError, TaskId};
 use crate::runtime::events::{EventTap, TapEvent};
 
@@ -60,45 +65,50 @@ pub fn new_cancel_flag() -> CancelFlag {
     CancelFlag::new()
 }
 
-// 帧类型常量（与 `actant/_internal/tasks/worker.py` 保持一致）。
-const FRAME_DISPATCH: u8 = 0x01;
-const FRAME_CANCEL: u8 = 0x02;
-// 子进程回传的结果帧类型。必须与 Cancel 区分：同一字节靠方向区分时，
-// 任何一侧误写/回显都会把 Cancel 当 Result 解析。
-const FRAME_RESULT: u8 = 0x04;
+// 帧类型与正文编解码由 [`crate::common::frames`] 统一定义：
+// 该模块是 Rust 内核与任意语言 worker 之间的唯一字节契约，本模块只负责
+// 进程池与异步 I/O。
+
+/// 把一帧映射为语义结局。
+fn outcome_from_frame(
+    msg_type: u8,
+    body: Vec<u8>,
+) -> crate::common::Result<crate::common::TaskOutcome> {
+    use crate::common::TaskOutcome;
+    match msg_type {
+        FRAME_RESULT => Ok(TaskOutcome::Completed(body)),
+        FRAME_RESULT_FAILED => {
+            let (error, payload) = split_failure_body(body);
+            Ok(TaskOutcome::Failed { error, payload })
+        }
+        FRAME_RESULT_CANCELLED => {
+            // 取消不携带载荷：提交方的取消语义由终态表达。worker 的取消原因
+            // 仍在帧内文本里，仅用于本地诊断（`read_frame` 之后没有消费者，
+            // 保留解析会引入无用状态）。
+            Ok(TaskOutcome::Cancelled)
+        }
+        other => Err(ActantError::Worker(format!(
+            "unexpected result frame type {other}"
+        ))),
+    }
+}
 
 /// `Cancel` 帧：4 字节长度 + 1 字节类型 + 正文。
 ///
 /// 正文布局、`force_after_ms` 与 `task_id` 的作用见
 /// `docs/architecture/framework-contract.md` 第三节（帧协议）。宽限必须随帧
 /// 下发：用户清理钩子注册在执行进程，父进程的定时器调不到它们。
-fn cancel_frame_bytes(force_after_ms: u32, task_id: &str) -> Vec<u8> {
-    let tid = task_id.as_bytes();
-    // task_id 长度字段为 u16：超长（理论边界，UUID task_id 远不可达）时
-    // 截断而非钳制声明长度——帧声明长度与正文必须一致，否则 worker 解析
-    // 失步；截断后的 id 不会匹配任何真实任务，取消退化为 no-op，属安全降级。
-    let (tid_bytes, truncated) = if tid.len() > u16::MAX as usize {
-        (&tid[..u16::MAX as usize], true)
-    } else {
-        (tid, false)
-    };
-    if truncated {
+///
+/// 编解码本身在 [`crate::common::frames`]；这里仅做错误归类与
+/// 超长 task_id 的可观测降级（截断逻辑见 `cancel_body`）。
+fn cancel_frame_bytes(force_after_ms: u32, task_id: &str) -> crate::common::Result<Vec<u8>> {
+    if task_id.len() > u16::MAX as usize {
         tracing::warn!(
-            len = tid.len(),
-            "task_id exceeds u16 length field; cancel frame carries a truncated id              and will not match any task"
+            len = task_id.len(),
+            "task_id exceeds u16 length field; cancel frame carries a truncated id and will not match any task"
         );
     }
-    let tid_len = tid_bytes.len() as u16;
-    // 长度字段含类型字节（与 `write_frame` / worker `_read_frame` 的
-    // `[4B 长度][1B 类型][正文]` 约定一致）：type(1) + force_after(4)
-    // + task_id_len(2) + task_id，常规 UUID 下总长约 43 字节（< PIPE_BUF）。
-    let mut frame = Vec::with_capacity(4 + 1 + 4 + 2 + tid_bytes.len());
-    frame.extend_from_slice(&((7 + tid_len as usize) as u32).to_le_bytes());
-    frame.push(FRAME_CANCEL);
-    frame.extend_from_slice(&force_after_ms.to_le_bytes());
-    frame.extend_from_slice(&tid_len.to_le_bytes());
-    frame.extend_from_slice(tid_bytes);
-    frame
+    frame_bytes(FRAME_CANCEL, &cancel_body(force_after_ms, task_id))
 }
 
 /// `pop_worker` 空闲队列等待预算。许可数 == 存活 worker 数的不变量
@@ -106,14 +116,6 @@ fn cancel_frame_bytes(force_after_ms: u32, task_id: &str) -> Vec<u8> {
 /// 必有 worker；超过预算仍为空说明池已损坏，返回错误走 crash failover
 /// 语义，而不是 1ms 自旋永久挂起派发（且超时臂此刻尚未开始计时）。
 const EMPTY_QUEUE_PATIENCE: Duration = Duration::from_secs(2);
-
-/// 帧头长度：4 字节小端长度。
-const FRAME_HEADER_LEN: usize = 4;
-
-/// 单帧长度上限（长度字段含类型字节），与 Python 侧
-/// `actant/_internal/tasks/helpers.py::MAX_FRAME_BYTES` 一致。长度字段来自
-/// 子进程 stdout，读端必须在分配正文缓冲前据此拒绝被腐蚀的值。
-const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 /// Cancel poller 持有的子进程 stdin 写端。
 ///
@@ -155,16 +157,7 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     msg_type: u8,
     body: &[u8],
 ) -> Result<(), ActantError> {
-    let frame_len = 1 + body.len();
-    if frame_len > MAX_FRAME_BYTES {
-        return Err(ActantError::Worker(format!(
-            "frame length {frame_len} exceeds protocol limit {MAX_FRAME_BYTES}"
-        )));
-    }
-    let mut header = [0u8; FRAME_HEADER_LEN + 1];
-    let frame_len: u32 = frame_len as u32;
-    header[..FRAME_HEADER_LEN].copy_from_slice(&frame_len.to_le_bytes());
-    header[FRAME_HEADER_LEN] = msg_type;
+    let header = frame_header(msg_type, body.len())?;
     let total = header.len() + body.len();
     let iov = [IoSlice::new(&header), IoSlice::new(body)];
     let mut written = writer
@@ -196,20 +189,28 @@ impl WorkerProc {
         write_frame(&mut self.stdin, msg_type, body).await
     }
 
-    /// 异步地从 stdout 读结果帧正文；到达 EOF 返回 `Ok(None)`。
-    async fn read_result_frame(&mut self) -> Result<Option<Vec<u8>>, ActantError> {
+    /// 异步地从 stdout 读结果帧；到达 EOF 返回 `Ok(None)`。
+    ///
+    /// 返回 `(帧类型, 正文)`：帧类型决定任务结局（成功/失败/取消），正文是
+    /// 宿主语言编码的载荷，内核不解释。
+    async fn read_result_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, ActantError> {
         read_frame(&mut self.stdout).await
     }
 }
 
-/// 从 worker stdout 读结果帧正文，与 `write_frame` 对称。
+/// 从 worker stdout 读一帧，与 `write_frame` 对称。
 ///
 /// 帧头 = 4B 小端长度（含类型字节）+ 1B 类型。长度字段来自子进程，必须在分配
 /// 正文缓冲前按 `MAX_FRAME_BYTES` 校验，否则一个被腐蚀的长度就会触发 GiB 级
 /// 分配。到达 EOF（worker 崩溃或正常退出）返回 `Ok(None)`。
 ///
+/// 只接受结果帧的三种类型；其它类型说明 worker 侧协议错乱，按基础设施错误
+/// 上报（走 crash failover），而不猜测其语义。
+///
 /// 独立为自由函数以便注入任意 `AsyncRead`（tokio duplex 等）做封闭测试。
-async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>, ActantError> {
+async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(u8, Vec<u8>)>, ActantError> {
     let mut header = [0u8; FRAME_HEADER_LEN + 1];
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
@@ -219,16 +220,7 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u
     let mut len_bytes = [0u8; FRAME_HEADER_LEN];
     len_bytes.copy_from_slice(&header[..FRAME_HEADER_LEN]);
     let len = u32::from_le_bytes(len_bytes) as usize;
-    if len < 1 {
-        return Err(ActantError::Worker(
-            "worker returned invalid frame length".into(),
-        ));
-    }
-    if len > MAX_FRAME_BYTES {
-        return Err(ActantError::Worker(format!(
-            "worker frame length {len} exceeds protocol limit {MAX_FRAME_BYTES}"
-        )));
-    }
+    validate_frame_length(len)?;
     let msg_type = header[FRAME_HEADER_LEN];
     let body_len = len - 1;
     let mut buf = vec![0u8; body_len];
@@ -236,12 +228,15 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u
         .read_exact(&mut buf)
         .await
         .map_err(map_io("worker stdout"))?;
-    if msg_type != FRAME_RESULT {
+    if !matches!(
+        msg_type,
+        FRAME_RESULT | FRAME_RESULT_FAILED | FRAME_RESULT_CANCELLED
+    ) {
         return Err(ActantError::Worker(format!(
-            "worker returned unexpected frame type {msg_type} (expected Result)"
+            "worker returned unexpected frame type {msg_type} (expected a result frame)"
         )));
     }
-    Ok(Some(buf))
+    Ok(Some((msg_type, buf)))
 }
 
 fn map_io(ctx: &'static str) -> impl Fn(std::io::Error) -> ActantError + 'static {
@@ -254,7 +249,6 @@ fn map_io(ctx: &'static str) -> impl Fn(std::io::Error) -> ActantError + 'static
 /// 构造本结构指向任意遵循 stdio 帧协议的 worker。契约见
 /// `docs/architecture/worker-model.md`「进程级任务隔离」。
 #[derive(Debug, Clone)]
-#[cfg_attr(not(test), derive(Default))]
 pub struct WorkerLaunchSpec {
     /// worker 可执行文件路径。不得为空白（构造时会校验）。
     pub program: String,
@@ -296,26 +290,57 @@ impl Default for WorkerLaunchSpec {
 /// 三条处置路径与宽限语义见 `docs/architecture/worker-model.md`
 /// 「进程级任务隔离」与「取消模型」。
 #[async_trait::async_trait]
-pub trait TaskDispatcher: Send + Sync {
-    /// 将任务分发给 worker 子进程执行。
+pub trait TaskDispatcher: Send + Sync + 'static {
+    /// 将任务分发给 worker 执行。
+    ///
+    /// 入参是完整 [`crate::common::TaskDefinition`]：后端适配器（Kubernetes / Slurm / 自研 agent）
+    /// 要按 `placement`（`where` 条件 + `needs` 资源申请）、`priority`、`workflow_id`
+    /// 决定落到哪个执行体、要多少资源、要不要归批；只有 `payload` 是不够的——
+    /// 那会迫使每个适配器自己再解一遍宿主语言编码。核心侧不解释 `payload` 语义。
     ///
     /// `timeout` 是硬超时：超时后 dispatcher **立即强杀** worker 进程，释放计算
     /// 资源并回收并发槽位（不等待取消宽限期，任务已失联视为无需清理）。
     /// `cancel_flag` 置位时发送 `Cancel` 帧触发协作取消，宽限期
     /// （`worker_cancel_grace_ms`）内未收到结果帧才强杀兜底。两者均保持进程池
-    /// 容量恒定（杀一个补一个）。任务名等在 `payload` 内，核心不拆解。
-    /// `task_id` 随 `Cancel` 帧下发给 worker：任务边界上迟到的取消帧据此与
-    /// 目标任务关联，不误杀下一个无辜任务（见 `cancel_frame_bytes`）。
+    /// 容量恒定（杀一个补一个）。`task.id` 随 `Cancel` 帧下发给 worker：任务
+    /// 边界上迟到的取消帧据此与目标任务关联，不误杀下一个无辜任务
+    /// （见 `cancel_frame_bytes`）。
+    /// 返回值是**语义结局**，不是原始字节：[`crate::common::TaskOutcome`] 三态区分成功、
+    /// 业务失败与取消。内核据此直接决定终态，不再依赖"载荷首字节"这类
+    /// 只有宿主语言知道的约定——那会让 Rust 嵌入方把失败记成完成。
+    /// 超时强杀、worker 崩溃、帧协议错乱等基础设施故障仍以 `Err` 返回，
+    /// 由调用方按 crash failover / 重试策略处理。
     async fn dispatch(
         &self,
-        task_id: &str,
-        payload: Vec<u8>,
+        task: &crate::common::TaskDefinition,
         cancel_flag: CancelFlag,
         timeout: Duration,
-    ) -> crate::common::Result<Vec<u8>>;
+    ) -> crate::common::Result<crate::common::TaskOutcome>;
 
     /// 关闭 dispatcher 并终止所有 worker 进程。
     fn shutdown(&self) {}
+}
+
+/// submit-only 节点的占位分发器：不拉起任何 worker 进程。
+///
+/// Worker 的并发闸在 `max_concurrent_tasks == 0` 时不会调用 dispatch；本类型
+/// 只用于满足 Runtime 对 [`TaskDispatcher`] 的持有要求。若因配置错误被调用，
+/// 以 `Config` 错误明确失败，而不是 panic 或静默成功。
+pub struct DisabledTaskDispatcher;
+
+#[async_trait::async_trait]
+impl TaskDispatcher for DisabledTaskDispatcher {
+    async fn dispatch(
+        &self,
+        task: &crate::common::TaskDefinition,
+        _cancel_flag: CancelFlag,
+        _timeout: Duration,
+    ) -> crate::common::Result<crate::common::TaskOutcome> {
+        Err(ActantError::Config(format!(
+            "task '{}' cannot execute: node is submit-only (max_concurrent_tasks = 0)",
+            task.id
+        )))
+    }
 }
 
 pub struct ProcessTaskDispatcher {
@@ -855,10 +880,19 @@ impl ProcessTaskDispatcher {
     /// 把 Cancel 帧写入 poller 持有的 stdin 克隆。
     #[cfg(unix)]
     async fn write_cancel_frame(f: &mut CancelStdinFile, force_after_ms: u32, task_id: &str) {
-        let _ = f
-            .write_all(&cancel_frame_bytes(force_after_ms, task_id))
-            .await;
-        let _ = f.flush().await;
+        let frame = match cancel_frame_bytes(force_after_ms, task_id) {
+            Ok(frame) => frame,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to encode cancel frame");
+                return;
+            }
+        };
+        if let Err(e) = f.write_all(&frame).await {
+            tracing::debug!(error = %e, "failed to write cancel frame to worker stdin");
+        }
+        if let Err(e) = f.flush().await {
+            tracing::debug!(error = %e, "failed to flush cancel frame");
+        }
     }
 
     /// Windows：克隆句柄是同步语义，阻塞写经 spawn_blocking 执行（不卡
@@ -868,16 +902,32 @@ impl ProcessTaskDispatcher {
     /// 一个 dispatch 帧）随强杀与替补一并恢复。
     #[cfg(not(unix))]
     async fn write_cancel_frame(f: &mut CancelStdinFile, force_after_ms: u32, task_id: &str) {
-        let frame = cancel_frame_bytes(force_after_ms, task_id);
+        let frame = match cancel_frame_bytes(force_after_ms, task_id) {
+            Ok(frame) => frame,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to encode cancel frame");
+                return;
+            }
+        };
         let mut dup = match f.try_clone() {
             Ok(dup) => dup,
-            Err(_) => return,
+            Err(e) => {
+                tracing::debug!(error = %e, "failed to duplicate worker stdin for cancel frame");
+                return;
+            }
         };
-        let _ = tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             use std::io::Write as _;
             dup.write_all(&frame)
         })
-        .await;
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "failed to write cancel frame to worker stdin")
+            }
+            Err(e) => tracing::warn!(error = %e, "cancel frame writer task failed"),
+        }
     }
 
     /// 协作结束取消轮询任务并等待其归还写端，返回 `(cancel_stdin, poller 可能已写帧)`。
@@ -1024,15 +1074,15 @@ async fn drain_stderr(stderr: ChildStderr, log_tap: Option<EventTap>) {
 impl TaskDispatcher for ProcessTaskDispatcher {
     async fn dispatch(
         &self,
-        task_id: &str,
-        payload: Vec<u8>,
+        task: &crate::common::TaskDefinition,
         cancel_flag: CancelFlag,
         timeout: Duration,
-    ) -> crate::common::Result<Vec<u8>> {
+    ) -> crate::common::Result<crate::common::TaskOutcome> {
         // MAC 校验失败是外部可触发的事实（伪造/集群密钥不一致），
-        // `verify` 直接返回 `Unauthorized`，无需在此重新归类。
-        // payload 在此之后不再使用，按值传入以走 verify 的零拷贝路径。
-        let verified = crate::common::payload::verify(&self.signing_key, payload)?;
+        // `verify_borrowed` 直接返回 `Unauthorized`，无需在此重新归类。
+        // 借用校验零拷贝：`task.payload` 不再为按值 verify 先 clone 一整份，
+        // 帧写入直接消费剥离 MAC 后的子切片。
+        let verified = crate::common::payload::verify_borrowed(&self.signing_key, &task.payload)?;
         // 领用并发槽位（容量 = 进程池大小），确保公平获取空闲 worker。
         // 守卫负责在 worker 永久丢失且替补失败时 forget 许可收缩信号量。
         // `_` 前缀仅消音「未读」警告：带 Drop 的绑定仍存活到函数结束。
@@ -1064,7 +1114,7 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                 // 在 poller 退出后据此判断 worker stdin 是否可能残留过期 Cancel 帧。
                 let writing = Arc::new(AtomicBool::new(false));
 
-                match worker.send_frame(FRAME_DISPATCH, &verified).await {
+                match worker.send_frame(FRAME_DISPATCH, verified).await {
                     Ok(()) => {
                         // Dispatch 帧写完后再启动 poller：预取消场景下 Cancel 帧
                         // 必然排在 Dispatch 之后。反序会让 Cancel 先到，worker
@@ -1074,7 +1124,7 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                             cancel_flag.clone(),
                             active.clone(),
                             writing.clone(),
-                            task_id.to_string(),
+                            task.id.as_str().to_string(),
                         );
                         break (
                             worker,
@@ -1142,7 +1192,7 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                 )
                 .await;
                 match result {
-                    Ok(Some(body)) => {
+                    Ok(Some((msg_type, body))) => {
                         if cancel_maybe_written {
                             // 取消与完成竞态：Cancel 帧可能已写入该 worker 的 stdin，
                             // 复用会让残留帧误杀下一任务，回收并替补。
@@ -1155,7 +1205,7 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                         } else {
                             self.release_worker(worker);
                         }
-                        Ok(body)
+                        outcome_from_frame(msg_type, body)
                     }
                     Ok(None) => {
                         // EOF：worker 崩溃退出。替补后返回错误。
@@ -1199,7 +1249,17 @@ impl TaskDispatcher for ProcessTaskDispatcher {
                 }
                 Err(ActantError::Cancelled("task cancelled".into()))
             }
-            _ = tokio::time::sleep(timeout) => {
+            _ = async {
+                // timeout == Duration::ZERO 表示「无硬超时」（与
+                // `default_task_timeout_ms = 0` 的文档口径一致）：pending
+                // 永不完成，跳过硬超时臂。若用 sleep(0)，首次 poll 即到期，
+                // 每个任务 spawn 即被秒杀。
+                if timeout.is_zero() {
+                    std::future::pending::<()>().await
+                } else {
+                    tokio::time::sleep(timeout).await
+                }
+            } => {
                 Self::deactivate(
                     &active,
                     shutdown_tx,
@@ -1227,17 +1287,41 @@ impl TaskDispatcher for ProcessTaskDispatcher {
         self.shutting_down.store(true, Ordering::Release);
         // 取出全部空闲 worker 并强杀。start_kill 只投递终止信号，必须 spawn wait()
         // 消费终止状态回收子进程，否则留下僵尸进程。调用方保证关闭前排空在途
-        // 任务，且 shutdown 在 tokio 运行时上下文中执行（与 spawn_one 一致）。
+        // 任务；shutdown 须在 tokio 运行时上下文中执行——Rust 嵌入方在非 async
+        // 上下文调用时 spawn 会 panic（违反"库代码不 panic"），降级为依赖
+        // kill_on_drop 兜底（子进程随 Child drop 终止，无僵尸进程）。
         let workers = std::mem::take(&mut *self.free_workers.lock());
+        let in_runtime = tokio::runtime::Handle::try_current().is_ok();
         for mut w in workers {
             if let Err(e) = w.child.start_kill() {
                 tracing::warn!(error = %e, "failed to kill idle worker on shutdown");
             }
-            tokio::spawn(async move {
-                if let Err(e) = w.child.wait().await {
-                    tracing::warn!(error = %e, "failed to reap worker on shutdown");
+            if in_runtime {
+                tokio::spawn(async move {
+                    if let Err(e) = w.child.wait().await {
+                        tracing::warn!(error = %e, "failed to reap worker on shutdown");
+                    }
+                });
+            } else {
+                // 无 tokio 上下文的嵌入方：临时单线程 runtime 阻塞收割
+                // （shutdown 一次性路径，代价可接受），避免僵尸进程残留。
+                match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(rt) => {
+                        if let Err(e) = rt.block_on(w.child.wait()) {
+                            tracing::warn!(error = %e, "failed to reap worker on shutdown");
+                        }
+                    }
+                    Err(e) => {
+                        // runtime 构建失败：依赖 kill_on_drop 兜底（子进程随
+                        // Child drop 被 SIGKILL；僵尸进程由本进程退出时回收）。
+                        tracing::warn!(
+                            error = %e,
+                            "no tokio context and temp runtime unavailable;                              relying on kill_on_drop for worker cleanup"
+                        );
+                        drop(w.child);
+                    }
                 }
-            });
+            }
         }
     }
 }

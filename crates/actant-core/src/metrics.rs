@@ -48,6 +48,7 @@ struct Instruments {
 
     // -- Gossip 计数器 --
     gossip_updates_dropped: Counter<u64>,
+    self_injected_events_dropped: Counter<u64>,
 
     // -- 故障转移计数器 --
     heartbeats_sent: Counter<u64>,
@@ -188,6 +189,12 @@ impl Instruments {
                 .u64_counter("actant.gossip.updates.dropped")
                 .with_description(
                     "Gossip updates dropped (stale, oversized, unauthorized, or lagged)",
+                )
+                .build(),
+            self_injected_events_dropped: meter
+                .u64_counter("actant.network.self_injected.dropped")
+                .with_description(
+                    "Self-injected events dropped because the network event channel was full",
                 )
                 .build(),
 
@@ -366,7 +373,9 @@ impl Instruments {
                 .build(),
             event_bridge_ms: meter
                 .u64_histogram("actant.event_bridge.latency_ms")
-                .with_description("Event bridge conversion and callback latency in ms")
+                .with_description(
+                    "Event bridge conversion and callback latency per delivered batch in ms",
+                )
                 .build(),
             actor_handle_message_ms: meter
                 .u64_histogram("actant.actor.handle_message_ms")
@@ -429,9 +438,8 @@ fn instruments() -> Arc<Instruments> {
 /// 与 OTLP exporter（push 模型）共存，所有 instrument 都会同时报告到两端。
 ///
 /// 由 `PyRuntimeCore::start()` 调用。幂等：同一进程内首次成功初始化生效，
-/// 后续调用直接返回。指标管道是进程级资源（全局 provider + OTLP 周期导出
-/// 线程）；重复调用会全局替换 provider 且旧 provider 永不 shutdown，逐次
-/// 泄漏一个后台线程与 exporter。
+/// 后续调用直接返回——指标管道是进程级资源（全局 provider + OTLP 周期导出
+/// 线程），重复初始化不会替换也不重建任何 provider。
 ///
 /// 返回 `Err` 而非 panic，使调用方能在指标管道无法构建时以适当的错误类型
 /// 上报（映射为 `ActantError::Metrics` → `MetricsError`）。初始化失败时
@@ -590,6 +598,11 @@ pub fn inc_gossip_updates_dropped() {
     instruments().gossip_updates_dropped.add(1, &[]);
 }
 
+/// 本地注入事件（超时取消回环）因事件通道满而被丢弃的计数。
+pub fn inc_self_injected_events_dropped() {
+    instruments().self_injected_events_dropped.add(1, &[]);
+}
+
 pub fn inc_heartbeats_sent() {
     instruments().heartbeats_sent.add(1, &[]);
 }
@@ -628,7 +641,7 @@ pub fn inc_actors_failed() {
 ///
 /// `reason` 是固定枚举（`exited` / `probe_failed` / `dispatch_write_failed` /
 /// `result_read_error` / `cancel_race` / `cancel_grace_exceeded` /
-/// `hard_timeout`），保证标签基数有界。
+/// `hard_timeout` / `eof`），保证标签基数有界。
 pub fn inc_worker_process_lost(reason: &'static str) {
     instruments()
         .worker_process_lost

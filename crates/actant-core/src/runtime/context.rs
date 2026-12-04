@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::common::wire::{CancelBroadcast, WireMessage, TOPIC_CANCEL};
-use crate::common::{ActantConfig, ActantError, ActorId, NodeId};
+use crate::common::{ActantConfig, ActantError, ActorId, NodeId, TaskDefinition, TaskId};
 use crate::runtime::actor::ActorSystem;
-use crate::runtime::blobs::BlobStore;
 use crate::runtime::capability::CapabilityRuntime;
 use crate::runtime::dispatcher::TaskDispatcher;
 use crate::runtime::events::{EventTap, TaskLifecycleEvent, TaskResultFeed};
@@ -76,8 +75,6 @@ pub struct Runtime {
     /// [`Self::take_result_receiver`] 一次性取走；二次取取得 `None`。
     result_rx: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TaskLifecycleEvent>>>,
     task_dispatcher: Arc<dyn TaskDispatcher>,
-    /// blob 原语 facade；未启用 blob 存储时为 `None`。
-    blobs: Option<Arc<BlobStore>>,
     /// 编排器只读句柄（builder 装配后注入）。供绑定层在 actor 之外做
     /// 阻塞式等待点 park，见 [`Runtime::orchestrator_handle`]。
     orchestrator: Option<Orchestrator>,
@@ -104,7 +101,6 @@ impl Clone for Runtime {
             // 恒为 None——只有原始实例能向绑定层交接泵接收端。
             result_rx: parking_lot::Mutex::new(None),
             task_dispatcher: self.task_dispatcher.clone(),
-            blobs: self.blobs.clone(),
             orchestrator: self.orchestrator.clone(),
             background_loop_cancels: self.background_loop_cancels.clone(),
             wire_key: self.wire_key.clone(),
@@ -157,7 +153,6 @@ impl Runtime {
         result_feed: TaskResultFeed,
         result_rx: tokio::sync::mpsc::UnboundedReceiver<TaskLifecycleEvent>,
         task_dispatcher: Arc<dyn TaskDispatcher>,
-        blobs: Option<Arc<BlobStore>>,
     ) -> Self {
         let wire_key = Arc::new(WireKeyOwner {
             node_id: node_id.clone(),
@@ -176,7 +171,6 @@ impl Runtime {
             result_feed,
             result_rx: parking_lot::Mutex::new(Some(result_rx)),
             task_dispatcher,
-            blobs,
             orchestrator: None,
             background_loop_cancels: Arc::new(BackgroundCancels::new(Vec::new())),
             wire_key,
@@ -213,6 +207,50 @@ impl Runtime {
 
     pub fn worker(&self) -> Option<&Arc<Worker>> {
         self.worker.as_ref()
+    }
+
+    /// 直接提交一个原始任务到本地调度器（Rust 嵌入方的提交入口）。
+    ///
+    /// 仅接受独立任务（`workflow_id` 必须为 `None`）；工作流节点走
+    /// `orchestrator` 的提交入口，混入调度器会让结果找不到对应工作流。
+    ///
+    /// 只补齐结果路由所需的源节点元数据：`origin_node` 恒为本节点，
+    /// `origin_endpoint_addr` 在调用方未指定时取本节点可直连地址（解析失败
+    /// 记为 `None` 并告警，与工作流派发同一降级语义）。`payload` 原样透传：
+    /// 内核不解释载荷语义，也不负责签名——启用 `payload_signing_key` 的部署
+    /// 需由调用方先经 [`crate::common::payload::sign`] 处理。
+    ///
+    /// 任务经 Worker 的调度器入队，由既有执行循环派发；返回值仅表示**已入队**，
+    /// 不代表开始执行。调用前须已按框架契约启动 `Worker::run()`（仅入队不会
+    /// 自行启动执行循环）。调度器关闭或队列容量不足时返回错误。
+    pub async fn submit_job(&self, mut task: TaskDefinition) -> crate::common::Result<TaskId> {
+        let worker = self.worker.as_ref().ok_or_else(|| {
+            ActantError::InvalidState("runtime has no worker to accept jobs".into())
+        })?;
+        if task.workflow_id.is_some() {
+            return Err(ActantError::Task(
+                "submit_job accepts standalone jobs only; workflow nodes must go through the orchestrator"
+                    .into(),
+            ));
+        }
+        task.origin_node = Some(self.node_id.clone());
+        if task.origin_endpoint_addr.is_none() {
+            task.origin_endpoint_addr = match self.network.listen_addresses() {
+                Ok(addresses) => Some(addresses.endpoint_addr),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "raw job origin endpoint address unavailable; result delivery falls back to node_id"
+                    );
+                    None
+                }
+            };
+        }
+        let task_id = task.id.clone();
+        worker.scheduler_clone().enqueue(task).await?;
+        // 与 Python 直提路径同一指标口径：成功入队才计数。
+        crate::metrics::inc_tasks_submitted();
+        Ok(task_id)
     }
 
     pub(crate) fn set_worker(&mut self, worker: Arc<Worker>) {
@@ -253,13 +291,11 @@ impl Runtime {
         self.result_rx.lock().take()
     }
 
+    /// 只读访问注入的 dispatcher。仅测试构建编译（本 crate 单测或
+    /// `test-support` feature）：生产路径经 Worker 持有同一 Arc，无需再暴露。
+    #[cfg(any(test, feature = "test-support"))]
     pub fn task_dispatcher(&self) -> &Arc<dyn TaskDispatcher> {
         &self.task_dispatcher
-    }
-
-    /// blob 原语 facade 句柄；未启用 blob 存储时为 `None`。
-    pub fn blobs(&self) -> Option<&Arc<BlobStore>> {
-        self.blobs.as_ref()
     }
 
     /// 订阅跨节点任务取消广播话题。
@@ -348,8 +384,9 @@ impl Runtime {
             .stop_timeout(&self.workflow_actor_id, stop_timeout)
             .await;
 
-        // 4. 关闭任务分发器线程池（等待在途任务完成或超时放弃 join）。
-        //    必须在 Actor / 后台循环停止后、网络关闭前执行：线程池中的任务
+        // 4. 关闭任务分发器（只回收空闲 worker；在途 dispatch 由各自结束
+        //    路径发现 shutting_down 后自行终止，不等待、不 join）。
+        //    必须在 Actor / 后台循环停止后、网络关闭前执行：分发中的任务
         //    handler 可能访问 network / capability 等共享资源。
         self.task_dispatcher.shutdown();
 

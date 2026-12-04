@@ -22,17 +22,24 @@ def _echo(value: str) -> str:
 
 
 class _CallbackSink:
-    """收集回调事件的线程安全容器。"""
+    """收集回调事件的线程安全容器。
+
+    结果泵按批投递（``callback(list[_TaskCompletion])``），本容器展开批内
+    每条事件，便于断言任务级 FIFO 与 fan-out 不丢不重。
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._events: list[tuple[str, str | None]] = []
 
-    def __call__(self, completion: object) -> None:
-        state = getattr(completion, "state", None)
-        task_id = getattr(completion, "task_id", None)
+    def __call__(self, completions: object) -> None:
         with self._lock:
-            self._events.append((str(state), str(task_id) if task_id else None))
+            for completion in completions:  # type: ignore[union-attr]
+                state = getattr(completion, "state", None)
+                task_id = getattr(completion, "task_id", None)
+                self._events.append(
+                    (str(state), str(task_id) if task_id else None)
+                )
 
     def states_for(self, task_id: str) -> list[str]:
         with self._lock:
@@ -76,5 +83,10 @@ def test_result_pump_fans_out_to_multiple_callbacks() -> None:
         # fan-out 不重不漏：同一终态事件两个回调各恰好收到一次 Completed。
         assert first.states_for(task_id).count("Completed") == 1
         assert second.states_for(task_id).count("Completed") == 1
+
+        # 结算按 task_id 分片（同任务恒定同片）：Started→终态的任务级 FIFO
+        # 不得因分片并行而乱序。
+        assert first.states_for(task_id) == ["Running", "Completed"]
+        assert second.states_for(task_id) == ["Running", "Completed"]
     finally:
         rt.stop()

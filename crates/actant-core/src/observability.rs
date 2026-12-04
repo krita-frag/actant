@@ -10,8 +10,8 @@
 //! - `ACTANT_TOKIO_CONSOLE` — 设为非 `0` 值（惯例 `1`）时启用
 //!   `console-subscriber`（需 `tokio-console` feature）。
 
-#[cfg(feature = "tokio-console")]
-use tracing_subscriber::prelude::*;
+use tracing_subscriber::layer::Layer as _;
+use tracing_subscriber::layer::SubscriberExt;
 
 /// 初始化可观测性子系统。幂等：重复调用无额外副作用。
 ///
@@ -41,13 +41,22 @@ fn console_requested() -> bool {
 }
 
 /// 构造 fmt + env-filter subscriber；两个 init 入口共用同一构造。
-fn build_subscriber() -> impl tracing::Subscriber + Send + Sync + 'static {
-    tracing_subscriber::fmt()
-        .with_env_filter(
+///
+/// 基于 `registry()` 组合而非 `fmt().finish()`：registry 实现了
+/// `LookupSpan`，返回类型显式声明该 bound 后 `tokio-console` feature 的
+/// console layer 才能与本 subscriber 叠加（`Layer::with` 要求
+/// `S: Subscriber + for<'a> LookupSpan<'a>`）。
+fn build_subscriber() -> impl tracing::Subscriber
+       + for<'a> tracing_subscriber::registry::LookupSpan<'a>
+       + Send
+       + Sync
+       + 'static {
+    tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer().with_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .finish()
+        ),
+    )
 }
 
 fn init_tracing() {

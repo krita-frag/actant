@@ -6,6 +6,8 @@ use rkyv::Archive;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::placement::Placement;
+
 /// 为 ID 新类型生成统一访问器与 trait 实现。
 ///
 /// 内部字符串为 `pub`：core 需直接读取（日志/格式化/测试断言），
@@ -228,21 +230,14 @@ pub struct TaskDefinition {
     /// 源节点的 Iroh endpoint 地址，用于直连结果投递。
     #[serde(default)]
     pub origin_endpoint_addr: Option<String>,
-    /// 任务放置诉求：标签选择器。
+    /// 任务放置声明：`where` 条件与 `needs` 资源申请。
     ///
-    /// 每项为 `key`（要求节点具备该标签键）或 `key=value`（要求键值精确匹配）。
-    /// 语义中性——核心只做字符串比较，不解释标签的业务含义。空表示无诉求。
+    /// 语义中性——核心只求值表达式与原子扣减计数，不解释键的业务含义。
+    /// 空放置对任意可执行节点成立。语法与求值语义见
+    /// [`crate::common::placement`]。
     #[serde(default)]
-    pub tags: Vec<String>,
-    /// 任务执行所需的命名配额（单维）。
-    ///
-    /// 执行节点按 `ActantConfig.node_quotas` 声明的容量在本地原子扣减；
-    /// 耗尽时延后重入队（配额归还时提前唤醒等待者），超过
-    /// `starvation_timeout_ms` 仍未获得则转 Failed。`None` 表示不占用配额。
-    /// 多维资源不进核心。
-    #[serde(default)]
-    pub quota: Option<String>,
-    /// `target_node` 是否为调用方的持久指定（如 `Task.submit_to`）。
+    pub placement: Placement,
+    /// `target_node` 是否为调用方的持久指定（如 `Task.submit(target=...)`）。
     ///
     /// `false` 表示 `target_node` 可能是路由器的一次性放置决策：配额等节点级
     /// 资源暂不可用时任务可清空目标重新参与路由。`true` 时配额延后不会覆盖
@@ -320,6 +315,30 @@ impl ActorMessage {
     }
 }
 
+/// 一次任务的语义结局。**同一类型贯穿三条链路**：dispatcher 产出 → 结果回灌
+/// （actor 消息）→ 跨节点 wire。三个环节都只需要"成功 / 失败 / 取消"这一层
+/// 语义，各自维护一份同形枚举只会让转换点成为漂移源。
+///
+/// 内核只按变体分流、**不解析载荷**：载荷是宿主语言（Python / 任意 worker
+/// 语言）编码的字节。这样 Rust 嵌入方与自研后端适配器不必各自约定「业务失败
+/// 返回什么」，内核也不会把失败帧当成功结果一路投递到终态。
+///
+/// 判定来源是 stdio 帧的 `msg_type`（见 `runtime::dispatcher` 的 `FRAME_RESULT*`），
+/// 不依赖反序列化：worker 崩溃、超时、取消等基础设施失败仍以 `Err` 返回，
+/// 与本枚举区分。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TaskOutcome {
+    /// 任务函数成功返回。载荷是宿主语言编码的结果帧。
+    Completed(Vec<u8>),
+    /// 任务函数失败。`error` 是 worker 侧给出的可读摘要（内核直接用作
+    /// `TaskCompletion::error`，不解析载荷）；`payload` 是宿主语言编码的异常
+    /// 帧，提交方据此还原**同一异常类型**。
+    Failed { error: String, payload: Vec<u8> },
+    /// 任务被取消（worker 观察到取消后自我终止，或内核在宽限期后强杀）。
+    /// 取消不需要载荷：提交方的取消语义由终态本身表达，不还原异常。
+    Cancelled,
+}
+
 #[derive(Debug, Clone)]
 pub enum TaskCompletion {
     Completed {
@@ -340,6 +359,12 @@ pub enum TaskCompletion {
         task_id: TaskId,
         task_name: String,
         error: String,
+        /// 宿主语言编码的异常帧，供提交方还原原异常类型。
+        ///
+        /// 为空表示「只有文本」：dispatcher panic、超时强杀、执行节点失联等
+        /// 内核侧失败没有 worker 载荷；跨节点失败经 wire 携带完整帧后同样落
+        /// 在本地结算里。
+        payload: Vec<u8>,
         target_node: Option<NodeId>,
         attempt: u32,
     },
@@ -416,7 +441,6 @@ impl ActorErrorKind {
         match self {
             Self::Storage => "storage",
             Self::StorageIo => "storage_io",
-            Self::Heed => "heed",
             Self::Network => "network",
             Self::Serialization => "serialization",
             Self::Actor => "actor",
@@ -439,14 +463,13 @@ impl ActorErrorKind {
 
 /// Actor 间错误种类。
 ///
-/// 与 [`ActantError`] 的变体一一对应，但专门用于跨 Actor 边界序列化。
+/// 与 [`crate::common::ActantError`] 的变体一一对应，但专门用于跨 Actor 边界序列化。
 /// 使用 `snake_case` 保证 wire 格式稳定可读。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorErrorKind {
     Storage,
     StorageIo,
-    Heed,
     Network,
     Serialization,
     Actor,
@@ -471,7 +494,6 @@ impl From<&crate::common::ActantError> for ActorErrorEnvelope {
         let (kind, message) = match err {
             ActantError::Storage(m) => (ActorErrorKind::Storage, m.clone()),
             ActantError::StorageIo(e) => (ActorErrorKind::StorageIo, e.to_string()),
-            ActantError::Heed(e) => (ActorErrorKind::Heed, e.to_string()),
             ActantError::Network(m) => (ActorErrorKind::Network, m.clone()),
             ActantError::Serialization(m) => (ActorErrorKind::Serialization, m.clone()),
             ActantError::Actor(m) => (ActorErrorKind::Actor, m.clone()),
@@ -504,11 +526,6 @@ impl From<ActorErrorEnvelope> for crate::common::ActantError {
         match envelope.kind {
             ActorErrorKind::Storage => Self::Storage(envelope.message),
             ActorErrorKind::StorageIo => Self::StorageIo(std::io::Error::other(envelope.message)),
-            // heed::Error 为非序列化的源错误类型，跨 Actor 边界后无法重建原
-            // 变体——降级为 `Actor` 并保留 `heed: ` 前缀。正向映射
-            //（`ActantError::Heed` → `ActorErrorKind::Heed`）不受影响，错误
-            // kind 字符串仍为 `heed`，Python 侧据此映射存储后端异常。
-            ActorErrorKind::Heed => Self::Actor(format!("heed: {}", envelope.message)),
             ActorErrorKind::Network => Self::Network(envelope.message),
             ActorErrorKind::Serialization => Self::Serialization(envelope.message),
             ActorErrorKind::Actor => Self::Actor(envelope.message),
@@ -611,13 +628,6 @@ pub struct HlcTimestamp {
 }
 
 impl HlcTimestamp {
-    pub fn zero() -> Self {
-        Self {
-            wall_time: 0,
-            logical: 0,
-        }
-    }
-
     pub fn wall_time(&self) -> u64 {
         self.wall_time
     }
@@ -697,7 +707,9 @@ impl HybridLogicalClock {
             inner.last_time = physical;
             inner.logical = 0;
         } else {
-            inner.logical += 1;
+            // 饱和而非回绕：同一 wall_time 粒度内超过 2^32 次 tick 属极端边界
+            // （时钟停滞/回拨叠加超高频事件），回绕会破坏 EventId 唯一性。
+            inner.logical = inner.logical.saturating_add(1);
         }
 
         HlcTimestamp {
@@ -750,14 +762,23 @@ pub struct DagNode {
     /// 任务优先级（有符号整数）。数值越高越紧急。
     #[serde(default)]
     pub priority: i32,
-    /// 任务放置诉求：标签选择器，随节点派发为 `TaskDefinition::tags`。
+    /// 任务放置声明，随节点派发为 `TaskDefinition::placement`。
     ///
-    /// 每项为 `key` 或 `key=value`，与执行节点的 `node_labels` 匹配后才允许放置。
+    /// `where` 条件与 `needs` 资源申请的统一载体，语法与求值语义见
+    /// [`crate::common::placement`]。空放置对任意可执行节点成立。
     #[serde(default)]
-    pub tags: Vec<String>,
-    /// 任务执行所需的命名配额（单维），随节点派发为 `TaskDefinition::quota`。
+    pub placement: Placement,
+    /// 数据依赖：派发前把这些任务的结果字节前置到载荷（按此顺序编号）。
+    ///
+    /// 载荷本身仍是宿主编码的不透明字节；内核只做**字节搬运**，不解析语义。
+    /// 宿主在载荷里留出占位（Python 侧是 `_DeferredInput(index)`），worker
+    /// 执行前按同一下标取值——声明式图因此不必在提交时就知道上游结果。
+    ///
+    /// 这些 id 必须同时是 DAG 前驱（数据依赖蕴含顺序依赖）：否则节点可能在
+    /// 上游完成前就绪，派发时取不到结果。`submit_dag` 的 `DependsOn` 会自动
+    /// 补边；手写 DAG 的调用方需自行保证。
     #[serde(default)]
-    pub quota: Option<String>,
+    pub inputs: Vec<TaskId>,
 }
 
 /// 工作流提交的不可变描述（`JournalEvent::Submitted` 载荷）。

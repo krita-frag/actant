@@ -3,9 +3,8 @@
 # 文档：https://github.com/RustSec/rustsec/blob/main/cargo-audit/audit.toml.example
 
 [advisories]
-# 已处理：移除 pprof、升级 crossbeam-epoch、升级 plist/quick-xml、
-# 禁用 heed 默认 features、禁用 postcard 默认 features。
-# 剩余均为上游传递依赖暂无法升级的信息性警告：
+# 仅保留无法通过升级消除的上游传递依赖警告；每条注明依赖链与豁免理由。
+# 可消除项（直接依赖升级 / feature 关闭）一律不登记，靠升级解决。
 ignore = [
     # paste 1.0.15 已由作者声明停止维护。
     # 当前通过 netlink-packet-core 0.8.1 -> netwatch 0.19.1 -> netdev 0.45.0 -> iroh 1.0.2

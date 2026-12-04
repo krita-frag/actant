@@ -1,7 +1,8 @@
-//! Unit tests extracted from `src/runtime/actor.rs`.
+//! Unit tests extracted from `src/runtime/actor/traits.rs`.
 //! Compiled via `#[path]` attribute — retains `super::` access to private items.
 
 use super::*;
+use crate::runtime::actor::mailbox::MailboxRegistry;
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -11,7 +12,6 @@ use crate::common::{
     ActantError, ActorConfig, ActorId, ActorMessage, ActorMessageResult, ActorStatus, MessageId,
     NodeId, Result,
 };
-use crate::runtime::events::EventTap;
 
 struct EchoActor {
     received: Arc<StdMutex<Vec<String>>>,
@@ -106,8 +106,8 @@ async fn spawn_duplicate_actor_returns_already_exists() {
 
 /// on_start 是 await 点；同一 actor_id 的并发 spawn 只能有一个成功。
 ///
-/// 旧实现先 `contains_key`、再 await on_start、最后 insert，两个并发
-/// spawn 会同时通过判重并互相覆盖 mailbox / actors 条目。
+/// 若先 `contains_key`、再 await on_start、最后 insert，两个并发 spawn
+/// 会同时通过判重并互相覆盖 mailbox / actors 条目。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_spawn_same_id_allows_only_one() {
     struct BlockingStartActor {
@@ -494,6 +494,25 @@ async fn with_config_sets_mailbox_capacity() {
     assert_eq!(system.config.mailbox_capacity, 16);
 }
 
+/// 零容量是非法配置：`with_config` 无返回值，spawn 必须在建立 mailbox 前
+/// fail-closed，而不是静默替换为默认值（`mpsc::channel(0)` 会 assert panic）。
+#[tokio::test]
+async fn spawn_rejects_zero_mailbox_capacity() {
+    let system = ActorSystem::new().with_config(ActorConfig {
+        mailbox_capacity: 0,
+        ..Default::default()
+    });
+    let (actor, _) = EchoActor::new();
+    let err = system
+        .spawn(ActorId::from("zero-mailbox"), actor)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ActantError::Config(_)),
+        "zero mailbox capacity must fail closed, got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn with_node_id_stores_node_id() {
     let system = ActorSystem::new().with_node_id(NodeId::from("node-1"));
@@ -507,26 +526,6 @@ async fn mailbox_send_to_unknown_actor_returns_error() {
     let msg = ActorMessage::new(target.clone(), "ping".into(), b"payload".to_vec());
     let err = registry.send(&target, msg).await.unwrap_err();
     assert!(err.to_string().contains("not found in mailbox registry"));
-}
-
-// ───────────────────────── ActorSystem builder 方法测试 ─────────────────────────
-
-#[tokio::test]
-async fn with_tap_stores_tap() {
-    let tap = EventTap::new();
-    let system = ActorSystem::new().with_tap(tap.clone());
-    // 注入的 tap 应替换默认 tap：经 system 发布的生命周期错误
-    // 可被 tap 订阅者收到。
-    let mut rx = tap.subscribe();
-    system.emit_lifecycle_error(crate::common::ActorId::from("a".to_string()), "boom".into());
-    let ev = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-        .await
-        .expect("recv in time")
-        .expect("event present");
-    assert!(matches!(
-        ev,
-        crate::runtime::events::TapEvent::ActorLifecycleError { error, .. } if error.as_ref() == "boom"
-    ));
 }
 
 // ───────────────────────── stop_timeout 测试 ─────────────────────────

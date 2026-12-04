@@ -8,10 +8,13 @@ use std::sync::Arc;
 
 use crate::common::{ActantConfig, ActantError, NodeId, Result, WorkflowId};
 use crate::runtime::network::Transport;
-use crate::runtime::state::event_log::EventLog;
+use crate::runtime::state::log::EventLog;
 use crate::runtime::state::Store;
 
 use super::types::{OrchestratorState, SlotState, WorkflowSlot};
+use crate::runtime::workflow::semantics::{
+    GraphSemantics, GraphSemanticsRegistry, GraphSemanticsSpec,
+};
 
 pub struct Orchestrator {
     pub(crate) state: Arc<OrchestratorState>,
@@ -28,9 +31,9 @@ pub struct Orchestrator {
     /// 2. 经 [`Transport::inject_local_event`] 把同一份字节自投递回本节点事件
     ///    通道——覆盖**本节点**执行的任务。
     ///
-    /// 第 2 条曾经是想当然的：gossip 广播只投递给邻居、**不发回发送者**，所以
-    /// 只做广播时本节点自己的在途任务不会被取消（工作流已 `Failed`，而阻塞在
-    /// 任务等待上的 flow 体永久挂起）。自投递后本地与远端走同一段路由代码。
+    /// gossip 广播只投递给邻居、**不发回发送者**；因此第 2 条自投递不可省略，
+    /// 否则本节点自己的在途任务不会被取消（工作流已 `Failed`，而阻塞在任务
+    /// 等待上的 flow 体永久挂起）。自投递让本地与远端走同一段路由代码。
     ///
     /// [`Transport::inject_local_event`]: crate::runtime::network::Transport::inject_local_event
     pub(crate) network: Option<Arc<dyn Transport>>,
@@ -39,6 +42,11 @@ pub struct Orchestrator {
     /// 热路径上读取，逐次 `listen_addresses()`（postcard 序列化 + HEXLOWER
     /// 编码）是纯浪费。解析失败不缓存（网络就绪前失败属正常，成功后写入）。
     pub(crate) origin_endpoint_cache: parking_lot::Mutex<Option<String>>,
+    /// 具名图语义注册表（装配期注入，热路径只做一次查表）。
+    ///
+    /// 内置三种由 `resolve` 直接构造，本表只放宿主注册的实现；工作流经
+    /// `Dag::graph_semantics` 选择，跟着 DAG 一起跨节点传输。
+    pub(crate) graph_semantics: Arc<GraphSemanticsRegistry>,
 }
 
 impl Clone for Orchestrator {
@@ -53,6 +61,7 @@ impl Clone for Orchestrator {
             origin_endpoint_cache: parking_lot::Mutex::new(
                 self.origin_endpoint_cache.lock().clone(),
             ),
+            graph_semantics: self.graph_semantics.clone(),
         }
     }
 }
@@ -67,7 +76,57 @@ impl Orchestrator {
             node_id: None,
             network: None,
             origin_endpoint_cache: parking_lot::Mutex::new(None),
+            graph_semantics: Arc::new(GraphSemanticsRegistry::new()),
         }
+    }
+
+    /// 注册一个具名图语义实现，供 `Dag::graph_semantics = Named(..)` 选择。
+    pub fn with_graph_semantics(
+        mut self,
+        name: impl Into<String>,
+        semantics: Arc<dyn GraphSemantics>,
+    ) -> Result<Self> {
+        Arc::make_mut(&mut self.graph_semantics).register(name, semantics)?;
+        // 恢复先于装配（`Orchestrator::recover` 早于 builder 注入），已加载的
+        // 工作流此刻挂的还是回落实现。注册后重挂一遍，并按新配额重建就绪
+        // 计数——`Quorum(2)` 与 `AllOf` 的 `pending` 初值不同，只换实现不换
+        // 计数会让合流节点永远等不齐。
+        for entry in self.state.slots.iter() {
+            let mut slot = entry.value().write();
+            if slot.state != SlotState::Ready || slot.dag.nodes().next().is_none() {
+                continue;
+            }
+            let spec = slot.dag.graph_semantics.clone();
+            let Some(resolved) = self.graph_semantics.resolve(&spec) else {
+                tracing::warn!(
+                    workflow = %slot.execution.workflow_id.as_str(),
+                    semantics = %spec.as_str(),
+                    "graph semantics still unregistered after injection"
+                );
+                continue;
+            };
+            slot.execution.attach_graph_semantics(Some(resolved));
+            slot.pending = super::persistence::rebuild_pending(&slot.dag, &slot.execution);
+        }
+        Ok(self)
+    }
+
+    /// 按 DAG 声明的语义解析实现。
+    ///
+    /// 未知名字是**配置错误**，不是「回落到默认」：静默降级会让同一份 DAG
+    /// 在不同节点上跑出不同结果，而故障转移恰恰会把 DAG 送到另一台机器。
+    pub(crate) fn resolve_graph_semantics(
+        &self,
+        spec: &GraphSemanticsSpec,
+    ) -> Result<Arc<dyn GraphSemantics>> {
+        if let Some(semantics) = self.graph_semantics.resolve(spec) {
+            return Ok(semantics);
+        }
+        Err(ActantError::Config(format!(
+            "graph semantics {:?} is not registered on this node; \
+             register it with `with_graph_semantics` before submitting",
+            spec.as_str()
+        )))
     }
 
     pub fn with_node_id(mut self, node_id: NodeId) -> Self {
@@ -135,8 +194,8 @@ impl Orchestrator {
         &self,
         workflow_id: &WorkflowId,
         action: &str,
-    ) -> Result<dashmap::mapref::one::Ref<'_, WorkflowId, WorkflowSlot>> {
-        let slot = self.state.slots.get(workflow_id).ok_or_else(|| {
+    ) -> Result<impl std::ops::Deref<Target = WorkflowSlot>> {
+        let slot = self.state.lock_slot_read(workflow_id).ok_or_else(|| {
             ActantError::NotFound(format!("workflow {} not found", workflow_id.as_str()))
         })?;
         if slot.state != SlotState::Ready {
@@ -153,8 +212,8 @@ impl Orchestrator {
         &self,
         workflow_id: &WorkflowId,
         action: &str,
-    ) -> Result<dashmap::mapref::one::RefMut<'_, WorkflowId, WorkflowSlot>> {
-        let slot = self.state.slots.get_mut(workflow_id).ok_or_else(|| {
+    ) -> Result<impl std::ops::DerefMut<Target = WorkflowSlot>> {
+        let slot = self.state.lock_slot_write(workflow_id).ok_or_else(|| {
             ActantError::NotFound(format!("workflow {} not found", workflow_id.as_str()))
         })?;
         if slot.state != SlotState::Ready {

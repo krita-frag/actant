@@ -220,12 +220,17 @@ class TestAsyncEffects:
         with actant.use_runtime(rt), pytest.raises(TypeError, match=r"items\[0\]"):
             await actant.perform_batch(["not-a-tuple"])  # type: ignore[list-item]
 
+    async def test_perform_batch_async_rejects_non_str_name(self) -> None:
+        rt = Runtime()
+        with actant.use_runtime(rt), pytest.raises(TypeError, match=r"items\[0\]\[0\]"):
+            await actant.perform_batch([(1, "x")])  # type: ignore[list-item]
+
     async def test_perform_batch_async_empty_returns_empty_without_runtime(self) -> None:
         # 空批次是合法 no-op：不要求活跃 Runtime 或事件循环。
         assert await actant.perform_batch([]) == []
 
-    async def test_gather_rejects_non_async_result(self) -> None:
-        with pytest.raises(TypeError, match=r"handles\[0\]"):
+    async def test_gather_rejects_non_future(self) -> None:
+        with pytest.raises(TypeError, match=r"futures\[0\]"):
             await actant.gather("not-a-handle")  # type: ignore[arg-type]
 
     async def test_perform_batch_records_all_entries_in_one_call(

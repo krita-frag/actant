@@ -164,6 +164,22 @@ def test_workflow_config_defaults_match_rust() -> None:
         )
 
 
+def test_default_pool_name_matches_rust() -> None:
+    """缺省执行池名在 Rust 与 Python 两侧必须一致。
+
+    池名同时是节点配额键与任务 claim 键；两侧字符串漂移会让未声明 ``pool=``
+    的任务静默路由失败，因此在单元测试层锁死。
+    """
+    from actant._internal.pool import DEFAULT_POOL_NAME
+
+    rust = (ROOT / "crates" / "actant-common" / "src" / "common" / "config.rs").read_text()
+    match = re.search(r'pub const DEFAULT_WORKER_POOL: &str = "([^"]+)"', rust)
+    assert match is not None, "config.rs 缺少 DEFAULT_WORKER_POOL"
+    assert match.group(1) == DEFAULT_POOL_NAME, (
+        f"Rust DEFAULT_POOL_NAME={match.group(1)!r} 与 Python {DEFAULT_POOL_NAME!r} 不一致"
+    )
+
+
 def test_failover_timing_defaults_match_docs() -> None:
     """`failover.md`「时间参数」表的默认值必须等于 `FailoverConfig::default`。
 

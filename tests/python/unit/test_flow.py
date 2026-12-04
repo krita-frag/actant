@@ -1,8 +1,9 @@
 """``actant._internal.flow`` 私有辅助函数单元测试（不依赖 Runtime）。"""
 from __future__ import annotations
 
-import asyncio
+import gc
 import importlib
+import os
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,14 @@ def test_host_lock_is_per_data_dir(tmp_path: Path) -> None:
     assert first is same
     assert first is not other
 
+    # 弱引用缓存：没有调用方持有锁时条目可被回收，不随 data_dir 数量无界增长。
+    key = os.path.realpath(str(tmp_path / "c"))
+    transient = _flow_module._host_lock(_Runtime(str(tmp_path / "c")))
+    assert key in _flow_module._HOST_LOCKS
+    del transient
+    gc.collect()
+    assert key not in _flow_module._HOST_LOCKS
+
 
 def test_host_once_isolates_poison_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
     """单条工作流的准备失败不得中断整轮，后续工作流仍被驱动。"""
@@ -69,6 +78,8 @@ def test_host_once_isolates_poison_workflow(monkeypatch: pytest.MonkeyPatch) -> 
         failure_strategy = None
         version = 0
         is_async = False
+        where_expr = None
+        placement_wait_ms = None
 
     class _Driver:
         def __init__(self) -> None:
@@ -98,31 +109,6 @@ def test_large_flow_result_async_threshold() -> None:
     assert not _flow_module._should_persist_flow_result_async(b"x" * 1024)
 
 
-def test_async_wait_awaits_result_save_before_completed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    order: list[str] = []
-
-    class _Runtime:
-        def get_workflow_state_summary(self, workflow_id: str) -> dict[str, str]:
-            return {"state": "Completed"}
-
-    async def _save() -> None:
-        order.append("save")
-
-    monkeypatch.setattr(
-        _flow_module, "_emit_terminal", lambda *args, **kwargs: order.append("emit")
-    )
-
-    asyncio.run(
-        _flow_module._wait_terminal_and_emit(
-            _Runtime(), "wf-async-save", on_completed=_save
-        )
-    )
-
-    assert order == ["save", "emit"]
-
-
 def test_host_once_reuses_scan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """第二轮 active 不变时，不得重复读 invocation/carry/continuation。"""
     import cloudpickle
@@ -147,6 +133,8 @@ def test_host_once_reuses_scan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
         func = staticmethod(lambda value: value)
         timeout_ms = 0
         failure_strategy = None
+        where_expr = None
+        placement_wait_ms = None
         version = 0
         is_async = False
 
@@ -202,6 +190,8 @@ def test_host_once_does_not_cache_oversized_replay_args(
         func = staticmethod(lambda value: value)
         timeout_ms = 0
         failure_strategy = None
+        where_expr = None
+        placement_wait_ms = None
         version = 0
         is_async = False
 
@@ -245,6 +235,8 @@ def test_host_once_decodes_cached_args_fresh_each_round(
         func = staticmethod(lambda value: value)
         timeout_ms = 0
         failure_strategy = None
+        where_expr = None
+        placement_wait_ms = None
         version = 0
         is_async = False
 
@@ -297,6 +289,8 @@ def test_host_once_isolates_driver_capacity_error(monkeypatch: pytest.MonkeyPatc
         failure_strategy = None
         version = 0
         is_async = False
+        where_expr = None
+        placement_wait_ms = None
 
     class _Driver:
         def __init__(self) -> None:
@@ -359,21 +353,21 @@ def test_cancel_flow_tasks_continues_on_single_failure(
 ) -> None:
     """单个任务取消失败不应阻止同 workflow 其他任务被取消。
 
-    用真实 ``AsyncResult`` 与未 start 的 ``Runtime``：取消协议本身不走替身，
+    用真实 ``Future`` 与未 start 的 ``Runtime``：取消协议本身不走替身，
     替身只提供「任务表 + Rust core」这两样能力，因此这里验证的是 flow 失败
     兜底真实走的代码路径。
     """
     import actant._internal.runtime
     from actant import Runtime
-    from actant._internal.tasks.async_result import AsyncResult
+    from actant._internal.tasks.result import Future
 
     rt = Runtime()
     rt._rust_core = _RecordingCore()
     handles = {
-        "t1": AsyncResult("t1", workflow_id="wf1"),
-        "t2": AsyncResult("t2", workflow_id="wf1", context=_ExplodingContext()),  # type: ignore[arg-type]
-        "t3": AsyncResult("t3", workflow_id="wf1"),
-        "t4": AsyncResult("t4", workflow_id="wf2"),
+        "t1": Future("t1", workflow_id="wf1"),
+        "t2": Future("t2", workflow_id="wf1", context=_ExplodingContext()),  # type: ignore[arg-type]
+        "t3": Future("t3", workflow_id="wf1"),
+        "t4": Future("t4", workflow_id="wf2"),
     }
     for task_id, handle in handles.items():
         rt._tasks[task_id] = handle
@@ -420,3 +414,33 @@ def test_flow_accepts_valid_failure_strategies() -> None:
     @_flow_module.flow  # type: ignore[untyped-decorator]
     def flow_default() -> None:
         return None
+
+
+def test_wait_signal_rejects_reserved_prefix_outside_flow() -> None:
+    """`@` 前缀是引擎合成等待点（timer/suspend）的保留命名空间。
+
+    名字本身的非法性先于 flow 上下文检查：撞名会让业务信号与合成等待点
+    互相命中，且该分支无需 flow 状态即可直接单测。
+    """
+    with pytest.raises(Exception, match="不能以 '@' 开头"):
+        _flow_module.wait_signal("@timer-2")
+
+
+def test_flow_handle_result_guarded_in_event_loop() -> None:
+    """``FlowHandle.result`` 在 event loop 线程上立即报错，不冻结循环等待。
+
+    终态等待是 park 阻塞循环；async 用户误调用必须拿到可操作的错误
+    （与 ``Future.result`` / ``gather`` 同一口径），而不是把整个循环
+    卡到超时。
+    """
+    import asyncio
+
+    from actant._internal.flow import FlowHandle
+    from actant.exceptions import BlockingInEventLoopError
+
+    async def _call_in_loop() -> None:
+        handle = FlowHandle(runtime=object(), workflow_id="wf-guard", flow_name="f")
+        with pytest.raises(BlockingInEventLoopError):
+            handle.result(timeout_ms=10)
+
+    asyncio.run(_call_in_loop())

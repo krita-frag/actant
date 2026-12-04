@@ -1,4 +1,4 @@
-"""``@task`` / ``AsyncResult`` / ``@flow`` 单元测试。
+"""``@task`` / ``Future`` / ``@flow`` 单元测试。
 
 覆盖：
 - 任务定义与本地同步调用
@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 
-from actant import AsyncResult, Runtime, flow, task
+from actant import Future, Runtime, flow, task
 from actant.exceptions import ActantError, InvalidStateError, TaskCancelledError
 from actant.tasks import get_task_context
 
@@ -38,14 +38,14 @@ from actant.tasks import get_task_context
 # "_echo_fn") 找到原函数，走 by-reference 模式，共享模块级状态。
 # ============================================================================
 
-# 重试计数以模块级 dict 在（子进程内）任务函数【尝试间】共享；跨进程观测改为
+# 重试计数以模块级 dict 在（子进程内）任务函数【尝试间】共享；跨进程观测使用
 # 临时文件标记（见 ``_append_marker`` / ``_wait_for_marker``）。取消钩子的执行
 # 观测同样通过临时文件，无法用 threading.Event / 进程内 list 跨进程共享。
 _retry_counter = {"count": 0}
 _no_retry_counter = {"count": 0}
 
-def _wait_for_state(handle: AsyncResult[Any], state: str, timeout: float = 30.0) -> None:
-    """轮询等待 AsyncResult 进入目标状态（如 ``running`` / ``completed``）。
+def _wait_for_state(handle: Future[Any], state: str, timeout: float = 30.0) -> None:
+    """轮询等待 Future 进入目标状态（如 ``running`` / ``completed``）。
 
     默认 30s 超时：连续多个测试创建/销毁 Runtime 时，前一个的 iroh/tokio 资源
     释放是异步的，新 Runtime 的 Worker 启动可能有几秒抖动。30s 给 CI
@@ -56,6 +56,41 @@ def _wait_for_state(handle: AsyncResult[Any], state: str, timeout: float = 30.0)
         time.sleep(0.01)
     assert handle.state == state, (
         f"expected state {state!r} within {timeout}s, got {handle.state!r}"
+    )
+
+
+def _drive_terminal(
+    rt: Runtime,
+    handle: Future[Any],
+    *,
+    state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    verdict: str = "none",
+    result: bytes | None = None,
+    error: str | None = None,
+    payload: bytes | None = None,
+) -> None:
+    """经生产批量入口驱动一条终态，并让 orchestrator 返回固定裁决。
+
+    替代已删除的单条 finalize 测试缝：走 ``_on_task_results`` → ``_prepare_*``
+    → ``_report_task_results_batch`` → ``finalize`` 的真实链路。
+    """
+    rt._register_task(handle.task_id, handle)
+    monkeypatch.setattr(
+        rt, "_report_task_results_batch", lambda reports: [verdict] * len(reports)
+    )
+    rt._on_task_results(
+        [
+            SimpleNamespace(
+                task_id=handle.task_id,
+                workflow_id=handle.workflow_id,
+                state=state,
+                result=result,
+                error=error,
+                payload=payload,
+                attempt=0,
+            )
+        ]
     )
 
 
@@ -359,15 +394,15 @@ class TestTaskDefinition:
 
 
 # ============================================================================
-# submit / AsyncResult
+# submit / Future
 # ============================================================================
 
 
 class TestSubmit:
-    def test_submit_returns_async_result(self):
+    def test_submit_returns_future(self):
         with Runtime():
             handle = _echo.submit(42)
-            assert isinstance(handle, AsyncResult)
+            assert isinstance(handle, Future)
             assert handle.result(timeout=30) == 42
 
     def test_submit_requires_runtime(self):
@@ -395,12 +430,12 @@ class TestSubmit:
             handle = _echo.submit(1)
             handle.result(timeout=30)
             repr_str = repr(handle)
-            assert "AsyncResult" in repr_str
+            assert "Future" in repr_str
             assert "completed" in repr_str
 
 
 class TestTaskState:
-    """TaskState 字面量类型与 AsyncResult.state 行为。"""
+    """TaskState 字面量类型与 Future.state 行为。"""
 
     def test_state_completed_on_success(self):
         with Runtime():
@@ -480,7 +515,7 @@ class TestFailurePropagation:
 
 
 class TestDependencyResolution:
-    def test_async_result_resolved_as_argument(self):
+    def test_future_resolved_as_argument(self):
         with Runtime():
             a = _increment.submit(10)       # 11
             b = _double.submit(a)           # 自动等待 a，传入 11，得 22
@@ -534,8 +569,13 @@ class TestRetry:
         marker = tmp_path / "no_retry_attempts.txt"
         with Runtime():
             handle = _fail_once.submit(str(marker))
-            with pytest.raises(RuntimeError, match=r"^fail$"):
+            with pytest.raises(RuntimeError, match=r"^fail") as caught:
                 handle.result(timeout=30)
+            # worker 侧调用栈必须随异常回传：异常对象跨进程只带类型与 args，
+            # 不附加的话提交方只看得到自己的 raise 点，现场全丢。
+            text = str(caught.value)
+            assert "--- worker traceback ---" in text
+            assert "_fail_once" in text
         assert _read_markers(str(marker)).count("attempt") == 1
 
 
@@ -569,18 +609,18 @@ class TestTaskRegistry:
         with Runtime() as rt:
             handle = _echo.submit(1)
             # 任务完成前应在注册表中；完成后会移除（孤儿回收）
-            task_ids = rt._list_tasks()
+            task_ids = rt.list_tasks()
             assert handle.task_id in task_ids
             handle.result(timeout=30)
 
     def test_get_task_returns_handle(self):
         with Runtime() as rt:
             handle = _echo.submit(1)
-            assert rt._get_task(handle.task_id) is handle
+            assert rt.get_task(handle.task_id) is handle
 
     def test_get_task_returns_none_for_unknown(self):
         with Runtime() as rt:
-            assert rt._get_task("nonexistent") is None
+            assert rt.get_task("nonexistent") is None
 
     def test_cancel_queued_task(self):
         # 使用 max_concurrent_tasks=1：blocker 占用唯一 worker，第二个任务排队等待，
@@ -604,9 +644,9 @@ class TestTaskRegistry:
             # 以 get_task() 为等待条件：unregister_task 先清标记、后删句柄，
             # 故句柄消失 ⇒ 标记必已清除，断言无竞态。
             deadline = time.monotonic() + 5.0
-            while rt._get_task(handle.task_id) is not None and time.monotonic() < deadline:
+            while rt.get_task(handle.task_id) is not None and time.monotonic() < deadline:
                 time.sleep(0.01)
-            assert rt._get_task(handle.task_id) is None
+            assert rt.get_task(handle.task_id) is None
             assert rt._is_cancelled(handle.task_id) is False
 
     def test_cancel_unknown_task_returns_false(self):
@@ -644,7 +684,7 @@ class TestTaskRegistry:
 
     def test_submit_failure_cleans_up_registration(self):
         with Runtime() as rt:
-            baseline = set(rt._list_tasks())
+            baseline = set(rt.list_tasks())
             original_core = rt._rust_core
             rt._rust_core = _FailingSubmitCore()
             try:
@@ -652,7 +692,7 @@ class TestTaskRegistry:
                     _echo.submit(1)
             finally:
                 rt._rust_core = original_core
-            assert set(rt._list_tasks()) == baseline
+            assert set(rt.list_tasks()) == baseline
 
 
 # ============================================================================
@@ -678,7 +718,7 @@ class TestCancellation:
     def test_cancel_emits_task_lifecycle_event(self):
         """取消只发一条 ``cancelled``，且绝不出现 ``cancelled → completed``。
 
-        事件在句柄进入取消终态时发布（``Runtime._finalize_cancelled``），不在
+        事件在句柄进入取消终态时发布（``Runtime._prepare_cancelled`` 的结算闭包），不在
         ``cancel()`` 请求时发布：后者会在"取消请求赶上任务末尾"时先谎报取消、
         再由结果回灌补一条 completed。因此这里等事件到达而不是断言请求即发。
         """
@@ -714,7 +754,7 @@ class TestCancellation:
         这是订阅者最后一次能观察到该任务的机会。
         """
         events: list[tuple[str, str]] = []
-        handle = AsyncResult("task-stuck")
+        handle = Future("task-stuck")
         rt = Runtime()
         rt.start()
         try:
@@ -732,18 +772,31 @@ class TestCancellation:
     def test_cancel_terminal_after_real_outcome_is_ignored(self):
         """取消终态在真实结局之后到达时不得翻案。
 
-        取消请求可能赶在任务末尾：``_finalize_cancelled`` 是取消的唯一出口，
+        取消请求可能赶在任务末尾：取消结算闭包是取消的唯一出口，
         必须承认已到达的成功/失败结局——不覆盖句柄、不向编排器上报相反结论、
         不发取消事件。这是"事件与句柄终态同源"的另一半。
         """
         events: list[tuple[str, str]] = []
-        handle = AsyncResult("task-race")
+        handle = Future("task-race")
         handle._set_result(42)
         with Runtime() as rt:
             rt.layer("TaskLifecycle").chain(
                 lambda e: events.append((e.kind, e.task_id))
             )
-            rt._finalize_cancelled(handle, handle.task_id)
+            rt._register_task(handle.task_id, handle)
+            rt._on_task_results(
+                [
+                    SimpleNamespace(
+                        task_id=handle.task_id,
+                        workflow_id=handle.workflow_id,
+                        state="Cancelled",
+                        result=None,
+                        error=None,
+                        payload=None,
+                        attempt=0,
+                    )
+                ]
+            )
             assert handle.state == "completed", "取消不得覆盖已到达的成功结局"
             assert handle.result() == 42
 
@@ -760,21 +813,32 @@ class TestCancellation:
         返回 False，事件发布被跳过——句柄终态与事件流保持一致。
         """
         events: list[tuple[str, str]] = []
-        handle = AsyncResult("task-race-hook")
+        handle = Future("task-race-hook", workflow_id="wf-1")
         with Runtime() as rt:
             rt.layer("TaskLifecycle").chain(
                 lambda e: events.append((e.kind, e.task_id))
             )
 
-            def _report_with_racing_result(*args: object, **kwargs: object) -> bool:
+            def _fake_batch(*args: object, **kwargs: object) -> list[str]:
                 # 模拟并发结果帧在 orchestrator 上报窗口内先落定真实结局。
                 handle._set_result(42)
-                return False
+                return ["none"]
 
-            monkeypatch.setattr(
-                rt, "_report_task_result_to_orchestrator", _report_with_racing_result
+            monkeypatch.setattr(rt, "_report_task_results_batch", _fake_batch)
+            rt._register_task(handle.task_id, handle)
+            rt._on_task_results(
+                [
+                    SimpleNamespace(
+                        task_id=handle.task_id,
+                        workflow_id=handle.workflow_id,
+                        state="Cancelled",
+                        result=None,
+                        error=None,
+                        payload=None,
+                        attempt=0,
+                    )
+                ]
             )
-            rt._finalize_cancelled(handle, handle.task_id)
 
         assert handle.state == "completed"
         assert handle.result() == 42
@@ -824,7 +888,7 @@ class TestCancellation:
             # 事件在注册表回收之前入队（add 同步、unregister 在后），
             # 因此等句柄消失即保证本次回调的事件已进 buffer，再由 stop 刷出。
             deadline = time.monotonic() + 5.0
-            while rt._get_task(handle.task_id) is not None and time.monotonic() < deadline:
+            while rt.get_task(handle.task_id) is not None and time.monotonic() < deadline:
                 time.sleep(0.01)
 
         kinds = [kind for kind, tid in events if tid == handle.task_id]
@@ -905,43 +969,47 @@ class TestCancellation:
             # result() 返回时 state=completed，但 unregister_task 在同一回调中
             # 稍后执行（不同线程）。轮询等待注册表清理完成，避免竞态。
             deadline = time.monotonic() + 5.0
-            while rt._get_task(handle.task_id) is not None and time.monotonic() < deadline:
+            while rt.get_task(handle.task_id) is not None and time.monotonic() < deadline:
                 time.sleep(0.01)
-            assert rt._get_task(handle.task_id) is None
-            assert handle.task_id not in rt._list_tasks()
+            assert rt.get_task(handle.task_id) is None
+            assert handle.task_id not in rt.list_tasks()
 
-    def test_finalize_failed_keeps_pending_on_ignored_verdict(self, monkeypatch):
+    def test_failed_keeps_pending_on_ignored_verdict(self, monkeypatch):
         """verdict == "ignored"（迟到重复失败被忽略、重试在途）时句柄保持 pending。
 
         回归测试：orchestrator 忽略本次失败上报表示真实终态仍会经后续结果帧
         到达。若此时把句柄结算为 failed，之后到达的真实终态将找不到句柄，
         提交方永远看到失败——与编排器实际排定的重试相反。
         """
-        handle = AsyncResult("task-ignored-verdict", workflow_id="wf-1")
+        handle = Future("task-ignored-verdict", workflow_id="wf-1")
         with Runtime() as rt:
-            monkeypatch.setattr(
-                rt, "_report_task_result_to_orchestrator", lambda *a, **k: "ignored"
+            _drive_terminal(
+                rt,
+                handle,
+                state="Failed",
+                error="boom",
+                verdict="ignored",
+                monkeypatch=monkeypatch,
             )
-            keep = rt._finalize_failed(handle, handle.task_id, ValueError("boom"), "boom")
+            assert handle.state == "pending", f"句柄不得被结算: {handle.state}"
 
-        assert keep is True, "ignored 裁决必须保持句柄等待真实终态"
-        assert handle.state == "pending", f"句柄不得被结算: {handle.state}"
-
-    def test_finalize_failed_keeps_pending_on_superseded_verdict(self, monkeypatch):
+    def test_failed_keeps_pending_on_superseded_verdict(self, monkeypatch):
         """verdict == "superseded"（本代被 fencing 拒绝）时句柄保持 pending。
 
         回归测试：新代结果仍在途，陈旧失败不得结算句柄——否则真实终态
         到达时句柄已被移除，提交方看到错误的失败结论。
         """
-        handle = AsyncResult("task-superseded-failed", workflow_id="wf-1")
+        handle = Future("task-superseded-failed", workflow_id="wf-1")
         with Runtime() as rt:
-            monkeypatch.setattr(
-                rt, "_report_task_result_to_orchestrator", lambda *a, **k: "superseded"
+            _drive_terminal(
+                rt,
+                handle,
+                state="Failed",
+                error="boom",
+                verdict="superseded",
+                monkeypatch=monkeypatch,
             )
-            keep = rt._finalize_failed(handle, handle.task_id, ValueError("boom"), "boom")
-
-        assert keep is True, "superseded 裁决必须保持句柄等待新代结果"
-        assert handle.state == "pending"
+            assert handle.state == "pending"
 
     def test_completed_keeps_pending_on_superseded_verdict(self, monkeypatch):
         """成功路径同样不得用陈旧结果结算句柄。"""
@@ -949,28 +1017,32 @@ class TestCancellation:
 
         from actant._internal.tasks.helpers import RESULT_FLAG_SUCCESS
 
-        handle = AsyncResult("task-superseded-completed", workflow_id="wf-1")
+        handle = Future("task-superseded-completed", workflow_id="wf-1")
+        raw = RESULT_FLAG_SUCCESS + cloudpickle.dumps("stale-result")
         with Runtime() as rt:
-            monkeypatch.setattr(
-                rt, "_report_task_result_to_orchestrator", lambda *a, **k: "superseded"
+            _drive_terminal(
+                rt,
+                handle,
+                state="Completed",
+                result=raw,
+                verdict="superseded",
+                monkeypatch=monkeypatch,
             )
-            raw = RESULT_FLAG_SUCCESS + cloudpickle.dumps("stale-result")
-            keep = rt._on_task_state_completed(handle, handle.task_id, raw)
-
-        assert keep is True
-        assert handle.state == "pending"
+            assert handle.state == "pending"
 
     def test_cancelled_keeps_pending_on_superseded_verdict(self, monkeypatch):
         """陈旧取消不得结算句柄，也不得占用一次性发布标记。"""
-        handle = AsyncResult("task-superseded-cancelled", workflow_id="wf-1")
+        handle = Future("task-superseded-cancelled", workflow_id="wf-1")
         with Runtime() as rt:
-            monkeypatch.setattr(
-                rt, "_report_task_result_to_orchestrator", lambda *a, **k: "superseded"
+            _drive_terminal(
+                rt,
+                handle,
+                state="Cancelled",
+                verdict="superseded",
+                monkeypatch=monkeypatch,
             )
-            rt._finalize_cancelled(handle, handle.task_id)
-
-        assert handle.state == "pending"
-        assert getattr(handle, "_cancel_event_published", False) is False
+            assert handle.state == "pending"
+            assert getattr(handle, "_cancel_event_published", False) is False
 
     def test_completed_cancel_frame_keeps_pending_on_superseded_verdict(
         self, monkeypatch
@@ -978,66 +1050,116 @@ class TestCancellation:
         """取消经 COMPLETED 帧（携带 TaskCancelledError）到达时同样透传 keep。"""
         import cloudpickle
 
-        from actant._internal.tasks.helpers import RESULT_FLAG_FAILURE
+        from actant._internal.tasks.frame import make_failure_frame
         from actant.exceptions import TaskCancelledError
 
-        handle = AsyncResult("task-superseded-cancel-completed", workflow_id="wf-1")
+        handle = Future("task-superseded-cancel-completed", workflow_id="wf-1")
+        raw = make_failure_frame(
+            "TaskCancelledError: stale cancel",
+            cloudpickle.dumps(TaskCancelledError("stale cancel")),
+        )
         with Runtime() as rt:
-            monkeypatch.setattr(
-                rt, "_report_task_result_to_orchestrator", lambda *a, **k: "superseded"
+            _drive_terminal(
+                rt,
+                handle,
+                state="Completed",
+                result=raw,
+                verdict="superseded",
+                monkeypatch=monkeypatch,
             )
-            raw = RESULT_FLAG_FAILURE + cloudpickle.dumps(
-                TaskCancelledError("stale cancel")
-            )
-            keep = rt._on_task_state_completed(handle, handle.task_id, raw)
+            assert handle.state == "pending", "旧代取消不得注销句柄"
+            assert getattr(handle, "_cancel_event_published", False) is False
 
-        assert keep is True, "旧代取消不得注销句柄"
-        assert handle.state == "pending"
-        assert getattr(handle, "_cancel_event_published", False) is False
-
-    def test_finalize_failed_settles_on_none_verdict(self, monkeypatch):
+    def test_failed_settles_on_none_verdict(self, monkeypatch):
         """verdict == "none"（淘汰守卫/已入账，不会再有结果帧）时句柄结算。
 
         回归测试：Rust 侧把不会再有后续结果帧的失败上报折叠为 NoAction。
         若对这类裁决保持等待，已淘汰工作流的失败上报会让提交方永久悬挂。
         """
-        handle = AsyncResult("task-none-verdict", workflow_id="wf-1")
+        handle = Future("task-none-verdict", workflow_id="wf-1")
         with Runtime() as rt:
-            monkeypatch.setattr(
-                rt, "_report_task_result_to_orchestrator", lambda *a, **k: "none"
+            _drive_terminal(
+                rt,
+                handle,
+                state="Failed",
+                error="boom",
+                verdict="none",
+                monkeypatch=monkeypatch,
             )
-            keep = rt._finalize_failed(handle, handle.task_id, ValueError("boom"), "boom")
+        assert handle.state == "failed", "none 裁决（无后续结果帧）必须结算句柄"
 
-        assert keep is False, "none 裁决（无后续结果帧）必须结算句柄"
-        assert handle.state == "failed"
-
-    def test_finalize_failed_settles_on_unavailable(self, monkeypatch):
+    def test_failed_settles_on_unavailable(self, monkeypatch):
         """verdict == "unavailable"（上报失败/编排不可用）时句柄照常结算。
 
-        编排信息缺失时等待不会有任何后续，提交方不应永久悬挂；与非编排任务
-        （无 workflow_id）共用直接终结路径。
+        编排信息缺失时等待不会有任何后续，提交方不应永久悬挂。
         """
-        handle = AsyncResult("task-unavailable-verdict")
+        handle = Future("task-unavailable-verdict", workflow_id="wf-1")
         with Runtime() as rt:
-            monkeypatch.setattr(
-                rt, "_report_task_result_to_orchestrator", lambda *a, **k: "unavailable"
+            _drive_terminal(
+                rt,
+                handle,
+                state="Failed",
+                error="boom",
+                verdict="unavailable",
+                monkeypatch=monkeypatch,
             )
-            keep = rt._finalize_failed(handle, handle.task_id, ValueError("boom"), "boom")
-
-        assert keep is False
         assert handle.state == "failed"
 
-    def test_finalize_failed_settles_on_final_verdict(self, monkeypatch):
+    def test_failed_settles_on_final_verdict(self, monkeypatch):
         """verdict == "final"（重试耗尽终局失败）时句柄结算为 failed。"""
-        handle = AsyncResult("task-final-verdict")
+        handle = Future("task-final-verdict", workflow_id="wf-1")
         with Runtime() as rt:
-            monkeypatch.setattr(
-                rt, "_report_task_result_to_orchestrator", lambda *a, **k: "final"
+            _drive_terminal(
+                rt,
+                handle,
+                state="Failed",
+                error="boom",
+                verdict="final",
+                monkeypatch=monkeypatch,
             )
-            keep = rt._finalize_failed(handle, handle.task_id, ValueError("boom"), "boom")
-
-        assert keep is False
         assert handle.state == "failed"
+
+    def test_undecodable_completed_payload_reports_failed_not_completed(
+        self, monkeypatch
+    ):
+        """成功帧载荷不可解码时，编排器先看到的是 Failed 而不是 Completed。
+
+        回归测试：先上报 Completed、再解码失败会在同一 attempt 上产生两条
+        互相矛盾的裁决——终态守卫丢弃后一条，工作流按 Completed 推进后继，
+        而提交方句柄却以失败结算，DAG 视图与句柄分叉。
+        """
+        from actant._internal.tasks.helpers import RESULT_FLAG_SUCCESS
+
+        handle = Future("task-undecodable-success", workflow_id="wf-1")
+        reported: list[str] = []
+
+        def _fake_batch(reports: list[dict[str, Any]]) -> list[str]:
+            reported.extend(str(report["state"]) for report in reports)
+            return ["none"] * len(reports)
+
+        with Runtime() as rt:
+            rt._register_task(handle.task_id, handle)
+            monkeypatch.setattr(rt, "_report_task_results_batch", _fake_batch)
+            # 引用不存在的模块：cloudpickle.loads 抛 ModuleNotFoundError。
+            raw = RESULT_FLAG_SUCCESS + b"\x80\x04cmodule_does_not_exist\nClass\n."
+            rt._on_task_results(
+                [
+                    SimpleNamespace(
+                        task_id=handle.task_id,
+                        workflow_id=handle.workflow_id,
+                        state="Completed",
+                        result=raw,
+                        error=None,
+                        payload=None,
+                        attempt=0,
+                    )
+                ]
+            )
+
+        assert handle.state == "failed"
+        assert "Completed" not in reported, f"不得先上报成功: {reported}"
+        assert "Failed" in reported, f"解码失败必须上报 Failed: {reported}"
+
 
 
 # ============================================================================
@@ -1108,43 +1230,124 @@ class TestFlow:
             assert _etl_pipeline(10) == 21  # (10 * 2) + 1
 
     def test_duplicate_cancel_frame_is_idempotent(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """两条取消路径并发到达时只发布一次 cancelled（一次性标记）。
+        """同批两条取消帧只上报/结算/发布一次。
 
         Rust 侧会对 inflight 任务补发 Cancelled，且 COMPLETED 帧可能携带
-        TaskCancelledError：两帧在 _unregister_task 前的窗口内并发进入
-        _on_task_result 时，第二条不得重复上报 orchestrator 与发布事件。
+        TaskCancelledError：两帧可能同批到达，首条结算后第二条必须被丢弃，
+        不得重复上报 orchestrator 或发布事件。
         """
         events: list[tuple[str, str]] = []
-        reports: list[tuple] = []
-        handle = AsyncResult("task-dup-cancel")
+        reports: list[dict[str, object]] = []
+        handle = Future("task-dup-cancel", workflow_id="wf-1")
+        completion = SimpleNamespace(
+            task_id=handle.task_id,
+            workflow_id=handle.workflow_id,
+            state="Cancelled",
+            result=None,
+            error=None,
+            payload=None,
+            attempt=0,
+        )
         with Runtime() as rt:
             rt.layer("TaskLifecycle").chain(
                 lambda e: events.append((e.kind, e.task_id))
             )
-            monkeypatch.setattr(
-                rt,
-                "_report_task_result_to_orchestrator",
-                lambda *a, **k: reports.append(a) or True,
-            )
-            rt._finalize_cancelled(handle, handle.task_id)
-            rt._finalize_cancelled(handle, handle.task_id)
+            rt._register_task(handle.task_id, handle)
+
+            def _fake_batch(batch: list[dict[str, object]]) -> list[str]:
+                reports.extend(batch)
+                return ["none"] * len(batch)
+
+            monkeypatch.setattr(rt, "_report_task_results_batch", _fake_batch)
+            rt._on_task_results([completion, completion])
 
         assert handle.state == "cancelled"
-        assert len(reports) == 1, "第二条取消帧不得重复上报 orchestrator"
+        assert len(reports) == 1, "同批重复取消帧不得重复上报 orchestrator"
         kinds = [kind for kind, tid in events if tid == handle.task_id]
         assert kinds.count("cancelled") == 1, f"取消事件必须 exactly-once: {kinds!r}"
+
+    def test_duplicate_orphan_terminal_is_reported_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """无本地句柄的同一终态同批重复到达只回灌 orchestrator 一次。"""
+        reports: list[dict[str, object]] = []
+        completion = SimpleNamespace(
+            task_id="orphan-dup",
+            workflow_id="wf-orphan",
+            state="Failed",
+            result=None,
+            error="boom",
+            payload=None,
+            attempt=1,
+        )
+        rt = Runtime()
+
+        def _fake_batch(batch: list[dict[str, object]]) -> list[str]:
+            reports.extend(batch)
+            return ["none"] * len(batch)
+
+        monkeypatch.setattr(rt, "_report_task_results_batch", _fake_batch)
+        rt._on_task_results([completion, completion])
+
+        assert len(reports) == 1, "同批重复无句柄终态不得重复回灌 orchestrator"
+
+
+def test_batch_results_apply_verdicts_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """批量回调按输入顺序结算：每条句柄只消费自己位置的裁决。
+
+    回归点：整批一次上报后裁决数组必须与输入严格对齐——错位会把 superseded
+    的陈旧结果结算到另一条句柄上。
+    """
+    first = Future("batch-first", workflow_id="wf-batch")
+    second = Future("batch-second", workflow_id="wf-batch")
+    rt = Runtime()
+    try:
+        rt._register_task(first.task_id, first)
+        rt._register_task(second.task_id, second)
+        seen: list[tuple[str, str]] = []
+
+        def _fake_batch(reports: list[dict[str, object]]) -> list[str]:
+            seen.extend((str(r["task_id"]), str(r["state"])) for r in reports)
+            return ["final", "superseded"]
+
+        monkeypatch.setattr(rt, "_report_task_results_batch", _fake_batch)
+
+        def _failed(task_id: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                task_id=task_id,
+                workflow_id="wf-batch",
+                state="Failed",
+                result=None,
+                error="boom",
+                payload=None,
+                attempt=0,
+            )
+
+        rt._on_task_results([_failed(first.task_id), _failed(second.task_id)])
+
+        assert seen == [
+            (first.task_id, "Failed"),
+            (second.task_id, "Failed"),
+        ], "整批只上报一次且顺序与输入一致"
+        assert first.state == "failed"
+        assert second.state == "pending", "superseded 裁决必须保持等待"
+        assert rt.get_task(second.task_id) is second
+    finally:
+        rt.stop()
 
 
 def test_on_task_result_superseded_cancel_keeps_handle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """陈旧取消（superseded）不得注销句柄，新代结果仍在途。"""
-    handle = AsyncResult("task-superseded-cancel-result", workflow_id="wf-1")
+    handle = Future("task-superseded-cancel-result", workflow_id="wf-1")
     rt = Runtime()
     try:
         rt._register_task(handle.task_id, handle)
         monkeypatch.setattr(
-            rt, "_report_task_result_to_orchestrator", lambda *a, **k: "superseded"
+            rt, "_report_task_results_batch", lambda reports: ["superseded"]
         )
 
         rt._on_task_result(
@@ -1158,7 +1361,7 @@ def test_on_task_result_superseded_cancel_keeps_handle(
         )
 
         assert handle.state == "pending"
-        assert rt._get_task(handle.task_id) is handle
+        assert rt.get_task(handle.task_id) is handle
     finally:
         rt.stop()
 
@@ -1166,7 +1369,7 @@ def test_on_task_result_superseded_cancel_keeps_handle(
 def test_flow_submit_failure_rolls_back_handle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """建槽/加节点失败时，已注册的 AsyncResult 必须回滚。"""
+    """建槽/加节点失败时，已注册的 Future 必须回滚。"""
 
     @task(name="rollback-probe-task")
     def _probe(value: int) -> int:

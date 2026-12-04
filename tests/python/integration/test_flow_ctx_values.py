@@ -20,6 +20,7 @@ import pytest
 from actant import Runtime, flow, host_flows, task, use_runtime
 from actant.exceptions import FlowReplayError
 from actant.workflow import flow_ctx, wait_signal
+from tests.python._helpers.network import wait_until
 
 
 @task(name="ctx_write")
@@ -81,12 +82,8 @@ def _lines(marker: str) -> list[str]:
 
 
 def _wait_until(predicate, *, timeout: float = 30.0, what: str = "condition") -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.02)
-    raise AssertionError(f"timed out waiting for {what}")
+    wait_until(predicate, timeout_s=timeout, interval_s=0.02,
+               raise_on_timeout=True, description=what)
 
 
 def _signal_until_registered(rt, workflow_id: str, name: str, *, timeout: float = 15.0):

@@ -1,6 +1,6 @@
 """`actant.exceptions` 纯单元测试。
 
-覆盖异常构造、kind 镜像、`raise_for_kind` / `raise_for_state` 全分支，
+覆盖异常构造、kind 镜像、`raise_for_kind` 全分支，
 以及结构化失败任务的解析回退路径。不依赖 Rust 运行时。
 """
 
@@ -140,70 +140,6 @@ def test_raise_for_kind_does_not_swallow_re_raise() -> None:
 
 
 # ---------------------------------------------------------------------------
-# raise_for_state
-# ---------------------------------------------------------------------------
-
-
-def test_raise_for_state_failed_with_structured_tasks() -> None:
-    failed_tasks = [["t1", "task-one", "boom: reason"]]
-    with pytest.raises(WorkflowFailedError) as ei:
-        exc.raise_for_state("Failed", "task failed", failed_tasks=failed_tasks)
-    assert ei.value.task_name == "task-one"
-    assert ei.value.task_error == "boom: reason"
-    assert ei.value.kind == "workflow_failed"
-
-
-def test_raise_for_state_failed_without_structured_falls_back_to_string_parse() -> None:
-    """无结构化数据时，回退解析 "task <name> failed: <error>" 字符串。"""
-    with pytest.raises(WorkflowFailedError) as ei:
-        exc.raise_for_state("Failed", "task my-task failed: network down", failed_tasks=None)
-    assert ei.value.task_name == "my-task"
-    assert ei.value.task_error == "network down"
-
-
-def test_raise_for_state_failed_without_structured_no_colon() -> None:
-    """错误串不含 ": " 时，task_error 回退为整串。"""
-    with pytest.raises(WorkflowFailedError) as ei:
-        exc.raise_for_state("Failed", "task t failed", failed_tasks=None)
-    assert ei.value.task_name == "t"
-    assert ei.value.task_error == "task t failed"
-
-
-def test_raise_for_state_failed_empty_failed_tasks_uses_string_parse() -> None:
-    """空列表视为无结构化数据，走字符串解析路径。"""
-    with pytest.raises(WorkflowFailedError) as ei:
-        exc.raise_for_state("Failed", "task x failed: oom", failed_tasks=[])
-    assert ei.value.task_name == "x"
-    assert ei.value.task_error == "oom"
-
-
-def test_raise_for_state_timeout_raises_timeout() -> None:
-    with pytest.raises(ActantTimeoutError, match="slow"):
-        exc.raise_for_state("Timeout", "slow")
-
-
-def test_raise_for_state_cancelled_raises_cancelled() -> None:
-    with pytest.raises(WorkflowCancelledError, match="abort"):
-        exc.raise_for_state("Cancelled", "abort")
-
-
-def test_raise_for_state_unknown_state_falls_back_to_base() -> None:
-    with pytest.raises(ActantError) as ei:
-        exc.raise_for_state("Running", "still going")
-    # 未知状态 kind 为小写状态名
-    assert ei.value.kind == "running"
-
-
-def test_raise_for_state_structured_task_short_entry() -> None:
-    """结构化失败任务条目不足 3 个元素时优雅降级。"""
-    # 仅 1 个元素：task_name/error 取默认
-    with pytest.raises(WorkflowFailedError) as ei:
-        exc.raise_for_state("Failed", "err", failed_tasks=[["only-id"]])
-    assert ei.value.task_name is None
-    assert ei.value.task_error == "err"
-
-
-# ---------------------------------------------------------------------------
 # 子类继承关系
 # ---------------------------------------------------------------------------
 
@@ -217,7 +153,7 @@ def test_kind_to_exception_map_covers_core_kinds() -> None:
     """_KIND_TO_EXCEPTION 应包含所有 Rust ActantError variant 的映射。"""
     keys = set(exc._KIND_TO_EXCEPTION.keys())
     expected = {
-        "storage", "storage_io", "heed", "postcard",
+        "storage", "storage_io", "postcard",
         "network", "serialization", "actor", "workflow",
         "task", "worker", "config", "metrics", "not_found",
         "already_exists", "timeout", "cancelled", "invalid_state",
@@ -230,7 +166,6 @@ def test_kind_to_exception_map_covers_core_kinds() -> None:
     "kind,expected",
     [
         ("storage_io", StorageError),
-        ("heed", StorageError),
         ("postcard", SerializationError),
     ],
 )
@@ -240,10 +175,6 @@ def test_raise_for_kind_matches_pyerr_mapping(
     """同一 Rust 变体经 PyErr 与 kind 前缀两条通道必须得到同一异常类。"""
     with pytest.raises(expected):
         exc.raise_for_kind(kind, "boom")
-
-
-def test_state_to_exception_map_covers_terminal_states() -> None:
-    assert set(exc._STATE_TO_EXCEPTION.keys()) == {"Timeout", "Failed", "Cancelled"}
 
 
 # ---------------------------------------------------------------------------

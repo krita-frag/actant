@@ -21,10 +21,13 @@ postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 # 模块整体位于 rt 门控内）。
 tokio = { version = "1", features = ["sync", "rt"] }
 num_cpus = "1.17"
-heed = { version = "0.22.1", default-features = false }
 
 [dev-dependencies]
 proptest = "1.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry", "json"] }
 serde_json = "1.0"
-postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+
+[features]
+# 测试支撑（镜像 actant-core 的同名 feature）：导出 wire 签名注册表的内省
+# 辅助（`wire_signing_key_registered`）。仅测试需要，生产构建不编译。
+test-support = []

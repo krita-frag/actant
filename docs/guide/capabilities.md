@@ -16,18 +16,16 @@ ERH 只覆盖 `resolution=runtime` 的扩展域。Rust 热路径上的路由、�
 
 ## 内置 capability
 
-内置 4 个 capability，每一项都有生产发射点或默认 handler；`tests/python/unit/test_capability_wiring.py` 会扫描 `actant/` 生产代码校验这一点，新增只有声明、没有调用点的 capability 会让门禁失败。
+内置 4 个 capability，每一项都有生产发射点或默认 handler。
 
-| 名称 | 类型 | 说明 | 默认是否可用 |
-| --- | --- | --- | --- |
-| `Store` | `perform` | 持久化键值存储 | 是：Rust `perform_store` 直接读写本节点 LMDB，可用 `rt.layer("Store").chain(...)` 覆盖 |
-| `ValueStore` | `perform` | Python → Rust blob 桥 | 是：Python 默认 handler，库内由 `Ref` 使用 |
-| `TaskLifecycle` | `emit` | 任务生命周期事件 | 引擎发射，用户以 handler 订阅 |
-| `WorkflowLifecycle` | `emit` | 工作流生命周期事件 | 引擎发射，用户以 handler 订阅 |
+4 个内置 capability 是 `Store` / `ValueStore` / `TaskLifecycle` /
+`WorkflowLifecycle`；逐项语义与接线状态以[核心概念](../start/concepts.md)
+为准，此处不复述。`tests/python/unit/test_capability_wiring.py` 会扫描
+`actant/` 生产代码校验接线，新增只有声明、没有调用点的 capability 会让门禁
+失败。
 
-接线状态以[核心概念](../start/concepts.md)为准。
-
-放置类策略（路由 / 调度 / 重试）**不是**内置 capability。它们由 Rust `RoutePolicy` / `Scheduler` 或第 3 层外部调度器承担，避免进程内闭包在 workflow failover 后失效。
+放置类策略（路由 / 调度 / 重试）**不是**内置 capability：由 Rust
+`RoutePolicy` / `Scheduler` 或第 3 层外部调度器承担，边界见[框架契约](../architecture/framework-contract.md)。
 
 ## 两条 Python 扩展路径
 
@@ -40,7 +38,7 @@ def my_value_store_handler(req):
     return None  # 示例占位：实际实现应处理请求
 
 def region_gate(ctx):
-    if "cn" in ctx.tags:
+    if "cn" in ctx.labels:
         return "cn-region"  # 决策型返回值，语义由调用方约定
     return None  # 弃权，交给后续 handler
 

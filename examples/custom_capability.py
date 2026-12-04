@@ -27,7 +27,7 @@ from actant.effects import ask
 class RouteRequest:
     task_name: str
     peers: list[str] = field(default_factory=list)
-    tags: list[str] = field(default_factory=list)
+    labels: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -36,16 +36,16 @@ class ScheduleRequest:
     pending: list[str] = field(default_factory=list)
 
 
-class TagAwareRouter:
+class LabelAwareRouter:
     """按标签路由的自定义 ask handler。
 
     ``__call__(ctx) -> str | None``；返回 None 表示弃权，交由下一个 handler。
     """
 
     def __call__(self, ctx: RouteRequest) -> str | None:
-        if "gpu" in ctx.tags:
+        if "gpu" in ctx.labels:
             return "gpu-node"
-        if "io-heavy" in ctx.tags:
+        if "io-heavy" in ctx.labels:
             return "io-node"
         return None  # 弃权 → 无后续 handler 时 ask 返回 None
 
@@ -87,16 +87,16 @@ class InMemoryStore:
 def main() -> None:
     with Runtime() as rt:
         # 注册自定义 handler：chain 顺序决定 ask 决策优先级（后注册=高优先级）。
-        rt.layer("MyRouter", "ask").chain(TagAwareRouter())
+        rt.layer("MyRouter", "ask").chain(LabelAwareRouter())
         rt.layer("MyScheduler", "ask").chain(PriorityScheduler())
 
         print("=== ask：多 handler 决策链 ===")
-        # tag=gpu → TagAwareRouter 命中 "gpu-node"。
+        # label=gpu → LabelAwareRouter 命中 "gpu-node"。
         print(
             "  gpu task    -> "
-            f"{ask('MyRouter', RouteRequest('train', peers=['a', 'b'], tags=['gpu']))}"
+            f"{ask('MyRouter', RouteRequest('train', peers=['a', 'b'], labels=['gpu']))}"
         )
-        # 无标签 → TagAwareRouter 弃权，无后续 handler 时返回 None。
+        # 无标签 → LabelAwareRouter 弃权，无后续 handler 时返回 None。
         print(
             "  plain task  -> "
             f"{ask('MyRouter', RouteRequest('etl', peers=['a', 'b']))}"

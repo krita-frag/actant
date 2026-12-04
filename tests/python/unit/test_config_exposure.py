@@ -23,6 +23,13 @@ class TestAdvancedConfigExposure:
         assert config.store.max_dbs == 8
         assert config.store.sync_mode == "no_sync"
 
+    def test_no_meta_sync_mode_round_trip(self) -> None:
+        config = _ActantConfig(
+            payload_signing_key="",
+            store=_StoreConfig(sync_mode="no_meta_sync"),
+        )
+        assert config.store.sync_mode == "no_meta_sync"
+
     def test_worker_fields_round_trip(self) -> None:
         config = _ActantConfig(
             payload_signing_key="",
@@ -75,7 +82,7 @@ class TestAdvancedConfigExposure:
 
 
 class TestStoreStats:
-    def test_storage_stats_and_backup(self, tmp_path: Path) -> None:
+    def test_storage_stats(self) -> None:
         import actant
 
         rt = actant.Runtime.test()
@@ -86,11 +93,6 @@ class TestStoreStats:
             assert stats.max_readers > 0
             assert stats.file_bytes > 0
             assert 0.0 <= stats.utilization_ratio <= 1.0
-
-            backup = tmp_path / "backup.mdb"
-            size = rt.backup_to(backup)
-            assert backup.exists()
-            assert size == backup.stat().st_size
         finally:
             rt.stop()
 

@@ -29,8 +29,7 @@ from act_ext_testkit import (
     TestCluster,
     TraceRecorder,
     assert_all_terminal,
-    assert_lifecycle_valid,
-    assert_no_duplicate_execution,
+    assert_invariants,
     generate_signing_key,
     wait_until,
 )
@@ -87,7 +86,7 @@ def test_signed_payloads_execute_across_nodes() -> None:
         )
         cluster.start(topology="mesh")
 
-        @task(tags=["engine=worker"], timeout_ms=20_000)
+        @task(where={"engine": "worker"}, timeout_ms=20_000)
         def add(x: int, y: int) -> int:
             return x + y
 
@@ -119,7 +118,7 @@ def test_quota_placement_routes_to_capable_node() -> None:
         )
         cluster.start(topology="mesh")
 
-        @task(tags=["engine=worker"], quota="gpu", timeout_ms=20_000)
+        @task(where={"engine": "worker"}, needs={"gpu": 1}, timeout_ms=20_000)
         def use_gpu(value: int) -> int:
             return value
 
@@ -136,7 +135,7 @@ def test_concurrent_tasks_keep_lifecycle_invariants() -> None:
         trace = TraceRecorder(partial=True)
         trace.attach_cluster(cluster)
 
-        @task(tags=["engine=worker"], timeout_ms=20_000)
+        @task(where={"engine": "worker"}, timeout_ms=20_000)
         def square(value: int) -> int:
             return value * value
 
@@ -152,8 +151,8 @@ def test_concurrent_tasks_keep_lifecycle_invariants() -> None:
             description="all task terminal events observed",
         )
         assert_all_terminal(trace, task_ids)
-        assert_no_duplicate_execution(trace)
-        assert_lifecycle_valid(trace)
+        assert_invariants(trace)
+        assert_invariants(trace)
 
 
 def test_worker_crash_survivor_keeps_serving() -> None:
@@ -162,7 +161,7 @@ def test_worker_crash_survivor_keeps_serving() -> None:
         cluster.kill("w1")
         cluster.wait_peer_lost("submit", "w1", timeout_s=15)
 
-        @task(tags=["engine=worker"], timeout_ms=20_000)
+        @task(where={"engine": "worker"}, timeout_ms=20_000)
         def identity(value: str) -> str:
             return value
 
@@ -180,7 +179,7 @@ def test_dynamic_worker_join_is_routable() -> None:
         cluster.join("wc", labels={"engine": "late"}, max_concurrent_tasks=1)
         cluster.wait_peer_visible("submit", "wc", timeout_s=15)
 
-        @task(tags=["engine=late"], timeout_ms=20_000)
+        @task(where={"engine": "late"}, timeout_ms=20_000)
         def whoami() -> str:
             return "wc"
 
@@ -203,7 +202,7 @@ def test_chaos_script_then_cluster_recovers() -> None:
 
         cluster.wait_peer_lost("submit", "w1", timeout_s=15)
 
-        @task(tags=["engine=worker"], timeout_ms=20_000)
+        @task(where={"engine": "worker"}, timeout_ms=20_000)
         def add(x: int, y: int) -> int:
             return x + y
 
@@ -223,7 +222,7 @@ def test_performance_sampling_and_report_roundtrip(tmp_path: Path) -> None:
         trace.attach_cluster(cluster)
         sampler = PerformanceSampler(interval_s=0.05).start()
 
-        @task(tags=["engine=worker"], timeout_ms=20_000)
+        @task(where={"engine": "worker"}, timeout_ms=20_000)
         def sleep_and_return(ms: int) -> int:
             import time
 

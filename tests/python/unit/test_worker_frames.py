@@ -370,6 +370,6 @@ def test_cancel_frame_associates_with_envelope_task_id() -> None:
         reader.close()
         writer.close()
 
-    # 空 task_id（旧帧兼容形态）：长度 = type(1) + force_after(4) + tid_len(2)。
+    # 空 task_id（损坏帧形态）：解析为空串，交由 `_CancelHolder` 忽略。
     legacy = struct.pack("<IBIH", 7, 0x02, 0, 0)
     assert _parse_cancel_frame_body(legacy[5:]) == (0, "")

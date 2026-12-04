@@ -74,13 +74,11 @@ class TestJournalContract:
 
         done = next(e for e in journal if e["kind"] == "task_completed")
         assert done["task_id"], done
-        from actant._internal.tasks.helpers import (
-            RESULT_FLAG_SUCCESS,
-            _decode_result_value,
-        )
+        from actant._internal.tasks.frame import decode_result_value
+        from actant._internal.tasks.helpers import RESULT_FLAG_SUCCESS
 
         assert done["payload"][:1] == RESULT_FLAG_SUCCESS
-        assert _decode_result_value(done["payload"]) == 42
+        assert decode_result_value(done["payload"]) == 42
 
         node_added = next(e for e in journal if e["kind"] == "node_added")
         assert isinstance(node_added["payload"], bytes) and node_added["payload"]

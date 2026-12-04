@@ -194,15 +194,12 @@ impl ActantConfig {
     /// 语义，避免依赖运行时 `warn` 日志被忽视。
     pub fn validate(&self) -> Result<(), crate::common::ActantError> {
         self.worker.scheduler_kind.validate()?;
+        self.worker.validate_pools()?;
         self.network.discovery_mode.validate()?;
         self.failover.validate()?;
         // 零值容量/间隔会让 tokio channel 或 interval 在运行期 panic，
         // 在启动期一次性拒绝。`worker.max_concurrent_tasks = 0` 例外：
         // 它是 submit-only 节点的合法配置，由 Worker 派发闸显式处理。
-        require_nonzero(
-            "worker.num_worker_processes",
-            self.worker.num_worker_processes as u64,
-        )?;
         require_nonzero("actor.mailbox_capacity", self.actor.mailbox_capacity as u64)?;
         require_nonzero(
             "network.event_channel_capacity",
@@ -228,17 +225,21 @@ impl ActantConfig {
             "gossip.heads_broadcast_interval_ms",
             self.gossip.heads_broadcast_interval_ms,
         )?;
-        // 0 会让 dispatch 侧的硬超时 sleep 立即到期：任务派发即被判超时、
-        // worker 进程被强杀替补，节点表现为"所有任务秒杀 + 进程池持续重建"。
-        require_nonzero(
-            "worker.default_task_timeout_ms",
-            self.worker.default_task_timeout_ms,
-        )?;
+        // `worker.default_task_timeout_ms = 0` 是合法配置：0 = 无硬超时，
+        // dispatcher 对 `timeout.is_zero()` 显式走 pending 永不到期分支，
+        // 不会像早期那样 sleep(0) 立即到期把任务秒杀。
         if self.require_payload_signing && self.payload_signing_key.is_empty() {
             return Err(crate::common::ActantError::Config(
                 "require_payload_signing=true but payload_signing_key is empty; \
                  configure a non-empty shared secret or set require_payload_signing=false \
                  for development"
+                    .into(),
+            ));
+        }
+        if self.network.require_signed_records && self.payload_signing_key.is_empty() {
+            return Err(crate::common::ActantError::Config(
+                "network.require_signed_records=true but payload_signing_key is empty; \
+                 heartbeat / claim MAC needs the cluster shared secret"
                     .into(),
             ));
         }
@@ -339,6 +340,33 @@ pub mod scheduler_kind {
     pub const FIFO: &str = "fifo";
 }
 
+/// 缺省执行池名。普通任务（未声明 `pool=`）路由到此池。
+///
+/// 同时是节点配额键与任务 claim 键；`actant-core` 的
+/// `runtime::pool::DEFAULT_POOL_NAME` 是本常量的别名。
+pub const DEFAULT_WORKER_POOL: &str = "default";
+
+/// 一个本地执行池：独立 worker 容量与启动规格。
+///
+/// 池之间互相隔离（各自的进程池与信号量），任务通过 `placement.claim`
+/// 的池名键选中执行池。`name` 同时是节点配额键，容量即 `workers`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerPoolSpec {
+    /// 池名。必须是唯一的非空字符串；非空池集合中必须存在 `"default"` 池。
+    pub name: String,
+    /// 池内 worker 子进程数（每个进程同一时刻执行一个任务）。
+    pub workers: usize,
+    /// 拉起本池 worker 子进程的可执行文件路径。
+    #[serde(default)]
+    pub worker_program: String,
+    /// 传给 `worker_program` 的参数（不含 program 自身）。
+    #[serde(default)]
+    pub worker_args: Vec<String>,
+    /// 注入本池 worker 子进程的环境变量。空表 = 完全继承父进程环境。
+    #[serde(default)]
+    pub worker_env: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerConfig {
     /// 节点拓扑角色：决定是否 claim workflow 与是否执行本地任务。
@@ -349,11 +377,14 @@ pub struct WorkerConfig {
     /// 调度器类型，内置项见 [`scheduler_kind`]。
     #[serde(default = "default_scheduler_kind")]
     pub scheduler_kind: SchedulerKind,
+    /// 任务默认硬超时（毫秒）；`0` 表示**无超时**（dispatch 跳过硬超时臂）。
+    /// 与任务级 `timeout_ms = Some(0)` 视为未设置同一口径。
+    #[serde(default)]
     pub default_task_timeout_ms: u64,
     /// 本地最大并发任务数（信号量背压 + 远端转发判断）。
     ///
-    /// 进程池后端的有效本地并发由 worker 子进程数决定；此值应等于
-    /// `num_worker_processes`，保持信号量与进程池容量一致。
+    /// 配置了 worker 池时，该值在 `RuntimeBuilder::build` 中被归一化为所有池
+    /// 的 worker 数之和，保持并发信号量与进程池总容量一致。
     pub max_concurrent_tasks: usize,
     /// 远端任务结果直连投递失败后的重试退避基数（毫秒）。
     ///
@@ -372,18 +403,25 @@ pub struct WorkerConfig {
     pub starvation_timeout_ms: u64,
     /// 本节点声明的命名配额容量（如 `"gpu": 2`）。
     ///
-    /// 任务携带 `quota` 时，执行节点在本地原子扣减；容量耗尽则延后重入队。
+    /// 任务携带 `needs` 时，执行节点在本地原子扣减；容量耗尽则延后重入队。
     /// 心跳广播每项的**剩余**容量，路由策略据此避免转发到已满节点。
     /// 单维命名计数；多维资源（CPU/mem 向量）属第 3 层，不进核心。
     #[serde(default)]
     pub node_quotas: BTreeMap<String, u32>,
-    /// worker 子进程数（进程池大小）。每个 worker 进程同一时刻执行一个任务，
-    /// 杀进程即精确终止一个任务。默认 `num_cpus`。
-    pub num_worker_processes: usize,
-    /// 拉起 worker 子进程的可执行文件路径。
+    /// 本地执行池。空且 `max_concurrent_tasks > 0` 时由
+    /// `RuntimeBuilder::build` 合成单个 `default` 池（worker 数取该值，启动
+    /// 规格取下方全局字段）；`max_concurrent_tasks = 0` 是 submit-only 节点，
+    /// 不合成池也不拉起 worker。
+    ///
+    /// 池名同时是节点配额键：池内任务以 `claim[池名] = 1` 选中该池，因此
+    /// 每个池的 worker 数会被归一化为 `node_quotas[池名]` 的容量。
+    #[serde(default)]
+    pub worker_pools: Vec<WorkerPoolSpec>,
+    /// 合成 `default` 池时使用的 worker 可执行文件路径。
+    ///
     /// 进程池以 `[worker_program, worker_args…]` 启动 worker；参数与环境变量
     /// 由绑定层或嵌入方提供（核心不感知任何语言语义）。Python 绑定层始终注入
-    /// 运行中的解释器路径。
+    /// 运行中的解释器路径。显式配置 `worker_pools` 时本字段不参与。
     #[serde(default)]
     pub worker_program: String,
     /// 传给 `worker_program` 的参数（不含 program 自身）。Python 绑定层注入
@@ -392,7 +430,7 @@ pub struct WorkerConfig {
     pub worker_args: Vec<String>,
     /// 注入 worker 子进程的环境变量。空表 = 完全继承父进程环境。
     /// Python 绑定层经此注入模块搜索路径（`PYTHONPATH`）；键唯一，重复注入
-    /// 以最后一次为准。
+    /// 以最后一次为准。显式配置 `worker_pools` 时本字段不参与。
     #[serde(default)]
     pub worker_env: BTreeMap<String, String>,
     /// worker 进程崩溃后任务重新入队重路由的最大执行次数（含首次执行）。
@@ -451,7 +489,7 @@ impl Default for WorkerConfig {
             remote_fallback_delay_ms: 500,
             starvation_timeout_ms: default_starvation_timeout_ms(),
             node_quotas: BTreeMap::new(),
-            num_worker_processes: proc_count,
+            worker_pools: Vec::new(),
             crash_failover_max_attempts: 3,
             worker_program: String::new(),
             worker_args: Vec::new(),
@@ -461,6 +499,71 @@ impl Default for WorkerConfig {
             prefetch_min: default_prefetch_min(),
             prefetch_max: default_prefetch_max(),
         }
+    }
+}
+
+impl WorkerConfig {
+    /// 校验执行池布局。
+    ///
+    /// 空集合合法：`max_concurrent_tasks > 0` 时由 `RuntimeBuilder::build`
+    /// 合成 `default` 池；`0` 是 submit-only 节点（不拉起 worker）。非空集合
+    /// 必须包含 [`DEFAULT_WORKER_POOL`]，池名非空、无首尾空白、唯一且不超过
+    /// claim 键长度上限，`workers > 0` 且可映射为 u32 配额容量。
+    ///
+    /// 配额合并与总容量归一化不属于布局校验，由 builder 负责。
+    pub fn validate_pools(&self) -> Result<(), crate::common::ActantError> {
+        if self.worker_pools.is_empty() {
+            return Ok(());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        let mut has_default = false;
+        for pool in &self.worker_pools {
+            if pool.name.trim().is_empty() {
+                return Err(crate::common::ActantError::Config(
+                    "worker pool name must not be empty".into(),
+                ));
+            }
+            if pool.name != pool.name.trim() {
+                return Err(crate::common::ActantError::Config(format!(
+                    "worker pool name must not have surrounding whitespace: {:?}",
+                    pool.name
+                )));
+            }
+            if pool.name.len() > crate::common::placement::PLACEMENT_MAX_STR {
+                return Err(crate::common::ActantError::Config(format!(
+                    "worker pool name is {} bytes, limit is {}",
+                    pool.name.len(),
+                    crate::common::placement::PLACEMENT_MAX_STR
+                )));
+            }
+            if pool.workers == 0 {
+                return Err(crate::common::ActantError::Config(format!(
+                    "worker pool '{}' must have at least one worker",
+                    pool.name
+                )));
+            }
+            if pool.workers > u32::MAX as usize {
+                return Err(crate::common::ActantError::Config(format!(
+                    "worker pool '{}' declares {} workers, exceeding the quota counter limit {}",
+                    pool.name,
+                    pool.workers,
+                    u32::MAX
+                )));
+            }
+            if !names.insert(pool.name.as_str()) {
+                return Err(crate::common::ActantError::Config(format!(
+                    "duplicate worker pool name '{}'",
+                    pool.name
+                )));
+            }
+            has_default |= pool.name == DEFAULT_WORKER_POOL;
+        }
+        if !has_default {
+            return Err(crate::common::ActantError::Config(format!(
+                "worker pools must include a '{DEFAULT_WORKER_POOL}' pool: plain tasks (no pool=) route there"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -488,15 +591,17 @@ pub struct NetworkConfig {
     /// 超过 4 MiB 的载荷应走 blob 通道（独立 ALPN，不受此约束）。
     #[serde(default = "default_max_message_size")]
     pub max_message_size: usize,
-    /// P2P 节点认证白名单：允许建立直连请求-响应的 iroh EndpointId 字符串集合。
+    /// P2P 节点认证白名单：允许加入集群的节点身份字符串集合。
     ///
-    /// 空（默认）= 开放模式，接受任意对端的直连。
-    /// 非空 = 仅接受 EndpointId 在此列表中的对端的直连请求；其余连接在 ALPN
-    /// `accept` 阶段即被关闭，不读取其请求体。
+    /// 空（默认）= 开放模式，接受任意对端。
+    /// 非空时两处生效：传输层只接受 peer id 在列表内的对端直连（其余连接在
+    /// 协议握手阶段即被关闭，不读取请求体）；failover 只接受 `node_id` 在
+    /// 列表内的入站心跳。
     ///
-    /// 元素必须是 iroh endpoint id（z32，如 `Runtime.peer_id`）；启动期校验，
-    /// 写成完整 `endpoint_addr` 会返回 `Config` 错误而不是静默失联。
-    /// 同一集合还用于 gossip 直连邻居过滤与入站心跳的成员校验。
+    /// 元素是「节点身份字符串」，具体形态由传输层定义：iroh 传输下是 endpoint
+    /// id（z32，`Runtime.peer_id`，此时 `node_id` 必须与之相等），自定义 fabric
+    /// 下是 fabric 自己的节点标识。传输层身份与节点 id 不一致的 fabric 会在
+    /// 启动期报 `Config` 错误，而不是静默失联。
     #[serde(default)]
     pub allowed_peer_ids: Vec<String>,
     /// 单次直连请求-响应调用的超时（毫秒）。覆盖 connect + open_bi + 读写全过程。
@@ -534,12 +639,14 @@ pub struct NetworkConfig {
     /// 空（默认）= 沿用 preset 的 relay 设置。
     #[serde(default)]
     pub relay_endpoints: Vec<String>,
-    /// 强制校验心跳节点记录签名（身份与信任）。
+    /// 强制校验心跳与 claim 的成员记录 MAC（身份与信任）。
     ///
-    /// `true` 时 `FailoverManager` 拒绝缺签或验签失败的 gossip 心跳——
-    /// 节点记录必须由其 iroh endpoint 私钥签名，防止伪造他人节点身份。
+    /// `true` 时 `FailoverManager` 拒绝缺 MAC 或校验失败的 gossip 心跳与
+    /// orchestrator claim——记录必须以集群共享密钥（`payload_signing_key`）
+    /// 计算 BLAKE3 keyed MAC，且时间戳在 `failure_timeout_ms` 容差内。
+    /// 信任模型与数据面一致：持有共享密钥即成员。
     /// `false`（默认，开发/单机模式）跳过校验；`Runtime.production()`
-    /// 默认开启。
+    /// 默认开启。开启时 `payload_signing_key` 必须非空（启动期校验）。
     #[serde(default)]
     pub require_signed_records: bool,
 }
@@ -593,40 +700,75 @@ impl Default for NetworkConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowConfig {
+    #[serde(default = "default_state_poll_interval_ms")]
     pub state_poll_interval_ms: u64,
+    #[serde(default)]
     pub completed_retention_count: usize,
     /// 后台持久化刷新间隔（毫秒）。
     /// 脏工作流执行状态按此间隔批量写入存储，而非每次状态变更都写，减少写放大。
     /// 终态总是立即持久化。
+    #[serde(default = "default_persist_flush_interval_ms")]
     pub persist_flush_interval_ms: u64,
     /// 事件历史留存：每个工作流最多保留多少条**已被快照吸收**的事件
     /// （即 `id <= 持久化水位` 的那一批）。
     ///
-    /// `0` = **不裁剪**（默认，保守：不静默改变既有留存行为）。
-    /// 水位**之后**的事件永不裁剪——它们是重放所需的增量。见
-    /// 事件历史留存策略。
+    /// `0` = **不裁剪**（显式关闭；journal（含终态结果字节）随该工作流
+    /// 无限增长）。默认 `10000`：水位**之后**的事件永不裁剪——它们是
+    /// 重放所需的增量，裁剪只影响已被快照吸收的历史。见事件历史留存策略。
+    #[serde(default = "default_event_log_max_events_per_workflow")]
     pub event_log_max_events_per_workflow: usize,
+}
+
+// 部分反序列化（Deserialize）路径的默认值：与 `Default` 实现的字面量
+// 一一对应（该实现的字段值由 test_workflow_config_defaults_match_rust
+// 与 .pyi 文档三方钉住，调整默认值时同步修改这里）。
+fn default_state_poll_interval_ms() -> u64 {
+    500
+}
+
+fn default_persist_flush_interval_ms() -> u64 {
+    200
+}
+
+fn default_event_log_max_events_per_workflow() -> usize {
+    10000
 }
 
 impl Default for WorkflowConfig {
     fn default() -> Self {
         Self {
+            // 默认值字面量被 `test_workflow_config_defaults_match_rust` 解析
+            // 并与 .pyi 文档钉住；serde default 函数（部分反序列化路径）
+            // 必须与这里的字面量一一对应，调整时两处同步改。
+            // 该解析不识别数字分隔符，字面量不加 `_`。
             state_poll_interval_ms: 500,
             completed_retention_count: 1000,
             persist_flush_interval_ms: 200,
-            event_log_max_events_per_workflow: 0,
+            event_log_max_events_per_workflow: 10000,
         }
     }
 }
 
 /// Store 持久化同步策略。
 ///
-/// 控制写入路径的 fsync 行为，在 LMDB 打开时定稿（`MDB_NOSYNC`）。
+/// 控制写入路径的 fsync 行为，在 LMDB 打开时定稿（`MDB_NOSYNC` /
+/// `MDB_NOMETASYNC`）。
 ///
 /// | 模式 | 写延迟 | 数据丢失窗口 | 适用场景 |
 /// |------|--------|--------------|----------|
 /// | `Sync` | ~2.9 ms（含 fsync） | 0（提交即持久） | 关键状态（默认） |
+/// | `NoMetaSync` | ~2.9 ms（数据页 fsync，meta 页不刷） | OS 崩溃时最近一次 meta 更新 | 可接受 meta 回退的写入密集场景 |
 /// | `NoSync` | ~10-50 µs（mmap 写入） | OS 崩溃时未刷盘部分 | 可重建的缓存型数据 |
+///
+/// # `NoMetaSync` 语义
+///
+/// `NoMetaSync` 在 LMDB 打开时设置 `MDB_NOMETASYNC`：写事务 commit 时仍
+/// fsync 数据页，但 meta 页（记录根页与事务 ID）不 fsync，交给 OS 异步刷盘。
+/// 进程崩溃但 OS 正常运行时数据不丢失；OS 崩溃或断电时，已 fsync 的数据页
+/// 可能因 meta 未落盘而不可见——回退到最近一次已持久化的 meta，而不是
+/// 丢弃全部未刷盘写入。相比 `NoSync` 仍保证数据页顺序落盘，代价接近 `Sync`
+/// （每次 commit 仍有数据页 fsync）；它的收益场景是同一事务内数据页较多、
+/// meta 占比低的批量写，而不是单条小写入。
 ///
 /// # `NoSync` 语义
 ///
@@ -639,6 +781,8 @@ pub enum SyncMode {
     /// 每次写事务 commit 即 fsync（默认，最强持久性）。
     #[default]
     Sync,
+    /// 数据页 fsync，meta 页跳过 fsync（OS 崩溃时可能回退到上一个 meta）。
+    NoMetaSync,
     /// 跳过 fsync，依赖 OS page cache 异步刷盘。
     NoSync,
 }
@@ -650,7 +794,7 @@ pub struct StoreConfig {
     pub max_dbs: u32,
     /// 单 key 写入路径的同步策略。默认 [`SyncMode::Sync`]。
     ///
-    /// 详见 [`SyncMode`] 文档对三种模式语义与权衡的说明。
+    /// 详见 [`SyncMode`] 文档对两种模式语义与权衡的说明。
     #[serde(default)]
     pub sync_mode: SyncMode,
 }

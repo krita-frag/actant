@@ -10,6 +10,7 @@ __all__ = [
     "ActantTimeoutError",
     "ActorError",
     "AlreadyExistsError",
+    "BackupError",
     "BlockingInEventLoopError",
     "ConfigError",
     "FlowReplayError",
@@ -28,7 +29,6 @@ __all__ = [
     "WorkflowError",
     "WorkflowFailedError",
     "raise_for_kind",
-    "raise_for_state",
 ]
 
 
@@ -68,6 +68,24 @@ class StorageError(_HintedActantError):
         " (LMDB uses process-level locking — multiple processes on the same data_dir will fail),"
         " and verify disk space."
     )
+
+
+class BackupError(StorageError):
+    """备份校验 / 恢复的可预期失败（可按 ``StorageError`` 捕获）。"""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        hint: str = "",
+        not_found: bool = False,
+    ) -> None:
+        super().__init__(message, hint=hint)
+        self.code = code
+        self.message = message
+        self.hint = hint
+        self.not_found = not_found
 
 
 class NetworkError(_HintedActantError):
@@ -153,7 +171,7 @@ class TaskCancelledError(_HintedActantError):
     """操作被取消。"""
 
     kind = "cancelled"
-    hint = " The task was cancelled via Runtime.cancel_task() or a parent flow was cancelled. Use AsyncResult.state to check cancellation status."
+    hint = " The task was cancelled via Runtime.cancel_task() or a parent flow was cancelled. Use Future.state to check cancellation status."
 
 
 class InvalidStateError(_HintedActantError):
@@ -166,12 +184,16 @@ class InvalidStateError(_HintedActantError):
 class BlockingInEventLoopError(InvalidStateError):
     """在运行中的 event loop 线程上执行阻塞等待。
 
-    阻塞会冻结整个循环；调用方应改用 ``await handle`` 或
-    ``await actant.gather(...)``。
+    阻塞会冻结整个循环；async 代码应 ``await`` 对应句柄（``Future`` /
+    ``Submission``）或 ``await actant.gather(...)``；只能同步读取的入口
+    （如 ``FlowHandle.result``）放进 worker 线程执行（``asyncio.to_thread``）。
     """
 
     kind = "blocking_in_event_loop"
-    hint = " Use `await handle` or `await actant.gather(...)` inside async code."
+    hint = (
+        " Await the Future/Submission or actant.gather(...) inside async code;"
+        " run synchronous-only readers in a worker thread (asyncio.to_thread)."
+    )
 
 
 class InternalError(_HintedActantError):
@@ -201,16 +223,21 @@ class PayloadTooLargeError(ActantError):
 
 
 # Workflow 状态异常（面向用户的高层异常）
-class WorkflowFailedError(ActantError):
+class WorkflowFailedError(_HintedActantError):
     """Workflow 执行失败。"""
+
+    kind = "workflow_failed"
+    hint = (
+        " Inspect task_name/task_error attributes for the failing task."
+        " Consider adding retries or adjusting failure_strategy in the DAG."
+    )
 
     def __init__(
         self, message: str, *, task_name: str | None = None, task_error: str | None = None
     ) -> None:
         self.task_name = task_name
         self.task_error = task_error
-        hint = " Inspect task_name/task_error attributes for the failing task. Consider adding retries or adjusting failure_strategy in the DAG."
-        super().__init__(message + " " + hint, kind="workflow_failed")
+        super().__init__(message)
 
 
 class WorkflowCancelledError(_HintedActantError):
@@ -241,18 +268,20 @@ class FlowReplayError(_HintedActantError):
 
 # Rust ActantError variant → Python exception class
 #
+# 另有一组 wire 专有 kind（"placement" / "quota" / "routing" / "scheduler"）
+# 由 Rust `format_error_kind` 直接写入错误串，不对应 ActantError 枚举变体，
+# 因此不在本表中：reconstruct_error 对它们兜底为基类 ActantError（带 kind，
+# 无专属类）。
+#
 # 注意：以下三个 Python 异常类故意不在此表中，原因如下：
 # - PayloadTooLargeError (kind="payload_too_large")：无对应 Rust ActantError 变体，
 #   由 Python 层在序列化后直接检查大小并抛出。其构造签名为 (actual, limit) 而非
 #   (message)，与 raise_for_kind(kind, message) 接口不兼容。
 # - WorkflowFailedError (kind="workflow_failed")：workflow 终态异常，由
-#   raise_for_state() 根据 workflow 终态 "Failed" 映射，而非来自 Rust ActantError。
+#   flow 等待终态的内部路径直接构造，而非来自 Rust ActantError。
 # - WorkflowCancelledError (kind="workflow_cancelled")：同上，对应终态 "Cancelled"。
 _KIND_TO_EXCEPTION: dict[str, type[ActantError]] = {
     "storage": StorageError,
-    # Rust `Heed` 变体在 PyErr 路径映射为 StorageError（见 src/py/error.rs），
-    # kind 前缀路径必须给出一致结果，否则同一错误经不同通道会退化为基类。
-    "heed": StorageError,
     "storage_io": StorageError,
     "network": NetworkError,
     "serialization": SerializationError,
@@ -272,13 +301,6 @@ _KIND_TO_EXCEPTION: dict[str, type[ActantError]] = {
     "blocking_in_event_loop": BlockingInEventLoopError,
     "replay": FlowReplayError,
     "internal": InternalError,
-}
-
-# Workflow 终态 → Python exception class
-_STATE_TO_EXCEPTION: dict[str, type[ActantError]] = {
-    "Timeout": ActantTimeoutError,
-    "Failed": WorkflowFailedError,
-    "Cancelled": WorkflowCancelledError,
 }
 
 
@@ -349,38 +371,3 @@ def reconstruct_error(error_str: str) -> ActantError:
     kind, message = _decode_error_kind(error_str)
     # 各子类 __init__ 会添加 hint 后缀，这里直接调用。
     return _exception_for_kind(kind, message)
-
-
-def raise_for_state(state: str, error: str, *, failed_tasks: list[list[str]] | None = None) -> None:
-    """根据 workflow 终态抛出对应的 Python 异常。
-
-    公开便捷接口：供用户从终态快照（``get_workflow_state`` 的 ``state`` /
-    ``error`` / ``failed_tasks`` 字段）直接重建异常。引擎内部路径
-    （``_wait_terminal_and_emit`` / ``AsyncResult``）直接构造子类，不经此函数。
-
-    Args:
-        state: Workflow 终态（如 "Failed", "Cancelled", "Timeout"）。
-        error: 错误消息字符串。
-        failed_tasks: 结构化失败任务列表，每项为 [task_id, task_name, error]。
-    """
-    exc_cls = _STATE_TO_EXCEPTION.get(state)
-    if exc_cls is not None:
-        if exc_cls is WorkflowFailedError:
-            if failed_tasks:
-                # 使用 Rust 端的结构化数据
-                first = failed_tasks[0]
-                task_name = first[1] if len(first) > 1 else None
-                task_error = first[2] if len(first) > 2 else error
-                raise WorkflowFailedError(error, task_name=task_name, task_error=task_error)
-            # failed_tasks 缺省时宽容解析 "task X failed: msg" 格式的
-            # 错误消息提取首任务名；无法解析时 task_name 为 None。
-            task_name = None
-            task_error = error
-            if error.startswith("task ") and " failed" in error:
-                parts = error.split(" failed", 1)
-                task_name = parts[0][5:]  # strip "task " prefix
-                if len(parts) > 1 and parts[1].startswith(": "):
-                    task_error = parts[1][2:]
-            raise WorkflowFailedError(error, task_name=task_name, task_error=task_error)
-        raise exc_cls(error)
-    raise ActantError(error, kind=state.lower())

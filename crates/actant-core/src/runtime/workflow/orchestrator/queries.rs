@@ -7,6 +7,7 @@ use crate::common::serialization::serialize_rkyv;
 use crate::common::{RetryPolicy, TaskId, WorkflowId, STORE_KEY_DAG};
 #[cfg(test)]
 use crate::runtime::workflow::Dag;
+use crate::runtime::workflow::Terminal;
 use crate::runtime::workflow::{Phase, WorkflowExecution};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -47,6 +48,21 @@ pub struct DagEdgeSnapshot {
     pub to: String,
 }
 
+/// 尚未开始执行的节点及其未满足的上游（诊断面，Python `pending_nodes` 的数据源）。
+///
+/// 只回答"谁还没跑、卡在谁后面"，不含结果与 payload：工作流卡住时最常见的原因是
+/// 上游未完成（节点根本还没派发，`why_pending` 对这类节点只能返回 `None`）。
+/// `waiting_on` 为空表示上游都已满足——此时阻塞在调度侧（放置 / 配额延后），
+/// 由 Python 侧并入本节点 Worker 的延后原因。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingNode {
+    pub task_id: String,
+    pub name: String,
+    /// 未完成的上游 `(task_id, phase)`：包含失败 / 取消的上游，据此可看出
+    /// 节点是否永远不会再跑。
+    pub waiting_on: Vec<(String, String)>,
+}
+
 /// 工作流状态摘要（高频轮询的轻量面）。
 ///
 /// 与 [`Orchestrator::get_state`] 的区别是**不搬任务结果字节**：等待终态的轮询
@@ -61,6 +77,29 @@ pub struct WorkflowStateSummary {
     pub error: Option<String>,
     pub succeeded_count: usize,
     pub total_count: usize,
+    /// 提交/启动时刻（epoch 毫秒）。列表面据此算时长，不必拉整份 journal。
+    pub started_at_ms: Option<u64>,
+    /// 任务集指纹（节点 id 排序后 FNV-1a）。heads 交换据此检测"计数相同
+    /// 但任务集分歧"（宿主间代码漂移未 bump version），不等即拉全量。
+    pub task_set_hash: u64,
+}
+
+/// FNV-1a 64 位：稳定、无依赖，指纹只用于分歧检测（非安全场景）。
+fn task_set_hash(
+    tasks: &std::collections::HashMap<TaskId, crate::runtime::workflow::dag::TaskState>,
+) -> u64 {
+    let mut ids: Vec<&str> = tasks.keys().map(|id| id.as_str()).collect();
+    ids.sort_unstable();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in ids {
+        for byte in id.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= u64::from(b',');
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 impl WorkflowStateSummary {
@@ -72,6 +111,8 @@ impl WorkflowStateSummary {
             error: exec.error.clone(),
             succeeded_count: exec.succeeded_count(),
             total_count: exec.total_count(),
+            started_at_ms: exec.started_at_ms(),
+            task_set_hash: task_set_hash(&exec.tasks),
         }
     }
 }
@@ -79,9 +120,8 @@ impl WorkflowStateSummary {
 impl Orchestrator {
     pub fn get_state(&self, workflow_id: &WorkflowId) -> Option<WorkflowExecution> {
         self.state
-            .slots
-            .get(workflow_id)
-            .map(|s| s.execution.clone())
+            .lock_slot_read(workflow_id)
+            .map(|slot| slot.execution.clone())
     }
 
     /// 工作流是否仍是 `adopt_workflow` 插入的 `Loading` 占位符。
@@ -91,8 +131,7 @@ impl Orchestrator {
     /// 重试次数的占位符时必须用本判定，否则占位符会永久滞留。
     pub fn is_placeholder(&self, workflow_id: &WorkflowId) -> bool {
         self.state
-            .slots
-            .get(workflow_id)
+            .lock_slot_read(workflow_id)
             .is_some_and(|slot| slot.state == super::types::SlotState::Loading)
     }
 
@@ -102,7 +141,7 @@ impl Orchestrator {
     /// 仍能看到 Completed / Failed / Cancelled 与错误，而不是把「已淘汰」
     /// 误判成「不存在」而把失败上报为完成。
     pub fn state_summary(&self, workflow_id: &WorkflowId) -> Option<WorkflowStateSummary> {
-        if let Some(slot) = self.state.slots.get(workflow_id) {
+        if let Some(slot) = self.state.lock_slot_read(workflow_id) {
             return Some(WorkflowStateSummary::from_execution(
                 workflow_id,
                 &slot.execution,
@@ -118,15 +157,17 @@ impl Orchestrator {
     /// 收口，避免暴露未接线的全量 clone 面。
     #[cfg(test)]
     pub fn get_dag(&self, workflow_id: &WorkflowId) -> Option<Dag> {
-        self.state.slots.get(workflow_id).map(|s| s.dag.clone())
+        self.state
+            .lock_slot_read(workflow_id)
+            .map(|s| s.dag.clone())
     }
 
     /// DAG 结构快照：不含 payload 的可序列化形态，供 Python 暴露面使用。
     ///
-    /// 与 [`Self::get_dag`] 的区别是**用途**：后者是测试断言用的完整 `Dag`
+    /// 与 `Self::get_dag` 的区别是**用途**：后者是测试断言用的完整 `Dag`
     /// clone；本方法只做"结构可见"，刻意不搬 payload。
     pub fn dag_snapshot(&self, workflow_id: &WorkflowId) -> Option<DagSnapshot> {
-        let slot = self.state.slots.get(workflow_id)?;
+        let slot = self.state.lock_slot_read(workflow_id)?;
         let dag = &slot.dag;
         Some(DagSnapshot {
             workflow_id: workflow_id.as_str().to_string(),
@@ -158,6 +199,48 @@ impl Orchestrator {
         })
     }
 
+    /// 尚未开始执行的节点（`Phase::Pending`）及其未满足的上游。
+    ///
+    /// 与 [`Self::dag_snapshot`]（结构）和 [`Self::get_state`]（全量执行状态，
+    /// 含结果字节）的分工：本方法只读阶段，不克隆任何结果，用于回答
+    /// "工作流为什么停在这里"。工作流不存在时返回 `None`。
+    pub fn pending_nodes(&self, workflow_id: &WorkflowId) -> Option<Vec<PendingNode>> {
+        let slot = self.state.lock_slot_read(workflow_id)?;
+        let mut pending: Vec<PendingNode> = slot
+            .dag
+            .nodes()
+            .filter(|node| {
+                slot.execution
+                    .tasks
+                    .get(&node.task_id)
+                    .is_none_or(|task| task.state == Phase::Pending)
+            })
+            .map(|node| PendingNode {
+                task_id: node.task_id.as_str().to_string(),
+                name: node.name.clone(),
+                waiting_on: slot
+                    .dag
+                    .predecessors_of(&node.task_id)
+                    .into_iter()
+                    .filter_map(|dep| {
+                        // 缺记录按「未开始」处理：节点集与任务表由同一次提交建立，
+                        // 缺项只可能出现在恢复中间态，按最保守的阶段回答。
+                        let phase = slot
+                            .execution
+                            .tasks
+                            .get(&dep.task_id)
+                            .map_or(Phase::Pending, |task| task.state);
+                        (phase != Phase::Completed)
+                            .then(|| (dep.task_id.as_str().to_string(), phase.as_str().to_string()))
+                    })
+                    .collect(),
+            })
+            .collect();
+        // 顺序只影响可读性，按 id 定序让快照可复现（任务表是 HashMap）。
+        pending.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        Some(pending)
+    }
+
     /// 读取工作流的事件历史（审计出口）。
     ///
     /// `after = None` 表示从头读取。事件载荷是 postcard 编码的
@@ -174,12 +257,12 @@ impl Orchestrator {
     pub fn workflow_history(
         &self,
         workflow_id: &WorkflowId,
-        after: Option<crate::runtime::state::event_log::EventId>,
-    ) -> Vec<crate::runtime::state::event_log::LogEntry> {
+        after: Option<crate::runtime::state::log::EventId>,
+    ) -> Vec<crate::runtime::state::log::LogEntry> {
         let Some(log) = self.event_log.clone() else {
             return Vec::new();
         };
-        let topic = format!("workflow:{}", workflow_id.as_str());
+        let topic = workflow_topic(workflow_id);
         log.read_after(&topic, after.as_ref()).unwrap_or_else(|e| {
             tracing::warn!(
                 workflow = %workflow_id.as_str(),
@@ -219,7 +302,7 @@ impl Orchestrator {
             let mut cursor: Option<String> = None;
             loop {
                 let page = match store
-                    .scan_prefix_page(prefix, cursor.as_deref(), PAGE)
+                    .scan_prefix_keys_page(prefix, cursor.as_deref(), PAGE)
                     .await
                 {
                     Ok(page) => page,
@@ -228,10 +311,10 @@ impl Orchestrator {
                         break;
                     }
                 };
-                let Some((last_key, _)) = page.last() else {
+                let Some(last_key) = page.last() else {
                     break;
                 };
-                for (key, _) in &page {
+                for key in &page {
                     if let Some(id) = key.strip_prefix(prefix) {
                         if !id.is_empty() {
                             ids.insert(WorkflowId::new(id.to_string()));
@@ -270,12 +353,22 @@ impl Orchestrator {
         &self,
         workflow_id: &WorkflowId,
     ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
-        if let Some(slot) = self.state.slots.get(workflow_id) {
+        if let Some(slot) = self.state.lock_slot_read(workflow_id) {
             let dag = serialize_or_warn(&slot.dag, workflow_id, "dag")?;
             let exec = serialize_or_warn(&slot.execution, workflow_id, "execution")?;
             let pending = serialize_or_warn(&slot.pending, workflow_id, "pending")?;
             let results = collect_result_map(&slot.execution);
-            let results = postcard::to_allocvec(&results).ok()?;
+            let results = match postcard::to_allocvec(&results) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::warn!(
+                        workflow_id = %workflow_id.as_str(),
+                        error = %e,
+                        "serialize task results failed"
+                    );
+                    return None;
+                }
+            };
             return Some((dag, exec, pending, results));
         }
         let store = self.store.as_ref()?;
@@ -286,7 +379,17 @@ impl Orchestrator {
         // 执行快照不含结果：从 Store 分槽/打包结果重建（缺失时按空集合发送，
         // 接管方仍可从 journal 重放补回）。
         let mut execution: WorkflowExecution =
-            crate::common::serialization::deserialize_rkyv_value(&exec).ok()?;
+            match crate::common::serialization::deserialize_rkyv_value(&exec) {
+                Ok(execution) => execution,
+                Err(e) => {
+                    tracing::warn!(
+                        workflow_id = %workflow_id.as_str(),
+                        error = ?e,
+                        "decode exec snapshot failed"
+                    );
+                    return None;
+                }
+            };
         let missing =
             super::persistence::restore_task_results(store, workflow_id, &mut execution).await;
         if !missing.is_empty() {
@@ -296,11 +399,35 @@ impl Orchestrator {
                 "state snapshot has completed tasks without result payload"
             );
         }
-        let results = postcard::to_allocvec(&collect_result_map(&execution)).ok()?;
+        // 与内存分支同口径：编码失败记 warn 后返回 None（"无状态"），
+        // 不得静默吞掉失败原因——否则对端只会看到"没有副本"。
+        let results = match postcard::to_allocvec(&collect_result_map(&execution)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(
+                    workflow_id = %workflow_id.as_str(),
+                    error = %e,
+                    "serialize task results failed"
+                );
+                return None;
+            }
+        };
         Some((dag, exec, pending, results))
     }
 
+    /// 只摘内存 slot（failover 让位路径的编排层退让）。
+    ///
+    /// 活跃 gauge 的 dec 守卫与 `evict_workflow` 同条件：inc 只发生在
+    /// submit / adopt / recover 的非终态 slot 上，`complete_terminal` 只 dec
+    /// 自己结算的路径。非终态 slot 从这里离开内存却没有 dec，gauge 会永久
+    /// 泄漏 +1（每次双主让位累积一次）；终态 slot 已被 dec 过，重复 dec
+    /// 会负漂移。
     pub fn remove_active_workflow(&self, workflow_id: &WorkflowId) {
+        if let Some(slot) = self.state.lock_slot_read(workflow_id) {
+            if !slot.execution.is_terminal() {
+                crate::metrics::dec_active_workflows();
+            }
+        }
         self.state.remove_workflow(workflow_id);
     }
 
@@ -309,7 +436,7 @@ impl Orchestrator {
     /// 工作流不存在时返回空列表。用于崩溃故障转移时枚举需要重新调度
     /// 的在途任务（见 `reschedule_incomplete_tasks`）。
     pub fn get_running_task_ids(&self, workflow_id: &WorkflowId) -> Vec<TaskId> {
-        if let Some(slot) = self.state.slots.get(workflow_id) {
+        if let Some(slot) = self.state.lock_slot_read(workflow_id) {
             slot.execution
                 .tasks
                 .iter()
@@ -322,6 +449,19 @@ impl Orchestrator {
     }
 
     pub async fn get_result(&self, workflow_id: &WorkflowId) -> Option<Vec<u8>> {
+        // 统一口径：结果键只在终态持久化（persist_terminal）时写入，淘汰时
+        // 随 delete_all_workflow_keys 删除。因此 slot 在内存且非终态时两条
+        // 路径一律从内存聚合——运行期即可读到已完成任务的部分结果；终态或
+        // slot 已消失后才走 store 读取。否则同一嵌入代码在有无 store 两种
+        // 部署下会看到不同的结果可见性。
+        let terminal_in_memory = self
+            .state
+            .lock_slot_read(workflow_id)
+            .map(|slot| slot.execution.is_terminal())
+            .unwrap_or(true);
+        if !terminal_in_memory {
+            return self.get_result_from_memory(workflow_id);
+        }
         if let Some(ref store) = self.store {
             let key = result_key(workflow_id);
             // 持久化错误不应被静默吞为 "未找到"，记录 warning 以暴露底层故障。
@@ -337,45 +477,49 @@ impl Orchestrator {
                 }
             }
         } else {
-            // 内存路径：与 store 路径一致，将所有已完成任务的结果打包为 group。
-            // 使用 collected_results() + pack_group 保证与 store 路径一致。
-            let slot = self.state.slots.get(workflow_id)?;
-            let results = slot.execution.collected_results();
-            if results.is_empty() {
+            self.get_result_from_memory(workflow_id)
+        }
+    }
+
+    /// 内存聚合读取：将本节点已收集的任务结果打包为 group。
+    fn get_result_from_memory(&self, workflow_id: &WorkflowId) -> Option<Vec<u8>> {
+        let slot = self.state.lock_slot_read(workflow_id)?;
+        let results = slot.execution.collected_result_slices();
+        if results.is_empty() {
+            return None;
+        }
+        // pack_group 仅在 results.len() 或任一 item.len() 超 u32::MAX 时失败，
+        // 内存路径下结果集由本节点收集，不可能接近 u32::MAX，但仍需传播错误。
+        match crate::common::pack_group(&results) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                tracing::warn!(
+                    workflow_id = %workflow_id.0,
+                    "pack_group in memory path failed: {}",
+                    e
+                );
                 None
-            } else {
-                // pack_group 仅在 results.len() 或任一 item.len() 超 u32::MAX 时失败，
-                // 内存路径下结果集由本节点收集，不可能接近 u32::MAX，但仍需传播错误。
-                match crate::common::pack_group(&results) {
-                    Ok(bytes) => Some(bytes),
-                    Err(e) => {
-                        tracing::warn!(
-                            workflow_id = %workflow_id.0,
-                            "pack_group in memory path failed: {}",
-                            e
-                        );
-                        None
-                    }
-                }
             }
         }
     }
 
-    /// Returns unpacked task results for a completed workflow.
-    /// Handles both single-result and group-encoded payloads.
+    /// 解包终态结果集（`pack_group` 编码）。
+    ///
+    /// 结果键只由 `pack_group` 写入（带 `TAG_GROUP`）。解码失败说明数据损坏，
+    /// 返回 `None` 并记录 error——不得把不可解析的字节当作"单结果"交给调用方。
+    /// 历史裸载荷兼容已随 0.x 不承诺向后兼容一并移除。
     pub async fn get_results(&self, workflow_id: &WorkflowId) -> Option<Vec<Vec<u8>>> {
         let raw = self.get_result(workflow_id).await?;
         match unpack_payload(&raw) {
             Ok(items) => Some(items),
             Err(e) => {
-                // 未打包的裸 payload（single 标签或历史直写）是合法兼容输入，
-                // 按单结果返回；记录解码原因以便区分兼容路径与损坏数据。
-                tracing::debug!(
+                tracing::error!(
                     workflow_id = %workflow_id.0,
                     error = %e,
-                    "result payload is not a group encoding; treating as a single result"
+                    "stored result payload is corrupt or unrecognized; \
+                     refusing to expose it as a single result"
                 );
-                Some(vec![raw])
+                None
             }
         }
     }

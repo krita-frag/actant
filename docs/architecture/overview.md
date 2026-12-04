@@ -24,6 +24,10 @@ Actant 的身份 = **P2P 无中心 fabric + ERH 能力分发 + 进程级隔离 +
 
 依赖方向单向：`common ← core ← 门面`。CI 强制 `core` / `common` 零绑定层引用，`--no-default-features` 构建是一等公民。
 
+Python 侧同样保持单向：`extensions/*` 依赖 `actant` 核心公共 API；核心包在导入期不加载任何
+`act_ext_*`。CLI 的在线命令（`health` / `inspect` / `journal` / `tui` 等）在函数体内延迟导入
+`act-service` / `act-tui`，因此核心 wheel 可独立安装，在线能力按需安装扩展后启用。
+
 ## 扩展面全景
 
 全部扩展共用 capability / handler / effect 词汇；统一的是词汇与边界，不是调用路径。按解析时机分两个执行域，细节见[框架契约](framework-contract.md)：
@@ -52,17 +56,19 @@ Actant 的身份 = **P2P 无中心 fabric + ERH 能力分发 + 进程级隔离 +
 | --- | --- |
 | `runtime::actor` | Actor trait、邮箱、ActorSystem facade |
 | `runtime::state` | LMDB store、HLC 与事件日志 |
-| `runtime::dispatcher` | 进程池 worker 调度、帧协议与硬超时/崩溃回收 |
+| `runtime::dispatcher` | 进程池 worker 调度、异步帧 I/O 与硬超时/崩溃回收（帧编解码在 `actant-common::common::frames`） |
+| `runtime::pool` | 执行池路由：按任务 `placement.claim` 的池名分发到各池的 `TaskDispatcher` |
 | `runtime::capability` | 数据面 `Store` 执行器（`runtime` 域）。`RuntimeBuilder::build` 安装本节点 LMDB 句柄；`perform("Store", ...)` 由 PyO3 桥发起，直接读写存储，核心内部无调用者 |
 | `runtime::network` | iroh 传输、gossip topic、直连请求响应 |
 | `runtime::blobs` | 内容寻址 blob 存储（FsStore）与跨节点流式拉取协议 |
 | `runtime::workflow` | DAG、Orchestrator、Worker、调度、故障转移与 gossip |
-| `runtime::quota` / `runtime::batch` | 命名配额计数与 batch 进度 |
+| `runtime::quota` | 命名配额计数（`QuotaTracker`） |
 | `runtime::context` / `runtime::events` | Runtime 生命周期编排与观测 tap / 结果通道 |
+| `runtime::layout` | `data_dir` 与备份目录的文件名约定（核心、PyO3 备份与 CLI 诊断共用） |
 | `runtime::builder` | 将上述子系统按依赖顺序装配成 `Runtime` |
 | `metrics` / `observability` | 指标与 tracing 初始化 |
 
-`runtime::workflow` 的子模块：`dag`（DAG 与执行状态）、`orchestrator`（状态机与事件溯源）、`scheduler`（调度策略，见[调度器](scheduler.md)）、`route`（路由策略）、`failover`（租约故障转移，见[故障转移](failover.md)）、`gossip`（工作流快照复制）、`actor`（Actor 化封装）、`messaging`（消息编解码）、`runtime`（Worker 执行循环）。
+`runtime::workflow` 的子模块：`dag`（DAG 与执行状态）、`orchestrator`（状态机与事件溯源）、`scheduler`（调度策略，见[调度器](scheduler.md)）、`route`（路由策略）、`failover`（租约故障转移，见[故障转移](failover.md)）、`gossip`（工作流快照复制）、`semantics`（DAG 推进语义注入缝）、`actor`（Actor 化封装）、`messaging`（消息编解码）、`worker`（Worker 执行循环）。
 
 ### Actor 运行时
 
@@ -77,7 +83,7 @@ Actor 是系统组件专用的本地消息面：`WorkflowActor` / `DagGossipActo
 | `MailboxRegistry` | Actor 邮箱注册表（纯内存投递） |
 | `ActorSystem` | 对外 facade：spawn / send / call / stop |
 
-子模块：`runtime`（trait + context）、`mailbox`（注册表）、`system`（facade + 私有运行循环）。
+子模块：`traits`（trait + context）、`mailbox`（注册表）、`system`（facade + 私有运行循环）。
 
 定位：**系统 Actor 专用的本地运行时**。不做任何持久化——工作流恢复由 orchestrator 的统一工作流历史唯一承载，不存在 mailbox 重放等第二恢复路径。
 
@@ -98,7 +104,7 @@ actant/
 │   └── actant-core/        # 框架主体：actor / workflow / state / network / capability
 ├── src/                    # PyO3 绑定壳（module-name = actant.actant）
 ├── actant/                 # Python 公共 API 与 ERH 扩展模型
-├── extensions/             # 可选扩展包（act-service：L2 服务层；act-ext-testkit：测试台）
+├── extensions/             # 可选扩展包（act-service：L2 服务层；act-ext-testkit：测试台；act-tui：终端控制台）
 ├── examples/               # 可运行示例
 ├── benches/                # Python 与 Rust 基准测试
 ├── tests/python/           # Python 测试（unit / integration / e2e）

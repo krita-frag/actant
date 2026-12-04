@@ -7,6 +7,7 @@
 //! 取消标志。
 
 use super::*;
+use crate::common::frames::MAX_FRAME_BYTES;
 use std::collections::BTreeMap;
 
 const TEST_KEY: &[u8] = b"test-key";
@@ -19,6 +20,14 @@ fn signed(payload: &[u8]) -> Vec<u8> {
 /// 失败时提前返回，无需任何子进程即可覆盖这些路径。
 fn hermetic_dispatcher(key: &[u8]) -> ProcessTaskDispatcher {
     ProcessTaskDispatcher::without_workers(key.to_vec())
+}
+
+/// 构造派发入参：只有 `id` 与 `payload` 对本模块的签名校验路径有意义。
+fn task_with(id: &str, payload: Vec<u8>) -> crate::common::TaskDefinition {
+    let mut task = crate::test_support::contract_task(id, 0);
+    task.id = crate::common::TaskId::from(id);
+    task.payload = payload;
+    task
 }
 
 #[test]
@@ -66,8 +75,7 @@ async fn dispatch_rejects_unsigned_payload() {
     let d = hermetic_dispatcher(TEST_KEY);
     let err = d
         .dispatch(
-            "t",
-            b"raw-unsigned".to_vec(),
+            &task_with("t", b"raw-unsigned".to_vec()),
             new_cancel_flag(),
             Duration::MAX,
         )
@@ -88,7 +96,7 @@ async fn dispatch_rejects_tampered_payload() {
     tampered[last] ^= 0xFF;
 
     let err = d
-        .dispatch("t", tampered, new_cancel_flag(), Duration::MAX)
+        .dispatch(&task_with("t", tampered), new_cancel_flag(), Duration::MAX)
         .await
         .unwrap_err();
     assert!(
@@ -106,7 +114,11 @@ async fn dispatch_with_empty_key_rejects_signed_payload() {
     let signed_payload = crate::common::payload::sign(b"some-key", b"data".to_vec());
 
     let err = d
-        .dispatch("t", signed_payload, new_cancel_flag(), Duration::MAX)
+        .dispatch(
+            &task_with("t", signed_payload),
+            new_cancel_flag(),
+            Duration::MAX,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -138,7 +150,7 @@ fn cancel_frame_bytes_layout() {
     // + task_id_len(2B LE) + task_id。task_id 供 worker 把迟到取消与
     // 目标任务关联（任务边界上不误杀下一个任务）。长度字段含类型字节，
     // 与 `write_frame` / worker `_read_frame` 约定一致。
-    let empty = cancel_frame_bytes(0, "t1");
+    let empty = cancel_frame_bytes(0, "t1").expect("encode cancel frame");
     let expected: Vec<u8> = [
         // 长 = type(1) + force_after(4) + tid_len(2) + tid(2) = 9。
         9u32.to_le_bytes().as_slice(),
@@ -149,7 +161,7 @@ fn cancel_frame_bytes_layout() {
     ]
     .concat();
     assert_eq!(empty, expected);
-    let force = cancel_frame_bytes(1500, "");
+    let force = cancel_frame_bytes(1500, "").expect("encode cancel frame");
     let expected_force: Vec<u8> = [
         // 长 = type(1) + force_after(4) + tid_len(2) + tid(0) = 7。
         7u32.to_le_bytes().as_slice(),
@@ -189,7 +201,7 @@ async fn cancel_stdin_clone_delivers_frame_through_real_child() {
     // 派发写端先行关闭：cat 在读尽缓冲字节后看到 EOF 并退出。
     drop(stdin);
 
-    let frame = cancel_frame_bytes(0, "t1");
+    let frame = cancel_frame_bytes(0, "t1").expect("encode cancel frame");
     let frame_len = frame.len();
     clone
         .write_all(&frame)
@@ -208,8 +220,8 @@ async fn cancel_stdin_clone_delivers_frame_through_real_child() {
     let _ = child.kill().await;
 }
 
-/// Windows：`DuplicateHandle` 克隆必须成功（修复前返回 `None`——协作取消
-/// 整体失效的根源）。帧投递语义由 Unix 用例与 Python 冒烟共同覆盖。
+/// Windows：`DuplicateHandle` 克隆必须成功（返回 `None` 会让协作取消
+/// 整体失效）。帧投递语义由 Unix 用例与 Python 冒烟共同覆盖。
 #[cfg(not(unix))]
 #[tokio::test]
 async fn cancel_stdin_clone_succeeds_on_windows() {
@@ -298,6 +310,81 @@ mod send_frame {
     }
 }
 
+// ───────────────────────── 结果帧 → 语义结局 ─────────────────────────
+//
+// 帧类型是内核判定成败的唯一依据（不反序列化载荷）。失败帧正文自带文本
+// 摘要，供 `TaskCompletion::error` 使用；其余字节是宿主编码的异常载荷。
+
+mod outcome {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    fn failure_body(text: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = vec![0x00u8];
+        body.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        body.extend_from_slice(text.as_bytes());
+        body.extend_from_slice(payload);
+        body
+    }
+
+    #[test]
+    fn success_frame_stays_completed() {
+        match outcome_from_frame(FRAME_RESULT, vec![0x01, 9, 9]).unwrap() {
+            crate::common::TaskOutcome::Completed(body) => assert_eq!(body, vec![0x01, 9, 9]),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_frame_splits_text_and_payload() {
+        let body = failure_body("ValueError: bad", b"PICKLE");
+        match outcome_from_frame(FRAME_RESULT_FAILED, body).unwrap() {
+            crate::common::TaskOutcome::Failed { error, payload } => {
+                assert_eq!(error, "ValueError: bad");
+                assert_eq!(payload, b"PICKLE");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancelled_frame_is_not_a_failure() {
+        let body = failure_body("task cancelled", b"PICKLE");
+        assert!(matches!(
+            outcome_from_frame(FRAME_RESULT_CANCELLED, body).unwrap(),
+            crate::common::TaskOutcome::Cancelled
+        ));
+    }
+
+    #[test]
+    fn truncated_text_length_is_tolerated() {
+        // 声明的文本长度超过正文：按实际可得字节截断，不让整帧作废。
+        let mut body = vec![0x00u8];
+        body.extend_from_slice(&u16::MAX.to_le_bytes());
+        body.extend_from_slice(b"short");
+        match outcome_from_frame(FRAME_RESULT_FAILED, body).unwrap() {
+            crate::common::TaskOutcome::Failed { error, payload } => {
+                assert_eq!(error, "short");
+                assert!(payload.is_empty());
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_frame_rejects_unknown_type() {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.push(0x7f);
+        writer.write_all(&bytes).await.expect("write frame");
+        drop(writer);
+        let err = read_frame(&mut reader)
+            .await
+            .expect_err("unknown frame type must be rejected");
+        assert!(err.to_string().contains("unexpected frame type"), "{err}");
+    }
+}
+
 // ───────────────────────── read_frame 长度上限（伪帧头 OOM 回归） ─────────────────────────
 
 mod read_frame {
@@ -362,7 +449,10 @@ mod read_frame {
         bytes.extend_from_slice(&body);
         writer.write_all(&bytes).await.expect("write frame");
         drop(writer);
-        assert_eq!(read_frame(&mut reader).await.unwrap(), Some(body));
+        assert_eq!(
+            read_frame(&mut reader).await.unwrap(),
+            Some((FRAME_RESULT, body))
+        );
     }
 
     #[tokio::test]
@@ -467,7 +557,11 @@ mod cancel_poller {
         );
         assert_eq!(
             read_once(read_fd).as_deref(),
-            Some(cancel_frame_bytes(0, "t1").as_slice()),
+            Some(
+                cancel_frame_bytes(0, "t1")
+                    .expect("encode cancel frame")
+                    .as_slice()
+            ),
             "poller must write the exact Cancel frame (force_after + task_id)"
         );
         let _ = handle.await;
@@ -553,7 +647,11 @@ mod cancel_poller {
             if maybe_written {
                 assert_eq!(
                     read_once(read_fd).as_deref(),
-                    Some(cancel_frame_bytes(0, "t1").as_slice()),
+                    Some(
+                        cancel_frame_bytes(0, "t1")
+                            .expect("encode cancel frame")
+                            .as_slice()
+                    ),
                     "written report must correspond to a full Cancel frame on the pipe"
                 );
             } else {
@@ -649,8 +747,7 @@ async fn dispatch_retries_once_when_worker_stdin_is_closed() {
 
     let err = d
         .dispatch(
-            "t",
-            signed(b"payload"),
+            &task_with("t", signed(b"payload")),
             new_cancel_flag(),
             Duration::from_millis(200),
         )
@@ -715,11 +812,10 @@ done
         .unwrap();
 
     // 任务一正常完成：worker 经结果臂归还复用，**写端必须一并归还**——
-    // 这是本回归的核心断言（旧实现靠 abort 结束 poller，写端 fd 随 future
-    // drop 关闭，复用 worker 的 cancel_stdin 恒为 None）。
+    // 若靠 abort 结束 poller，写端 fd 随 future drop 关闭，复用 worker 的
+    // cancel_stdin 恒为 None。
     d.dispatch(
-        "t",
-        signed(b"payload"),
+        &task_with("t", signed(b"payload")),
         new_cancel_flag(),
         Duration::from_secs(5),
     )
@@ -754,8 +850,7 @@ done
     let started = std::time::Instant::now();
     let result = d
         .dispatch(
-            "t",
-            signed(b"payload"),
+            &task_with("t", signed(b"payload")),
             flag.clone(),
             Duration::from_secs(5),
         )
@@ -810,7 +905,11 @@ async fn dispatch_after_lost_worker_without_replacement_shrinks_permits() {
     // dispatch 走「丢弃死 worker → 替补失败」路径，返回 Worker 错误；
     // 许可守卫应认领赤字并 forget，而不是把许可归还给不存在的 worker。
     let err = match d
-        .dispatch("t", signed(b"x"), new_cancel_flag(), Duration::from_secs(5))
+        .dispatch(
+            &task_with("t", signed(b"x")),
+            new_cancel_flag(),
+            Duration::from_secs(5),
+        )
         .await
     {
         Ok(_) => panic!("dispatch must fail when no replacement can be spawned"),
@@ -846,4 +945,18 @@ async fn pop_worker_bounded_wait_on_persistently_empty_queue() {
         elapsed < EMPTY_QUEUE_PATIENCE + Duration::from_secs(2),
         "等待不得远超预算，实际 {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn disabled_dispatcher_rejects_dispatch_without_spawning_worker() {
+    let dispatcher = DisabledTaskDispatcher;
+    let err = dispatcher
+        .dispatch(
+            &task_with("submit-only", Vec::new()),
+            CancelFlag::new(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ActantError::Config(_)));
 }

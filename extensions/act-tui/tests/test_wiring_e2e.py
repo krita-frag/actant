@@ -193,9 +193,14 @@ async def test_full_ops_loop(service, tmp_path) -> None:
             lambda: any(line.kind == "completed" for line in detail._journal),
             what="completed terminal event streamed over SSE",
         )
-        assert (detail._state or {}).get("state") == "Completed"
+        # 终态 journal 事件先于 final-load 快照到达，等状态收敛后再断言。
+        await _wait_for(
+            pilot,
+            lambda: (detail._state or {}).get("state") == "Completed",
+            what="detail state converged to completed",
+        )
 
-        # ---- Tasks tab 修复回归：列齐且行已渲染（此前缺列抛错被吞） ----
+        # ---- Tasks tab：列齐且行已渲染 ----
         await pilot.press("2")
         tasks_table = detail.query_one("#tasks-table")
         assert tasks_table.row_count >= 1
@@ -221,10 +226,17 @@ async def test_full_ops_loop(service, tmp_path) -> None:
         search_input.display = True
         search_input.focus()
         await pilot.press(*list("wait"))
-        await pilot.pause()
-        filtered_log = detail.query_one("#journal-log")
-        assert detail._journal_filter == "wait"
-        assert len(filtered_log.lines) < len(detail._journal)  # 过滤生效
+        await _wait_for(
+            pilot,
+            lambda: detail._journal_filter == "wait",
+            what="journal filter text applied",
+        )
+        # 搜索渲染有 0.15s 尾部防抖：等过滤结果真正落到 RichLog，避免固定 pause。
+        await _wait_for(
+            pilot,
+            lambda: len(detail.query_one("#journal-log").lines) < len(detail._journal),
+            what="journal filter applied",
+        )
         await pilot.press("escape")
         assert detail._journal_filter == ""
         assert len(detail.query_one("#journal-log").lines) == len(detail._journal)
@@ -379,9 +391,16 @@ async def test_layout_visibility(service) -> None:
             assert detail.query_one(f"#{pane_id}") is not None
 
         # Raw tab：raw 审计出口数据源（sequence / PascalCase kind）。
+        # 初始加载的 raw 快照可能早于等待点注册，显式 r 重拉后再断言。
         await pilot.press("4")
-        raw_view = detail.query_one("#raw-view")
-        raw_text = str(raw_view.renderable)
+        await pilot.press("r")
+        await _wait_for(
+            pilot,
+            lambda: "WaitPointRegistered"
+            in str(detail.query_one("#raw-view").renderable),
+            what="raw history includes wait point",
+        )
+        raw_text = str(detail.query_one("#raw-view").renderable)
         assert '"history"' in raw_text
         assert '"sequence"' in raw_text
         assert "WaitPointRegistered" in raw_text
@@ -415,21 +434,24 @@ async def test_submit_and_resubmit(service) -> None:
         await pilot.press("o")
         assert isinstance(app.screen, SubmitModal)
         submit_modal = app.screen
-        # FLOW_REGISTRY 中有两个测试 flow：按 name 升序选第二个（gated）。
+        # 定义表顺序即 _refs 顺序；按 name 定位 gated，避免依赖测试进程里
+        # 已注册 flow 的总数（其他用例会运行时注册定义）。
         defs_table = submit_modal.query_one("#submit-defs")
-        assert defs_table.row_count == 2
+        names = [ref.name for ref in submit_modal._refs]
+        gated_index = names.index("tui-e2e-gated")
         # 等待 on_mount 的焦点设置生效，否则按键会落回列表屏错位执行。
         await _wait_for(
             pilot,
             lambda: app.focused is not None and app.focused.id == "submit-defs",
             what="submit modal defs table focused",
         )
-        await pilot.press("j")
+        for _ in range(gated_index):
+            await pilot.press("j")
         # 等待光标真正移动（modal 刚 push 的按键窗口可能吞键），再行选定。
         await _wait_for(
             pilot,
-            lambda: submit_modal.query_one("#submit-defs").cursor_row == 1,
-            what="cursor moved to second definition",
+            lambda: defs_table.cursor_row == gated_index,
+            what="cursor moved to gated definition",
         )
         await pilot.press("enter")  # 选定定义 → 聚焦 args
         await pilot.press(*list("21"))
@@ -446,9 +468,6 @@ async def test_submit_and_resubmit(service) -> None:
         )
         submitted_id = _new_workflows()[0]
         state = client.state(submitted_id) or {}
-        if state.get("state") not in {"Pending", "Running"}:
-            print(f"DEBUG submitted_id={submitted_id} state={state.get('state')}")
-            print(f"DEBUG submit_calls_ref={submit_modal._selected_ref}")
         assert state.get("state") in {"Pending", "Running"}, state
 
         # ---- R：按原 invocation 克隆重跑 ----
@@ -467,7 +486,7 @@ async def test_submit_and_resubmit(service) -> None:
 
 
 async def test_m2_wiring(service, tmp_path, monkeypatch) -> None:
-    """M2 接线：e 导出 journal 落盘、W watch 终态通知、Ctrl+P 面板执行动作。"""
+    """接线：``e`` 导出 journal 落盘、``W`` watch 终态通知、``Ctrl+P`` 面板执行动作。"""
     client = ServiceClient(service.base_url)
     workflow_id = _submit(client, "tui-e2e-gated", 5)
     monkeypatch.chdir(tmp_path)
@@ -630,3 +649,84 @@ async def test_auth_key_wiring(tmp_path) -> None:
         server.stop()
         rt.stop()
         host.join(timeout=5)
+
+
+async def test_cluster_nodes_screen(service) -> None:
+    """N 进入集群节点屏：本节点可见、在途任务、排空/恢复全链路。"""
+    from actant.tasks import get_task_context
+
+    @task(name="tui_e2e_slow")
+    def _slow() -> int:
+        ctx = get_task_context()
+        for _ in range(200):
+            if ctx is not None:
+                ctx.raise_if_cancelled()
+            time.sleep(0.05)
+        return 1
+
+    @flow(name="tui-e2e-slow", version=1)
+    def _slow_flow() -> int:
+        return _slow.submit().result()
+
+    client = ServiceClient(service.base_url)
+    client.submit(_ref("tui-e2e-slow"))
+
+    app = ActTuiApp(service.base_url, refresh_s=0.5)
+    async with app.run_test(size=(130, 36)) as pilot:
+        from act_ext_tui.screens.modals import DrainConfirmModal, NodeDetailModal
+        from act_ext_tui.screens.nodes import NodesScreen
+        from act_ext_tui.screens.workflows import WorkflowsScreen
+
+        list_screen = app.screen
+        assert isinstance(list_screen, WorkflowsScreen)
+        await pilot.press("N")
+        assert isinstance(app.screen, NodesScreen)
+        nodes_screen = app.screen
+        await _wait_for(
+            pilot,
+            lambda: bool((nodes_screen._self_node or {}).get("tasks")),
+            what="in-flight task visible in node snapshot",
+        )
+        self_node = nodes_screen._self_node or {}
+        assert nodes_screen.selected_node_id == str(self_node.get("node_id"))
+        assert self_node["tasks"][0]["state"] in {"pending", "running"}
+
+        # 节点详情：本节点快照包含监听地址、容量与在途任务表。
+        await pilot.press("n")
+        assert isinstance(app.screen, NodeDetailModal)
+        rows = dict(app.screen._rows)
+        assert rows["node_id"] == self_node.get("node_id")
+        assert rows["endpoint_id"]
+        assert app.screen._tasks
+        assert app.screen._tasks[0]["state"] in {"pending", "running"}
+        await pilot.press("escape")
+        await _wait_for(
+            pilot,
+            lambda: isinstance(app.screen, NodesScreen),
+            what="node detail dismissed",
+        )
+
+        # 排空 → 服务端 draining；恢复 → draining 关闭。
+        await pilot.press("d")
+        assert isinstance(app.screen, DrainConfirmModal)
+        await pilot.press("y")
+        await _wait_for(
+            pilot,
+            lambda: (nodes_screen._self_node or {}).get("draining") is True,
+            what="self node draining",
+        )
+        await pilot.press("d")
+        assert isinstance(app.screen, DrainConfirmModal)
+        await pilot.press("y")
+        await _wait_for(
+            pilot,
+            lambda: (nodes_screen._self_node or {}).get("draining") is False,
+            what="self node resumed",
+        )
+
+        await pilot.press("q")
+        await _wait_for(
+            pilot,
+            lambda: isinstance(app.screen, WorkflowsScreen),
+            what="back to workflow list",
+        )

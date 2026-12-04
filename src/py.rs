@@ -1,16 +1,11 @@
 pub mod capability;
 pub mod config;
 pub mod error;
-pub(crate) mod gil_thread;
-pub(crate) mod route_policy;
+pub mod placement;
+pub(crate) mod routing;
 pub mod runtime;
+pub(crate) mod thread;
 pub mod types;
-
-pub use config::{
-    PyActantConfig, PyFailoverConfig, PyGossipConfig, PyNetworkConfig, PyRetryPolicy,
-};
-pub use runtime::{PyNode, PyRuntimeCore, PyTask};
-pub use types::PyTaskCompletion;
 
 use pyo3::prelude::*;
 
@@ -40,6 +35,8 @@ pub fn actant(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     register(m)?;
     m.add_function(pyo3::wrap_pyfunction!(get_version, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(placement::_validate_placement, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(placement::_render_placement, m)?)?;
     Ok(())
 }
 

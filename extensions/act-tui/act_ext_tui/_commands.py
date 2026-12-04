@@ -15,6 +15,7 @@ from textual.screen import Screen
 
 from act_ext_tui.app import ActTuiApp
 from act_ext_tui.screens.detail import DetailScreen
+from act_ext_tui.screens.nodes import NodesScreen
 from act_ext_tui.screens.workflows import WorkflowsScreen
 
 __all__ = ["FleetCommands"]
@@ -47,7 +48,14 @@ def _collect_commands(origin: Screen[Any], app: ActTuiApp) -> list[_Command]:
             _Command("列表：切换归档视图（含终态）", "include_archived 切换", screen.action_toggle_archived),
             _Command("列表：循环排序键", "severity → flow → id → duration → updated", screen.action_cycle_sort),
             _Command("列表：提交工作流", "选已登记定义 + JSON 参数", screen.action_submit_flow),
+            _Command("列表：集群节点", "本节点快照与在线 peer", screen.action_open_nodes),
             _Command("列表：立即刷新", "重拉舰队状态", screen.refresh_now),
+        ]
+    elif isinstance(screen, NodesScreen):
+        commands += [
+            _Command("节点：刷新", "重拉集群视图", screen.action_refresh_now),
+            _Command("节点：详情", "选中节点的身份/状态/容量/地址/在途任务", screen.action_node_detail),
+            _Command("节点：排空/恢复本节点", "确认后切换 draining", screen.action_toggle_drain),
         ]
     elif isinstance(screen, DetailScreen):
         commands += [

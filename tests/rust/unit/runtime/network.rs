@@ -103,7 +103,9 @@ async fn test_send_direct_request_returns_timeout_for_unreachable_peer() {
         "0000000000000000000000000000000000000000000000000000000000000000@127.0.0.1:1";
     let request = DirectRequest::Ping;
 
-    let result = manager.send_direct_request(unreachable_addr, request).await;
+    let result = manager
+        .send_direct_request(unreachable_addr, &request)
+        .await;
     match result {
         Err(ActantError::Timeout(_)) => { /* expected */ }
         Err(ActantError::Network(msg)) => {
@@ -161,12 +163,6 @@ async fn test_network_manager_node_id_and_peer_id() {
 // ───────────────────────── DirectResponseChannel ─────────────────────────
 
 #[tokio::test]
-async fn direct_response_channel_test_stub_returns_none_on_take() {
-    let channel = DirectResponseChannel::test_stub();
-    assert!(channel.take().is_none(), "test_stub should have no stream");
-}
-
-#[tokio::test]
 async fn direct_response_channel_send_response_on_stub_returns_error() {
     let channel = DirectResponseChannel::test_stub();
     let response = DirectResponse::Error {
@@ -179,6 +175,84 @@ async fn direct_response_channel_send_response_on_stub_returns_error() {
     } else {
         panic!("expected Network error");
     }
+}
+
+/// 第三方 fabric 的应答腿：任何写回方式都能包成 `ResponseSink`，框架只经
+/// `DirectResponseChannel` 使用它——这是自定义 `Transport` 能实现
+/// 直连请求-响应的前提：通道只要求一个 `ResponseSink`，不绑定具体传输实现。
+#[tokio::test]
+async fn direct_response_channel_from_custom_sink_delivers_response() {
+    struct RecordingSink(std::sync::Arc<parking_lot::Mutex<Vec<DirectResponse>>>);
+
+    #[async_trait::async_trait]
+    impl ResponseSink for RecordingSink {
+        async fn send(self: Box<Self>, response: DirectResponse) -> crate::common::Result<()> {
+            self.0.lock().push(response);
+            Ok(())
+        }
+    }
+
+    let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let channel = DirectResponseChannel::from_sink(RecordingSink(std::sync::Arc::clone(&seen)));
+    channel
+        .send_response(DirectResponse::Pong)
+        .await
+        .expect("custom sink must accept the response");
+    assert_eq!(seen.lock().len(), 1, "response must reach the sink once");
+}
+
+/// 进程内 fabric 的两条腿：话题广播投给其它订阅者，直连请求拿到应答。
+#[tokio::test]
+async fn memory_fabric_round_trips_broadcast_and_direct_request() {
+    use crate::test_support::MemoryFabricHub;
+
+    let hub = std::sync::Arc::new(MemoryFabricHub::new());
+    let node_a = hub.connect("mem-a");
+    let node_b = hub.connect("mem-b");
+    node_a.subscribe("mem-topic").await.unwrap();
+    node_b.subscribe("mem-topic").await.unwrap();
+
+    node_a
+        .broadcast("mem-topic", b"hello".to_vec())
+        .await
+        .unwrap();
+    match node_b.recv_event().await {
+        Some(NetworkEvent::Message(message)) => {
+            assert_eq!(message.topic, "mem-topic");
+            assert_eq!(message.data, b"hello");
+        }
+        other => panic!("expected broadcast delivery, got {other:?}"),
+    }
+    // 广播不回投发送者：发送方队列必须为空。
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), node_a.recv_event())
+            .await
+            .is_err(),
+        "broadcast must not be delivered back to its sender"
+    );
+
+    let responder = std::sync::Arc::clone(&node_b);
+    let serve = tokio::spawn(async move {
+        match responder.recv_event().await {
+            Some(NetworkEvent::DirectRequest {
+                peer_id,
+                request,
+                channel,
+            }) => {
+                assert_eq!(peer_id, "mem-a");
+                assert!(matches!(*request, DirectRequest::Ping));
+                channel.send_response(DirectResponse::Pong).await.unwrap();
+            }
+            other => panic!("expected direct request, got {other:?}"),
+        }
+    });
+
+    let response = node_a
+        .send_direct_request("mem-b", &DirectRequest::Ping)
+        .await
+        .expect("direct request must be answered");
+    assert!(matches!(response, DirectResponse::Pong));
+    serve.await.unwrap();
 }
 
 // ───────────────────────── Discovery trait ─────────────────────────
@@ -269,7 +343,7 @@ fn direct_request_task_result_serialization_roundtrip() {
         workflow_id: WorkflowId::from("wf-ser"),
         task_id: TaskId::from("t-ser"),
         task_name: "serial_test".to_string(),
-        outcome: WireTaskOutcome::Completed(vec![1, 2]),
+        outcome: TaskOutcome::Completed(vec![1, 2]),
         worker_node: NodeId::from("node-A"),
         attempt: 0,
     };
@@ -288,7 +362,7 @@ fn direct_request_task_result_serialization_roundtrip() {
             assert_eq!(task_id.as_str(), "t-ser");
             assert_eq!(task_name, "serial_test");
             match outcome {
-                WireTaskOutcome::Completed(data) => assert_eq!(data, vec![1, 2]),
+                TaskOutcome::Completed(data) => assert_eq!(data, vec![1, 2]),
                 _ => panic!("expected Completed outcome"),
             }
             assert_eq!(worker_node.as_str(), "node-A");
@@ -300,8 +374,7 @@ fn direct_request_task_result_serialization_roundtrip() {
 #[test]
 fn direct_request_dispatch_task_serialization_roundtrip() {
     let task = crate::common::TaskDefinition {
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
         pinned_target: false,
         id: TaskId::from("t-disp"),
         name: "dispatch_test".to_string(),
@@ -318,7 +391,9 @@ fn direct_request_dispatch_task_serialization_roundtrip() {
         origin_endpoint_addr: None,
         lease_deadline_ms: 0,
     };
-    let req = DirectRequest::DispatchTask { task };
+    let req = DirectRequest::DispatchTask {
+        task: Box::new(task),
+    };
     let bytes = postcard::to_allocvec(&req).expect("serialize");
     let decoded: DirectRequest = postcard::from_bytes(&bytes).expect("deserialize");
     match decoded {
@@ -716,27 +791,13 @@ async fn network_manager_send_direct_request_invalid_address_returns_error() {
 
     let request = DirectRequest::Ping;
 
-    let result = manager.send_direct_request("bad-address", request).await;
+    let result = manager.send_direct_request("bad-address", &request).await;
     assert!(result.is_err(), "invalid peer address should fail");
     if let Err(ActantError::Network(msg)) = result {
         assert!(msg.contains("invalid peer address"));
     } else {
         panic!("expected Network error");
     }
-}
-
-#[tokio::test]
-async fn network_manager_send_direct_response_on_stub_channel_returns_error() {
-    let manager = NetworkManager::new(NodeId::from("test-resp"), test_network_config())
-        .await
-        .expect("create manager");
-
-    let channel = DirectResponseChannel::test_stub();
-    let response = DirectResponse::Error {
-        message: "test".into(),
-    };
-    let result = manager.send_direct_response(channel, response).await;
-    assert!(result.is_err(), "stub channel should fail");
 }
 
 #[tokio::test]
@@ -942,4 +1003,55 @@ async fn broadcast_oversized_message_fails_fast() {
         .broadcast("oversized-topic", within)
         .await
         .expect("broadcast within limit must succeed");
+}
+
+// ─────────────────────── blob 能力探测：与 fs 存储解耦 ───────────────────────
+
+/// 没有 blob 通道的传输必须如实报告「不支持」，否则结算路径会尝试引用化再失败。
+#[test]
+fn transport_without_blobs_reports_no_blob_capability() {
+    let transport = crate::test_support::MockTransport::new("no-blob-node");
+    assert!(transport.blobs().is_none());
+    assert!(
+        !transport.supports_blobs(),
+        "a transport with no blob store must report no blob capability"
+    );
+}
+
+/// 内存 fabric 有 blob 通道但没有 fs 存储：`supports_blobs` 必须为真而 `blobs` 为 None。
+///
+/// 这正是把能力探测从「有没有 fs 目录」解耦出来的理由——旧判据会把这类 fabric
+/// 误判为不支持，使 >4 MiB 结果直接判失败。
+#[tokio::test]
+async fn memory_fabric_reports_blob_capability_without_fs_store() {
+    use crate::test_support::MemoryFabricHub;
+
+    let hub = std::sync::Arc::new(MemoryFabricHub::new());
+    let fabric = hub.connect("blob-cap-node");
+    assert!(
+        fabric.blobs().is_none(),
+        "memory fabric has no fs blob store by design"
+    );
+    assert!(
+        fabric.supports_blobs(),
+        "memory fabric carries blobs over the bus; capability must be true"
+    );
+
+    // 能力声明必须名副其实：store → fetch 往返成立。
+    let payload = vec![0xA5u8; 300 * 1024];
+    let hash = fabric.blob_store(payload.clone()).await.expect("store");
+    let mut fetch = fabric
+        .blob_fetch(&fabric.node_id().clone(), hash)
+        .await
+        .expect("fetch");
+    let mut out = Vec::new();
+    while let Some(chunk) = fetch.next_chunk().await {
+        out.extend_from_slice(&chunk.expect("chunk"));
+    }
+    assert_eq!(out, payload, "blob must round-trip through the fabric");
+
+    // 关掉通道后能力与实现同步收口。
+    fabric.set_blobs_enabled(false);
+    assert!(!fabric.supports_blobs());
+    assert!(fabric.blob_store(vec![1, 2, 3]).await.is_err());
 }

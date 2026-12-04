@@ -65,6 +65,10 @@ def reset_backends() -> None:
 
 
 def _load_factory(name: str) -> Callable[[], Backend] | None:
+    # `actant` 内置后端有两条注册路径，缺一不可：硬编码分支服务"源码运行"
+    # 模式（本仓库测试经 conftest sys.path 注入，无安装元数据、entry point
+    # 不存在）；entry point 服务安装后的第三方发现。entry point 与硬编码
+    # 指向同一实现，不是两个事实源。
     if name == "actant":
         return _actant_factory
     return _entry_point_factories().get(name)
@@ -74,6 +78,7 @@ def _actant_factory() -> Backend:
     module = importlib.import_module(".actant", __package__)
     backend_cls: Any = module.ActantBackend
     return cast(Backend, backend_cls())
+
 
 
 def _entry_point_factories() -> dict[str, Callable[[], Backend]]:

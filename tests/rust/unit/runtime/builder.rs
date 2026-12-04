@@ -132,16 +132,15 @@ fn make_node(id: &str) -> NodeId {
 
 #[test]
 fn init_actor_system_binds_node_id_and_config_without_persistence() {
-    // actor 系统为系统 actor 专用本地运行时：绑定 node_id、ActorConfig 与事件
-    // 总线，不接 data_dir——mailbox 与 actor 状态是进程内存活对象，跨重启不保留
+    // actor 系统为系统 actor 专用本地运行时：绑定 node_id 与 ActorConfig，
+    // 不接 data_dir——mailbox 与 actor 状态是进程内存活对象，跨重启不保留
     //（工作流恢复由 orchestrator 的统一历史承载）。
     let node_id = make_node("node-A");
-    let tap = EventTap::new();
     let config = crate::common::ActorConfig {
         mailbox_capacity: 7,
         stop_timeout_ms: 123,
     };
-    let system = init_actor_system(&node_id, &config, &tap).unwrap();
+    let system = init_actor_system(&node_id, &config).unwrap();
     assert_eq!(system.node_id(), Some(&node_id));
     // 配置必须真正进入 ActorSystem；否则 mailbox_capacity 会静默退回默认值。
     assert_eq!(system.config.mailbox_capacity, 7);
@@ -262,6 +261,7 @@ async fn init_worker_with_fifo_scheduler_spawns_actor_and_returns_worker() {
         result_feed,
         node_labels: &labels,
         route_policy: None,
+        pool_layout: None,
         scheduler_kind: scheduler_kind::FIFO,
         worker_config: &WorkerConfig::default(),
         actor_system: actor_system.clone(),
@@ -300,6 +300,7 @@ async fn init_worker_with_priority_scheduler_spawns_actor() {
         result_feed,
         node_labels: &labels,
         route_policy: None,
+        pool_layout: None,
         scheduler_kind: scheduler_kind::PRIORITY,
         worker_config: &WorkerConfig::default(),
         actor_system: actor_system.clone(),
@@ -338,6 +339,7 @@ async fn init_worker_with_unknown_scheduler_kind_returns_config_error() {
         result_feed,
         node_labels: &labels,
         route_policy: None,
+        pool_layout: None,
         scheduler_kind: "lifo",
         worker_config: &WorkerConfig::default(),
         actor_system: actor_system.clone(),
@@ -380,6 +382,7 @@ async fn init_worker_accepts_optional_actor_ids() {
         result_feed,
         node_labels: &labels,
         route_policy: None,
+        pool_layout: None,
         scheduler_kind: scheduler_kind::FIFO,
         worker_config: &WorkerConfig::default(),
         actor_system: actor_system.clone(),
@@ -391,6 +394,61 @@ async fn init_worker_accepts_optional_actor_ids() {
     })
     .await
     .expect("init_worker with actor ids ok");
+}
+
+/// 多池 layout 与注入 scheduler 互斥：一个调度器实例无法复制成多条独立 lane，
+/// 必须在启动期拒绝，而不是静默退化成单队列。
+#[tokio::test]
+async fn init_worker_rejects_injected_scheduler_with_pool_layout() {
+    let node_id = make_node("node-pool-scheduler");
+    let network: Arc<dyn Transport> = Arc::new(MockTransport::new("node-pool-scheduler"));
+    let tap = EventTap::new();
+    let (result_feed, _result_rx) = crate::runtime::events::TaskResultFeed::new();
+    let actor_system = Arc::new(ActorSystem::new());
+    let dispatcher = hermetic_dispatcher();
+    let failover = make_failover(&node_id, &network).await;
+    let handle = tokio::runtime::Handle::current();
+    let labels = std::collections::BTreeMap::new();
+    let layout = Arc::new(
+        PoolLayout::new(
+            DEFAULT_POOL_NAME,
+            std::collections::BTreeMap::from([
+                (DEFAULT_POOL_NAME.to_string(), 1),
+                ("gpu".to_string(), 1),
+            ]),
+        )
+        .expect("pool layout"),
+    );
+
+    let result = init_worker(WorkerInitParams {
+        signing_key: &[],
+        scheduler: Some(Arc::new(crate::test_support::MockScheduler::new())),
+        orchestrator_ingest: false,
+        node_id: &node_id,
+        network: &network,
+        tap,
+        result_feed,
+        node_labels: &labels,
+        route_policy: None,
+        pool_layout: Some(layout),
+        scheduler_kind: scheduler_kind::FIFO,
+        worker_config: &WorkerConfig::default(),
+        actor_system,
+        task_dispatcher: dispatcher,
+        failover: &failover,
+        tokio_handle: handle,
+        workflow_actor_id: None,
+        dag_gossip_actor_id: None,
+    })
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(ActantError::Config(ref message)) if message.contains("custom scheduler")
+        ),
+        "multi-pool + injected scheduler must fail at build time"
+    );
 }
 
 // ───────────────────────── RuntimeBuilder 测试 ─────────────────────────
@@ -424,7 +482,7 @@ fn make_test_config() -> ActantConfig {
     // 进程池后端：build 会急切拉起 worker 子进程。测试只验证编排子系统，
     // 不真正派发任务；减少进程数并指定解释器路径即可（子进程即使因缺少
     // `actant._internal.tasks.worker` 模块立即退出也不影响这些断言）。
-    config.worker.num_worker_processes = 1;
+    config.worker.max_concurrent_tasks = 1;
     config.worker.worker_program = "python3".to_string();
     config.payload_signing_key = b"test-signing-key".to_vec();
     config
@@ -807,8 +865,8 @@ fn make_signed_node(id: &str, name: &str, signing_key: &[u8]) -> DagNode {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
+        inputs: Vec::new(),
     }
 }
 
@@ -849,8 +907,7 @@ async fn build_redispatches_recovered_pending_tasks_only() {
         crate::common::TaskId::from("t3"),
     )
     .unwrap();
-    pre.submit(wf.clone(), dag).await.unwrap();
-    let roots = pre.start(&wf).unwrap();
+    let roots = pre.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     assert_eq!(roots.len(), 1);
     pre.mark_task_running(&wf, &roots[0].id).unwrap();
     let (ready, _) = pre
@@ -924,7 +981,7 @@ impl crate::runtime::workflow::Scheduler for SentinelScheduler {
     async fn enqueue_batch(
         &self,
         _tasks: Vec<crate::common::TaskDefinition>,
-    ) -> std::result::Result<(), crate::common::ActantError> {
+    ) -> std::result::Result<(), crate::runtime::workflow::EnqueueFailure> {
         Ok(())
     }
     async fn try_dequeue(
@@ -1008,7 +1065,7 @@ async fn build_uses_injected_transport() {
 /// 记录 `append` 次数的事件日志桩：委托 `MemoryEventLog` 并统计 append 批次，
 /// 供 `with_event_log` 注入缝的「真实接管」断言使用。
 struct RecordingEventLog {
-    inner: crate::runtime::state::event_log::MemoryEventLog,
+    inner: crate::runtime::state::log::MemoryEventLog,
     appends: std::sync::atomic::AtomicUsize,
 }
 
@@ -1021,12 +1078,12 @@ impl RecordingEventLog {
     }
 }
 
-impl crate::runtime::state::event_log::EventLog for RecordingEventLog {
+impl crate::runtime::state::log::EventLog for RecordingEventLog {
     fn append(
         &self,
         topic: &str,
         payload: &[u8],
-    ) -> crate::common::Result<crate::runtime::state::event_log::EventId> {
+    ) -> crate::common::Result<crate::runtime::state::log::EventId> {
         self.appends
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.append(topic, payload)
@@ -1035,19 +1092,18 @@ impl crate::runtime::state::event_log::EventLog for RecordingEventLog {
     fn read_after(
         &self,
         topic: &str,
-        after: Option<&crate::runtime::state::event_log::EventId>,
-    ) -> crate::common::Result<Vec<crate::runtime::state::event_log::LogEntry>> {
+        after: Option<&crate::runtime::state::log::EventId>,
+    ) -> crate::common::Result<Vec<crate::runtime::state::log::LogEntry>> {
         self.inner.read_after(topic, after)
     }
 
-    fn append_batch(
+    fn append_events(
         &self,
-        topic: &str,
-        payloads: &[Vec<u8>],
-    ) -> crate::common::Result<Vec<crate::runtime::state::event_log::EventId>> {
+        events: &[(&str, &[u8])],
+    ) -> crate::common::Result<Vec<crate::runtime::state::log::EventId>> {
         self.appends
-            .fetch_add(payloads.len(), std::sync::atomic::Ordering::Relaxed);
-        self.inner.append_batch(topic, payloads)
+            .fetch_add(events.len(), std::sync::atomic::Ordering::Relaxed);
+        self.inner.append_events(events)
     }
 
     fn list_topics(&self) -> crate::common::Result<Vec<String>> {
@@ -1057,7 +1113,7 @@ impl crate::runtime::state::event_log::EventLog for RecordingEventLog {
     fn trim_absorbed(
         &self,
         topic: &str,
-        up_to: &crate::runtime::state::event_log::EventId,
+        up_to: &crate::runtime::state::log::EventId,
         keep: usize,
     ) -> crate::common::Result<usize> {
         self.inner.trim_absorbed(topic, up_to, keep)
@@ -1103,6 +1159,84 @@ async fn runtime_builder_with_event_log_takes_effect() {
     runtime.shutdown().await.expect("shutdown ok");
 }
 
+/// 记录 `quorum` 调用的图语义探针：验证 `with_graph_semantics` 的真实接管。
+#[derive(Debug)]
+struct ProbeSemantics {
+    quorum_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::runtime::workflow::GraphSemantics for ProbeSemantics {
+    fn name(&self) -> &str {
+        "probe"
+    }
+
+    fn quorum(&self, predecessors: usize) -> usize {
+        self.quorum_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        predecessors
+    }
+
+    fn is_doomed(
+        &self,
+        _view: &crate::runtime::workflow::GraphView<'_>,
+        _node: &crate::common::TaskId,
+    ) -> bool {
+        true
+    }
+
+    fn terminal(
+        &self,
+        summary: &crate::runtime::workflow::TerminalSummary,
+    ) -> crate::runtime::workflow::Phase {
+        if summary.failed > 0 {
+            crate::runtime::workflow::Phase::Failed
+        } else if summary.cancelled > 0 {
+            crate::runtime::workflow::Phase::Cancelled
+        } else {
+            crate::runtime::workflow::Phase::Completed
+        }
+    }
+}
+
+/// 注入缝 `with_graph_semantics` 的「真实接管」断言：提交声明 `named:probe`
+/// 的图后，探针实现的 `quorum` 必须被调用（builder 漏传时会回落到 all_of）。
+#[tokio::test]
+async fn runtime_builder_with_graph_semantics_takes_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let node_id = make_node("node-SEAM-semantics");
+    let mut mock = MockTransport::new("node-SEAM-semantics");
+    mock.local_peer_id = node_id.as_str().to_string();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe = Arc::new(ProbeSemantics {
+        quorum_calls: calls.clone(),
+    });
+
+    let runtime = RuntimeBuilder::new(node_id, ActantConfig::default())
+        .with_data_dir(dir.path().to_string_lossy().into_owned())
+        .with_transport(Arc::new(mock))
+        .with_graph_semantics("probe", probe)
+        .with_task_dispatcher(hermetic_dispatcher())
+        .build()
+        .await
+        .expect("build with injected graph semantics");
+
+    let orchestrator = runtime
+        .orchestrator_handle()
+        .expect("orchestrator must be initialized");
+    let wf = crate::common::WorkflowId::from("wf-semantics-seam");
+    let mut dag = Dag::new();
+    dag.add_node(make_signed_node("t1", "only", b"test-signing-key"))
+        .unwrap();
+    dag.graph_semantics = crate::runtime::workflow::GraphSemanticsSpec::Named("probe".into());
+    orchestrator.submit(wf, dag).await.unwrap();
+
+    assert!(
+        calls.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "with_graph_semantics 必须经 builder 真实接管，而不是回落到 all_of"
+    );
+    runtime.shutdown().await.expect("shutdown ok");
+}
+
 /// build 在无持久化（内存模式编排器）时不应重派发任何任务。
 #[tokio::test]
 async fn build_without_store_redispatches_nothing() {
@@ -1133,22 +1267,43 @@ fn resolve_node_id_derives_stable_endpoint_id_from_identity() {
 }
 
 #[test]
-fn normalize_allowed_peer_ids_accepts_ids_and_rejects_addresses() {
-    let key = iroh::SecretKey::generate();
-    let id = key.public().to_string();
+fn normalize_allowed_peer_ids_accepts_identity_strings_and_rejects_whitespace() {
+    // 身份字符串的语法归传输层（iroh = z32 endpoint id，自定义 fabric = 节点名），
+    // 校验只做结构性检查：非空、无首尾/内部空白；重复条目去重。
+    let normalized = normalize_allowed_peer_ids(&[
+        "  node-1  ".to_string(),
+        "node-1".to_string(),
+        "node-2".to_string(),
+    ])
+    .expect("plain node identity strings must be accepted");
+    assert_eq!(normalized, vec!["node-1".to_string(), "node-2".to_string()]);
 
-    let normalized = normalize_allowed_peer_ids(&[format!("  {id}  "), id.clone()])
-        .expect("valid endpoint ids must be accepted");
-    assert_eq!(normalized, vec![id]);
-
-    let err = normalize_allowed_peer_ids(&["deadbeef".to_string()])
-        .expect_err("full address or typo must be rejected at startup");
+    let err = normalize_allowed_peer_ids(&["node 1".to_string()])
+        .expect_err("whitespace inside an identity is a config typo");
     assert!(matches!(err, ActantError::Config(_)));
     assert!(err.to_string().contains("allowed_peer_ids"));
 
     let err = normalize_allowed_peer_ids(&["".to_string()])
         .expect_err("empty entry must be rejected instead of silently dropped");
     assert!(err.to_string().contains("empty entries"));
+}
+
+/// require_signed_records 必须有集群共享密钥：心跳 / claim 的 MAC 无密钥不可算。
+#[test]
+fn require_signed_records_without_key_rejected() {
+    let mut config = ActantConfig::default();
+    config.network.require_signed_records = true;
+    config.payload_signing_key = Vec::new();
+    let err = config.validate().expect_err("signed mode needs a key");
+    assert!(
+        err.to_string().contains("require_signed_records"),
+        "error must name the flag: {err}"
+    );
+
+    config.payload_signing_key = b"cluster-shared-secret".to_vec();
+    config
+        .validate()
+        .expect("non-empty key satisfies signed mode");
 }
 
 #[test]
@@ -1195,4 +1350,171 @@ async fn build_wires_store_sync_mode_sync() {
     runtime.store().put("wired-key", b"wired").await.unwrap();
     let seen = runtime.store().get("wired-key").await.unwrap();
     assert_eq!(seen, Some(b"wired".to_vec()));
+}
+
+fn recovered_task(name: &str) -> TaskDefinition {
+    TaskDefinition {
+        placement: Default::default(),
+        pinned_target: false,
+        id: crate::common::TaskId::generate(),
+        name: name.to_string(),
+        payload: Vec::new(),
+        workflow_id: None,
+        target_node: None,
+        origin_node: None,
+        retry_policy: None,
+        priority: 0,
+        timeout_ms: None,
+        attempt: 0,
+        enqueued_at_ms: 0,
+        target_endpoint_addr: None,
+        origin_endpoint_addr: None,
+        lease_deadline_ms: 0,
+    }
+}
+
+/// 恢复期整批被队列软上限拒绝时，任务必须等待容量并最终入队。
+///
+/// 只记日志的旧行为让这批任务既不在队列也不在结果流中——所属工作流会永久
+/// 停在 Pending。重试腿必须在容量腾出后把它们送回调度器。
+#[tokio::test]
+async fn recovered_enqueue_retry_waits_for_queue_capacity() {
+    use crate::runtime::workflow::DEFAULT_MAX_QUEUED_TASKS;
+
+    let queue = Arc::new(TaskQueue::fifo_with_notify(Arc::new(
+        tokio::sync::Notify::new(),
+    )));
+    let full: Vec<TaskDefinition> = (0..DEFAULT_MAX_QUEUED_TASKS)
+        .map(|i| recovered_task(&format!("cap-{i}")))
+        .collect();
+    queue.enqueue_batch(full).await.expect("fill queue");
+
+    let scheduler: Arc<dyn Scheduler> = queue.clone();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    spawn_recovered_enqueue_retry(scheduler, vec![recovered_task("recovered")], cancel_rx);
+
+    // 队列满时首轮被拒：恢复任务不得混入原批次。
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let drained = queue
+        .dequeue_batch(DEFAULT_MAX_QUEUED_TASKS + 1)
+        .await
+        .expect("drain filled queue");
+    assert_eq!(drained.len(), DEFAULT_MAX_QUEUED_TASKS);
+    assert!(drained.iter().all(|task| task.name != "recovered"));
+
+    // 容量腾出后，重试必须在截止时间内入队。
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Some(task) = queue.try_dequeue().await.expect("dequeue") {
+            assert_eq!(task.name, "recovered");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retry did not enqueue the recovered task in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    drop(cancel_tx);
+}
+
+// ───────────────────────── 执行池归一化 ─────────────────────────
+
+fn pool_spec(name: &str, workers: usize) -> crate::common::WorkerPoolSpec {
+    crate::common::WorkerPoolSpec {
+        name: name.to_string(),
+        workers,
+        worker_program: "python3".to_string(),
+        worker_args: Vec::new(),
+        worker_env: std::collections::BTreeMap::new(),
+    }
+}
+
+#[test]
+fn normalize_empty_pools_synthesizes_default_for_positive_concurrency() {
+    let mut worker = crate::common::WorkerConfig {
+        max_concurrent_tasks: 3,
+        worker_program: "python3".to_string(),
+        ..crate::common::WorkerConfig::default()
+    };
+
+    normalize_worker_pools(&mut worker).expect("default pool synthesis");
+
+    assert_eq!(worker.worker_pools.len(), 1);
+    assert_eq!(worker.worker_pools[0].name, DEFAULT_POOL_NAME);
+    assert_eq!(worker.worker_pools[0].workers, 3);
+    assert_eq!(worker.max_concurrent_tasks, 3);
+    // 合成池同样登记配额键：显式 pool="default" 会注入 claim[default] = 1，
+    // 缺少该键会让任务被配额准入拒绝。
+    assert_eq!(worker.node_quotas.get(DEFAULT_POOL_NAME), Some(&3));
+}
+
+#[test]
+fn normalize_submit_only_node_has_no_pools() {
+    let mut worker = crate::common::WorkerConfig {
+        max_concurrent_tasks: 0,
+        worker_program: "python3".to_string(),
+        ..crate::common::WorkerConfig::default()
+    };
+
+    normalize_worker_pools(&mut worker).expect("submit-only layout");
+
+    // submit-only 不合成池、不拉起 worker；并发上限保持 0。
+    assert!(worker.worker_pools.is_empty());
+    assert_eq!(worker.max_concurrent_tasks, 0);
+    assert!(worker.node_quotas.is_empty());
+}
+
+#[test]
+fn normalize_explicit_pools_sums_capacity_and_declares_quotas() {
+    let mut worker = crate::common::WorkerConfig {
+        worker_pools: vec![pool_spec("default", 2), pool_spec("gpu0", 1)],
+        ..crate::common::WorkerConfig::default()
+    };
+
+    normalize_worker_pools(&mut worker).expect("valid pools");
+
+    assert_eq!(worker.max_concurrent_tasks, 3);
+    assert_eq!(worker.node_quotas.get("default"), Some(&2));
+    assert_eq!(worker.node_quotas.get("gpu0"), Some(&1));
+}
+
+#[test]
+fn normalize_rejects_pool_layout_conflicts() {
+    let config = |pools: Vec<crate::common::WorkerPoolSpec>| crate::common::WorkerConfig {
+        worker_pools: pools,
+        ..crate::common::WorkerConfig::default()
+    };
+
+    // 缺 default。
+    let mut missing = config(vec![pool_spec("gpu0", 1)]);
+    assert!(matches!(
+        normalize_worker_pools(&mut missing),
+        Err(ActantError::Config(_))
+    ));
+
+    // 重复名。
+    let mut duplicate = config(vec![pool_spec("default", 1), pool_spec("default", 1)]);
+    assert!(normalize_worker_pools(&mut duplicate).is_err());
+
+    // 零 worker。
+    let mut zero = config(vec![pool_spec("default", 0)]);
+    assert!(normalize_worker_pools(&mut zero).is_err());
+
+    // 名字带首尾空白。
+    let mut spaced = config(vec![pool_spec("default", 1), pool_spec(" gpu0", 1)]);
+    assert!(normalize_worker_pools(&mut spaced).is_err());
+}
+
+#[test]
+fn normalize_rejects_quota_conflicting_with_pool_capacity() {
+    let mut worker = crate::common::WorkerConfig {
+        worker_pools: vec![pool_spec("default", 2)],
+        node_quotas: std::collections::BTreeMap::from([("default".to_string(), 5)]),
+        ..crate::common::WorkerConfig::default()
+    };
+    assert!(matches!(
+        normalize_worker_pools(&mut worker),
+        Err(ActantError::Config(_))
+    ));
 }

@@ -55,6 +55,7 @@ class WorkflowsScreen(VimKeysMixin, Screen[None]):
         Binding("slash", "start_filter", "过滤"),
         Binding("s", "cycle_sort", "排序"),
         Binding("a", "toggle_archived", "归档"),
+        Binding("N", "open_nodes", "节点"),
         Binding("r", "refresh_now", "刷新", show=False),
           Binding("ctrl+d", "page_down", "下翻", show=False),
         Binding("ctrl+u", "page_up", "上翻", show=False),
@@ -284,6 +285,9 @@ class WorkflowsScreen(VimKeysMixin, Screen[None]):
         if workflow_id is None:
             return
         self._tui.open_workflow_detail(workflow_id)
+
+    def action_open_nodes(self) -> None:
+        self._tui.open_nodes()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         # enter 由 DataTable 的 select_cursor 绑定消费，从行选中事件进入详情。

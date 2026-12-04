@@ -20,14 +20,16 @@ import subprocess
 import sys
 import threading
 import time
+
+try:  # Unix 资源限制；Windows 无此模块——limits 仅在 launch 时才消费。
+    import resource
+except ImportError:  # pragma: no cover - 非 POSIX 平台
+    resource = None
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
-from actant import metrics_text
-from actant import testkit as _testkit
 
 from .contract import EventCodec, ResourceLimits
 
@@ -46,7 +48,6 @@ class NodeConfig:
     starvation_timeout_ms: int = 5_000
     labels: dict[str, str] = field(default_factory=dict)
     max_concurrent_tasks: int = 1
-    num_worker_processes: int | None = None
     node_quotas: dict[str, int] = field(default_factory=dict)
     crash_failover_max_attempts: int = 3
     route_policy: str | None = None
@@ -59,32 +60,43 @@ class NodeConfig:
     def to_actant_config(self) -> Any:
         """构造 Actant 运行时配置。
 
-        延迟导入 ``actant``：``NodeConfig`` 本身可在未安装 Actant 的环境中
-        导入，只有真正使用 Actant 后端时才要求依赖存在。
+        经 ``actant.ext.runtime_config`` 公共构建器装配——契约层不直接构造
+        核心下划线配置类。延迟导入 ``actant``：``NodeConfig`` 本身可在未安装
+        Actant 的环境中导入，只有真正使用 Actant 后端时才要求依赖存在。
         """
-        from actant.actant import _ActantConfig, _FailoverConfig, _NetworkConfig
+        from actant.ext import Pool, runtime_config
 
+        if self.max_concurrent_tasks < 0:
+            raise ValueError("max_concurrent_tasks must be non-negative")
         network_kwargs: dict[str, Any] = dict(self.network)
         network_kwargs.setdefault("preset", self.discovery)
         if self.allowed_peer_ids:
             network_kwargs["allowed_peer_ids"] = list(self.allowed_peer_ids)
         if self.require_signed_records:
             network_kwargs["require_signed_records"] = True
-        return _ActantConfig(
-            payload_signing_key=self.signing_key,
-            require_payload_signing=self.require_payload_signing,
-            network=_NetworkConfig(**network_kwargs),
-            failover=_FailoverConfig(
+        builder = (
+            runtime_config()
+            .network(**network_kwargs)
+            .failover(
                 heartbeat_interval_ms=self.heartbeat_interval_ms,
                 failure_timeout_ms=self.failure_timeout_ms,
-            ),
-            node_labels=dict(self.labels),
-            max_concurrent_tasks=self.max_concurrent_tasks,
-            num_worker_processes=self.num_worker_processes,
-            node_quotas=dict(self.node_quotas),
-            starvation_timeout_ms=self.starvation_timeout_ms,
-            crash_failover_max_attempts=self.crash_failover_max_attempts,
+            )
+            .labels(self.labels)
+            .quotas(self.node_quotas)
+            .starvation_timeout(self.starvation_timeout_ms)
+            .crash_failover(self.crash_failover_max_attempts)
         )
+        # `max_concurrent_tasks = 0` 是 submit-only：不能声明 workers>=1 的池，
+        # 否则归一化会把并发上限抬回正数。
+        if self.max_concurrent_tasks <= 0:
+            builder = builder.submit_only()
+        else:
+            builder = builder.pools(Pool.default(workers=self.max_concurrent_tasks))
+        if self.signing_key:
+            builder = builder.signing(self.signing_key)
+        if self.require_payload_signing:
+            builder = builder.require_payload_signing()
+        return builder.build()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,7 +106,6 @@ class NodeConfig:
             "starvation_timeout_ms": self.starvation_timeout_ms,
             "labels": dict(self.labels),
             "max_concurrent_tasks": self.max_concurrent_tasks,
-            "num_worker_processes": self.num_worker_processes,
             "node_quotas": dict(self.node_quotas),
             "crash_failover_max_attempts": self.crash_failover_max_attempts,
             "route_policy": self.route_policy,
@@ -121,7 +132,6 @@ class NodeConfig:
             starvation_timeout_ms=int(data.get("starvation_timeout_ms", 5_000)),
             labels=dict(data.get("labels", {})),
             max_concurrent_tasks=int(data.get("max_concurrent_tasks", 1)),
-            num_worker_processes=data.get("num_worker_processes"),
             node_quotas=dict(data.get("node_quotas", {})),
             crash_failover_max_attempts=int(data.get("crash_failover_max_attempts", 3)),
             route_policy=(
@@ -200,14 +210,19 @@ class InProcessNode:
         self._require_runtime().add_gossip_peer(peer_id)
 
     def close_peer(self, node_id: str) -> None:
+        from actant import testkit as _testkit
+
         _testkit.close_peer(self._require_runtime(), node_id)
 
     def reopen_peer(self, node_id: str) -> None:
+        from actant import testkit as _testkit
+
         _testkit.reopen_peer(self._require_runtime(), node_id)
 
     def delay_heartbeat(self, ms: int) -> None:
-        _testkit.delay_heartbeat(self._require_runtime(), ms)
+        from actant import testkit as _testkit
 
+        _testkit.delay_heartbeat(self._require_runtime(), ms)
 
     def set_max_concurrent_tasks(self, new_max: int) -> None:
         self._require_runtime().set_max_concurrent_tasks(new_max)
@@ -215,6 +230,8 @@ class InProcessNode:
     def metrics_text(self) -> str:
         if not self._alive or self._runtime is None:
             return ""
+        from actant import metrics_text
+
         return metrics_text()
 
     def subscribe(self, sink: Callable[[dict[str, Any]], None]) -> None:
@@ -263,6 +280,8 @@ class InProcessNode:
             self._alive = False
             runtime = self._runtime
             self._runtime = None
+        from actant import testkit as _testkit
+
         _testkit.stop_node(runtime)
 
     def freeze(self) -> None:
@@ -453,26 +472,40 @@ class ProcessNode:
 
     def _dispatch_event(self, event: dict[str, Any]) -> None:
         event.setdefault("node", self.name)
+        errors: list[Exception] = []
         with self._sink_lock:
             sinks = list(self._sinks)
             if not sinks:
                 self._events.append(event)
                 return
-        for sink in sinks:
-            try:
-                sink(event)
-            except Exception as exc:  # sink 是观测面，不能阻塞/杀死控制面
-                with self._sink_lock:
-                    self._sink_errors.append(exc)
+            # sink 在锁内调用：与 add_trace_sink 的缓存回放互斥——新 sink 必须先
+            # 收回放、后收新事件，事件在单一 sink 内保持派发序（node_seq 单调性
+            # 依赖它）。锁外派发会让回放与并发 dispatch 交错污染顺序。sink 是
+            # 观测面（纯内存追加），不得回调本节点的 sink 接口（会自锁）。
+            for sink in sinks:
+                try:
+                    sink(event)
+                except Exception as exc:  # sink 异常不能阻塞/杀死控制面
+                    errors.append(exc)
+        if errors:
+            with self._sink_lock:
+                self._sink_errors.extend(errors)
 
     def add_trace_sink(self, sink: Any) -> None:
-        """注册事件接收器，并回放注册前缓存的事件。"""
+        """注册事件接收器，并回放注册前缓存的事件。
+
+        回放在 ``_sink_lock`` 内完成：回放期间并发 dispatch 会在锁上排队，
+        新 sink 收到的事件序为「缓存回放 → 新事件」，无交错。
+        """
         with self._sink_lock:
             self._sinks.append(sink)
             buffered = list(self._events)
             self._events.clear()
-        for event in buffered:
-            sink(event)
+            for event in buffered:
+                try:
+                    sink(event)
+                except Exception as exc:  # sink 是观测面，不能阻塞/杀死控制面
+                    self._sink_errors.append(exc)
 
     def subscribe(self, sink: Callable[[dict[str, Any]], None]) -> None:
         """订阅节点事件；``EventCodec`` 在 sink 前完成归一化。"""
@@ -543,6 +576,13 @@ class ProcessNode:
                         ) from None
                     continue
                 if reply.get("id") != request_id:
+                    # id 为 None 且 ok=False 是子端协议错乱（命令解析失败时
+                    # 发出的无主回包）：快速失败，不等到超时。
+                    if reply.get("id") is None and not reply.get("ok", True):
+                        raise NodeError(
+                            f"node {self.name!r} control protocol error during "
+                            f"command {cmd!r}: {reply.get('error')}"
+                        )
                     continue
                 if not reply.get("ok", False):
                     raise NodeError(
@@ -748,14 +788,19 @@ def _resource_preexec(limits: ResourceLimits | None) -> Callable[[], None] | Non
     """构造子进程 ``preexec_fn``，在 exec 前设置 rlimit 与 umask。
 
     ``preexec_fn`` 在多线程父进程中调用需要谨慎；这里只做同步、无分配的
-    ``setrlimit``/``umask``/CPU 亲和性设置，不获取任何 Python 锁。
+    ``setrlimit``/``umask``/CPU 亲和性设置。``resource`` 在模块级导入缓存，
+    fork 后的闭包内不碰导入机制锁（多线程父进程下会在子进程内永久挂起）。
     """
     if limits is None or limits.is_empty():
         return None
+    if resource is None:
+        raise RuntimeError(
+            "resource limits require a POSIX platform (no `resource` module here)"
+        )
 
     def apply() -> None:
-        import resource
-
+        # 只做同步 setrlimit/umask/亲和性：import 已在模块级完成——
+        # fork 后 exec 前碰导入机制锁会在多线程父进程下死锁。
         if limits.memory_mb is not None:
             value = int(limits.memory_mb) * 1024 * 1024
             resource.setrlimit(resource.RLIMIT_AS, (value, value))

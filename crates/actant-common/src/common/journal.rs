@@ -25,6 +25,12 @@ pub enum JournalEvent {
     Submitted {
         workflow_id: WorkflowId,
         invocation: Option<WorkflowInvocation>,
+        /// 图语义的稳定字符串（`all_of` / `any_of` / `quorum:2` / `named:x`）。
+        ///
+        /// `Dag` 里已有一份结构化声明，这里再记一份是因为**只有 journal 的
+        /// 恢复路径**（Dag 快照缺失/损坏）重建不出 `Dag` 的该字段：没有它，
+        /// 一个 `any_of` 工作流会在重启后静默按 `all_of` 继续跑。
+        semantics: String,
     },
     /// 节点进入 DAG。
     ///
@@ -35,20 +41,8 @@ pub enum JournalEvent {
         node: DagNode,
         deps: Vec<TaskId>,
     },
-    /// 任务由 Worker 接受本地执行（派发确认）。
-    /// 核心不再写入（重放 no-op + 纯审计 fsync 成本）；变体保留以兼容
-    /// 旧 journal 数据的重放解码。
-    TaskDispatched {
-        workflow_id: WorkflowId,
-        task_id: TaskId,
-    },
     Started {
         workflow_id: WorkflowId,
-    },
-    /// 同 [`JournalEvent::TaskDispatched`]：核心不再写入，保留变体兼容旧数据。
-    TaskRunning {
-        workflow_id: WorkflowId,
-        task_id: TaskId,
     },
     /// 任务完成。携带结果字节：历史是结果的事实源（重放“已完成返回
     /// 记录结果”、回灌均读同一历史）。
@@ -163,9 +157,7 @@ impl JournalEvent {
         match self {
             Self::Submitted { workflow_id, .. }
             | Self::NodeAdded { workflow_id, .. }
-            | Self::TaskDispatched { workflow_id, .. }
             | Self::Started { workflow_id }
-            | Self::TaskRunning { workflow_id, .. }
             | Self::TaskCompleted { workflow_id, .. }
             | Self::TaskFailed { workflow_id, .. }
             | Self::TaskCancelled { workflow_id, .. }
@@ -185,7 +177,13 @@ impl JournalEvent {
     }
 
     pub fn topic(&self) -> String {
-        format!("workflow:{}", self.workflow_id().as_str())
+        // 前缀单一事实源：`WORKFLOW_TOPIC_PREFIX` 同时决定 `workflow_id`
+        // 长度预算与事件键 / journal topic 的拼接，字面量各写一份会漂移。
+        format!(
+            "{}{}",
+            super::WORKFLOW_TOPIC_PREFIX,
+            self.workflow_id().as_str()
+        )
     }
 
     /// 事件的稳定类型名（导出面 `kind` 字段），与 Rust 变体名一致。
@@ -193,9 +191,7 @@ impl JournalEvent {
         match self {
             Self::Submitted { .. } => "submitted",
             Self::NodeAdded { .. } => "node_added",
-            Self::TaskDispatched { .. } => "task_dispatched",
             Self::Started { .. } => "started",
-            Self::TaskRunning { .. } => "task_running",
             Self::TaskCompleted { .. } => "task_completed",
             Self::TaskFailed { .. } => "task_failed",
             Self::TaskCancelled { .. } => "task_cancelled",
@@ -222,9 +218,7 @@ impl JournalEvent {
         match self {
             Self::Submitted { .. } => "Submitted",
             Self::NodeAdded { .. } => "NodeAdded",
-            Self::TaskDispatched { .. } => "TaskDispatched",
             Self::Started { .. } => "Started",
-            Self::TaskRunning { .. } => "TaskRunning",
             Self::TaskCompleted { .. } => "TaskCompleted",
             Self::TaskFailed { .. } => "TaskFailed",
             Self::TaskCancelled { .. } => "TaskCancelled",
@@ -246,9 +240,7 @@ impl JournalEvent {
     /// 事件携带的任务 id（任务生命周期变体之外为 `None`）。
     pub fn task_id(&self) -> Option<&str> {
         match self {
-            Self::TaskDispatched { task_id, .. }
-            | Self::TaskRunning { task_id, .. }
-            | Self::TaskCompleted { task_id, .. }
+            Self::TaskCompleted { task_id, .. }
             | Self::TaskFailed { task_id, .. }
             | Self::TaskCancelled { task_id, .. } => Some(task_id.as_str()),
             _ => None,
@@ -362,6 +354,7 @@ mod tests {
         let event = JournalEvent::Submitted {
             workflow_id: invocation.workflow_id.clone(),
             invocation: Some(invocation.clone()),
+            semantics: "any_of".to_string(),
         };
         let bytes = postcard::to_allocvec(&event).expect("encode");
         let decoded: JournalEvent = postcard::from_bytes(&bytes).expect("decode");

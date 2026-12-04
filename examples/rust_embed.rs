@@ -24,7 +24,7 @@ use std::time::Duration;
 use actant::common::{verify, ActantConfig, TaskId, WorkflowId};
 use actant::runtime::builder::RuntimeBuilder;
 use actant::runtime::dispatcher::TaskDispatcher;
-use actant::runtime::workflow::{Dag, DagNode};
+use actant::runtime::workflow::{Dag, DagNode, Phase, WorkflowExecution};
 
 /// 轮询 worker 就绪标志（Python 绑定层 serve() 的就绪等待等价物）。
 fn worker_ready(runtime: &actant::runtime::Runtime) -> bool {
@@ -40,10 +40,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 1. 自定义任务分发器：进程内 Rust 闭包执行 ─────────────────────
     //
-    // 这是「换执行语言」扩展缝的 Rust 侧形态：dispatch(payload, ...) 只接收
-    // 不透明字节；任务名由宿主语言自行编码进 payload（本示例直接放名字）。
-    // 生产中同样的缝可以接 shell / Lua / 任何语言的 worker（实现同一
-    // stdio 帧协议）。
+    // 这是「换执行语言」扩展缝的 Rust 侧形态：dispatch 收到完整
+    // `TaskDefinition`——`payload` 仍是不透明字节，但放置声明（where/needs）、
+    // 优先级与 workflow_id 都可读，后端适配器据此决定落到哪个执行体、要多少
+    // 资源。生产中同样的缝可以接 shell / Lua / Kubernetes / 任何语言的 worker
+    // （实现同一 stdio 帧协议）。
     #[derive(Clone)]
     struct ClosureDispatcher {
         signing_key: Vec<u8>,
@@ -55,22 +56,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     impl TaskDispatcher for ClosureDispatcher {
         async fn dispatch(
             &self,
-            _task_id: &str,
-            payload_bytes: Vec<u8>,
+            task: &actant::common::TaskDefinition,
             _cancel_flag: actant::runtime::dispatcher::CancelFlag,
             _timeout: Duration,
-        ) -> actant::common::Result<Vec<u8>> {
+        ) -> actant::common::Result<actant::common::TaskOutcome> {
             // 核心提交路径对 payload 签名；进程内执行同样先验签——
             // 完整走一遍「不透明字节」契约。
-            let body = verify(&self.signing_key, payload_bytes)?;
+            let body = verify(&self.signing_key, task.payload.clone())?;
             // 载荷语义由宿主定义：本示例直接把任务名放进正文。
             let name = String::from_utf8(body.clone())
                 .map_err(|e| actant::common::ActantError::Serialization(e.to_string()))?;
 
             self.executed.lock().unwrap().push(name.clone());
 
-            // 任务体：把输入字节翻转为「<name>:<len>」的结果帧。
-            Ok(format!("{name}:ok({} bytes)", body.len()).into_bytes())
+            // 业务失败必须显式声明为 `Failed`：内核按枚举定终态。若这里返回
+            // `Completed`，失败任务会被记成成功并继续推进后继节点——那正是
+            // 「内核读不懂载荷」时每个自定义 dispatcher 各自踩的坑。
+            if name.ends_with("-fail") {
+                return Ok(actant::common::TaskOutcome::Failed {
+                    error: format!("{name}: simulated business failure"),
+                    // 宿主编码的异常载荷：Rust 嵌入方可以塞任意自有编码。
+                    payload: b"host-encoded-error".to_vec(),
+                });
+            }
+
+            // 完整任务定义可读：本示例把 priority 编进结果帧作为证据；生产实现
+            // 据此选择执行体（Pod 规格 / Slurm 分区 / 亲和组）。
+            Ok(actant::common::TaskOutcome::Completed(
+                format!("{name}:p{}:ok({} bytes)", task.priority, body.len()).into_bytes(),
+            ))
         }
     }
 
@@ -110,19 +124,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             timeout_ms: None,
             priority: 0,
 
-            tags: Vec::new(),
-            quota: None,
+            placement: Default::default(),
+            inputs: Vec::new(),
         })?;
     }
     dag.add_edge(TaskId::from("a".to_string()), TaskId::from("b".to_string()))?;
     dag.add_edge(TaskId::from("b".to_string()), TaskId::from("c".to_string()))?;
 
-    // 提交 + 启动 + 派发：Rust 嵌入者的完整装配序列——
-    //   ① orchestrator.submit：登记 DAG（Pending）；
-    //   ② orchestrator.start：置 Running 并返回 roots 的 TaskDefinition；
-    //   ③ scheduler.enqueue_batch：roots 进调度器，Worker 主循环派发给
-    //      注入的 dispatcher；后继任务在前驱完成回调中自动就绪并入队。
-    // （Python 绑定层走 add_workflow_node 增量路径，职责等价。）
+    // 提交 + 派发：`submit_dag` 在一次写入内完成「登记 → 封口 → 置 Running →
+    // 返回根任务」，随后 roots 进调度器，Worker 主循环派发给注入的 dispatcher；
+    // 后继任务在前驱完成时经完成裁决（`FailureOutcome::Successors`）自动入队。
+    // 整图提交只有这一个入口，不存在「已登记未启动」的中间态。
     let orchestrator = runtime
         .orchestrator_handle()
         .expect("orchestrator must be set by builder")
@@ -149,8 +161,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    orchestrator.submit(workflow_id.clone(), dag).await?;
-    let roots = orchestrator.start(&workflow_id)?;
+    let roots = orchestrator
+        .submit_dag(workflow_id.clone(), dag, None, None)
+        .await?;
     scheduler.enqueue_batch(roots).await?;
 
     // ── 4. 等待 DAG 完成，断言依赖顺序 ────────────────────────────────
@@ -178,6 +191,79 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "DAG 依赖顺序必须被遵守"
     );
     assert_eq!(results.len(), 3);
+
+    // ── 5. 失败路径：业务失败必须落 Failed，且不得推进后继 ──────────────
+    //
+    // 这是「内核能否判成败」的验收点。dispatcher 返回 `TaskOutcome::Failed`
+    // 后若内核仍按完成处理，下面三条断言会同时失败：工作流会停在 Completed、
+    // 结果集非空、后继 `step-after` 被执行。
+    let failed_wf = WorkflowId::from("rust-embed-failure-wf".to_string());
+    let mut failed_dag = Dag::new();
+    for (id, name) in [("bad", "step-fail"), ("after", "step-after")] {
+        failed_dag.add_node(DagNode {
+            task_id: TaskId::from(id.to_string()),
+            name: name.to_string(),
+            payload: name.as_bytes().to_vec(),
+            retry_policy: None,
+            timeout_ms: None,
+            priority: 0,
+            placement: Default::default(),
+            inputs: Vec::new(),
+        })?;
+    }
+    failed_dag.add_edge(
+        TaskId::from("bad".to_string()),
+        TaskId::from("after".to_string()),
+    )?;
+
+    let roots = orchestrator
+        .submit_dag(failed_wf.clone(), failed_dag, None, None)
+        .await?;
+    scheduler.enqueue_batch(roots).await?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let execution = loop {
+        if let Some((_, exec_bytes, _, _)) = orchestrator.get_workflow_state_bytes(&failed_wf).await
+        {
+            let execution: WorkflowExecution =
+                actant::common::serialization::deserialize_rkyv_value(&exec_bytes)?;
+            if execution.state != Phase::Running && execution.state != Phase::Pending {
+                break execution;
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("failure workflow did not reach a terminal state within 30s");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert_eq!(
+        execution.state,
+        Phase::Failed,
+        "业务失败必须被内核判为 Failed，而不是 Completed"
+    );
+    assert!(
+        orchestrator.get_results(&failed_wf).await.is_none(),
+        "失败工作流不得产出结果集"
+    );
+    let order = executed.lock().unwrap().clone();
+    assert!(
+        !order.contains(&"step-after".to_string()),
+        "前驱失败后后继节点不得执行: {order:?}"
+    );
+    assert!(
+        execution
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("simulated business failure"),
+        "工作流错误应携带失败任务的摘要: {:?}",
+        execution.error
+    );
+    println!(
+        "failure path: state={:?}, error={:?}",
+        execution.state, execution.error
+    );
 
     worker_task.abort();
     runtime.shutdown().await?;

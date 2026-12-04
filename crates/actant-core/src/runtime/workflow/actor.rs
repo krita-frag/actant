@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    ActantError, ActorMessage, ActorMessageResult, Result, TaskDefinition, TaskId, WorkflowId,
-    WorkflowInvocation,
+    ActantError, ActorMessage, ActorMessageResult, Result, TaskDefinition, TaskId, TaskOutcome,
+    WorkflowId, WorkflowInvocation,
 };
 use crate::runtime::actor::Actor;
 use crate::runtime::workflow::messaging::{decode, encode, ok_result, payload_result};
@@ -57,17 +57,6 @@ enum TaskResultIngest {
     Superseded,
 }
 
-/// 任务终态结果载荷：[`WorkflowActor::on_task_result`] 唯一入口的 `outcome` 参数。
-///
-/// 由两条结果回灌路径统一构造：本地完成通道（`COMPLETE_TASK`
-/// 消息）与远端 TaskResult 直连（network_router）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum TaskResultOutcome {
-    Completed(Vec<u8>),
-    Failed(String),
-    Cancelled,
-}
-
 /// 结果回灌来源。仅用于日志与指标，不参与任何状态语义决策——状态推进
 /// 只由 `outcome` 与 orchestrator 内部状态（终态守卫、attempt fencing、
 /// failure_strategy）决定。
@@ -75,7 +64,7 @@ pub enum TaskResultOutcome {
 pub enum ResultSource {
     /// 本节点产生（flow 本地回灌，`COMPLETE_TASK` 消息通道）。
     Local,
-    /// 执行节点经 TaskResult 直连回传（network_router）。
+    /// 执行节点经 TaskResult 直连回传（router）。
     Remote,
 }
 
@@ -83,17 +72,35 @@ pub enum ResultSource {
 pub mod workflow_methods {
     pub const SUBMIT: &str = "submit";
     pub const SUBMIT_WITH_TIMEOUT: &str = "submit_with_timeout";
+    /// 整图提交并启动：返回根任务定义（调用方负责入队）。
+    ///
+    /// 与 `SUBMIT` 的分工：`SUBMIT` 只建空壳（flow 逐节点增量提交的起点），
+    /// 本方法接收完整 DAG 并在同一次写入内置 Running。
+    pub const SUBMIT_DAG: &str = "submit_dag";
     pub const COMPLETE_TASK: &str = "complete_task";
     /// 增量加入单个节点（flow 提交路径）。
     pub const ADD_NODE: &str = "add_node";
+    /// 批量增量加入节点（flow 扇出提交）：一次登记 + 一次 journal 批次。
+    ///
+    /// 载荷 `(WorkflowId, Vec<(DagNode, Vec<TaskId>)>)`，响应为等长的
+    /// `Vec<AddNodeOutcome>`。
+    pub const ADD_NODES: &str = "add_nodes";
     /// 取消整个工作流（flow 失败兜底 / 控制面出口）。
     pub const CANCEL_WORKFLOW: &str = "cancel_workflow";
     /// 以 Failed 终态结束工作流并保留错误（flow 函数体异常）。
     pub const FAIL_WORKFLOW: &str = "fail_workflow";
     /// 封口工作流节点集（flow 函数体返回信号）。
     pub const SEAL_WORKFLOW: &str = "seal_workflow";
-    /// 任务结果回灌唯一入口（远端直连与 gossip 路径统一走此方法）。
+    /// 单条任务结果回灌入口（远端直连、gossip 与重试路径）。
+    ///
+    /// 本地结果泵按批走 [`workflow_methods::ON_TASK_RESULTS_BATCH`]，两条入口
+    /// 共用同一套裁决与副作用。
     pub const ON_TASK_RESULT: &str = "on_task_result";
+    /// 批量任务结果回灌（结果泵合并 K 条终态，一次 actor 调用 + 一次
+    /// journal 提交）。载荷为 `Vec<(WorkflowId, TaskId, TaskOutcome, u32,
+    /// ResultSource)>`，响应为等长的 `Vec<Option<FailureOutcome>>`；单个条目
+    /// 的编排错误不终止整批，对应位置返回 `None`（调用方按无裁决结算）。
+    pub const ON_TASK_RESULTS_BATCH: &str = "on_task_results_batch";
     pub const MARK_TASK_RUNNING: &str = "mark_task_running";
     /// 任务被本地 Worker 接受执行（派发事件，Worker fire-and-forget 上报）。
     pub const TASK_DISPATCHED: &str = "task_dispatched";
@@ -104,8 +111,12 @@ pub mod workflow_methods {
     pub const GET_STATE_SUMMARY: &str = "get_state_summary";
     /// 全部活跃工作流的状态摘要（heads 交换用，单次往返）。
     pub const LIST_STATE_SUMMARIES: &str = "list_state_summaries";
-    /// DAG 结构快照（暴露面）：不含 payload，见 [`DagSnapshot`]。
+    /// DAG 结构快照（暴露面）：不含 payload，见
+    /// [`crate::runtime::workflow::orchestrator::DagSnapshot`]。
     pub const GET_DAG: &str = "get_dag";
+    /// 尚未开始执行的节点及其未满足的上游（诊断面，见
+    /// [`crate::runtime::workflow::orchestrator::PendingNode`]）。
+    pub const PENDING_NODES: &str = "pending_nodes";
     /// 事件历史读取（审计出口）。
     pub const GET_HISTORY: &str = "get_history";
     pub const ACTIVE_WORKFLOW_IDS: &str = "active_workflow_ids";
@@ -113,6 +124,7 @@ pub mod workflow_methods {
     pub const ALL_WORKFLOW_IDS: &str = "all_workflow_ids";
     pub const ADOPT_WORKFLOW: &str = "adopt_workflow";
     pub const DELETE_WORKFLOW: &str = "delete_workflow";
+    pub const DISCARD_PLACEHOLDER: &str = "discard_placeholder";
     pub const REMOVE_ACTIVE_WORKFLOW: &str = "remove_active_workflow";
     pub const GET_WORKFLOW_STATE_BYTES: &str = "get_workflow_state_bytes";
     pub const APPLY_FULL_STATE: &str = "apply_full_state";
@@ -185,7 +197,7 @@ impl WorkflowActor {
         &mut self,
         workflow_id: &WorkflowId,
         task_id: &TaskId,
-        outcome: TaskResultOutcome,
+        outcome: TaskOutcome,
         attempt: u32,
         source: ResultSource,
     ) -> Result<TaskResultIngest> {
@@ -223,7 +235,7 @@ impl WorkflowActor {
             return Ok(TaskResultIngest::Settled);
         }
         match outcome {
-            TaskResultOutcome::Completed(result) => {
+            TaskOutcome::Completed(result) => {
                 // 结果从此处进入编排：转成 `Arc` 后由任务状态与 journal 事件
                 // 共享，避免大结果在完成路径上被复制。
                 let result = std::sync::Arc::new(result);
@@ -236,7 +248,7 @@ impl WorkflowActor {
                     ready_successors: ready,
                 }))
             }
-            TaskResultOutcome::Failed(error) => {
+            TaskOutcome::Failed { error, .. } => {
                 match self
                     .orchestrator
                     .handle_task_failure(workflow_id, task_id, error, Some(attempt))
@@ -259,12 +271,47 @@ impl WorkflowActor {
                     crate::runtime::workflow::FailureOutcome::Superseded => {
                         Ok(TaskResultIngest::Superseded)
                     }
+                    // 失败路径不推进后继（FailFast 终结 / Continue 级联取消），
+                    // 因此不会产生 Successors。
+                    crate::runtime::workflow::FailureOutcome::Successors(_) => {
+                        Ok(TaskResultIngest::Settled)
+                    }
                 }
             }
-            TaskResultOutcome::Cancelled => {
+            TaskOutcome::Cancelled => {
                 self.orchestrator.cancel_task(workflow_id, task_id).await?;
                 Ok(TaskResultIngest::Settled)
             }
+        }
+    }
+
+    /// 把内部裁决映射为回传给调用方的线上裁决。
+    ///
+    /// 单条与批量回灌共用，避免两条路径对 `Completed` 的后继处理出现分歧。
+    fn verdict_of(ingest: TaskResultIngest) -> crate::runtime::workflow::FailureOutcome {
+        use crate::runtime::workflow::FailureOutcome;
+        match ingest {
+            TaskResultIngest::Retry(task, delay_ms) => FailureOutcome::Retry(task, delay_ms),
+            TaskResultIngest::FinalFailure => FailureOutcome::Final,
+            TaskResultIngest::Ignored => FailureOutcome::Ignored,
+            TaskResultIngest::Superseded => FailureOutcome::Superseded,
+            TaskResultIngest::Completed(response) => {
+                // 图在提交时已声明（整图提交）：后继此刻就存在，必须随裁决
+                // 返回给调用方入队。flow 的增量图此处恒为空——后继要等 flow
+                // 体在下一次 submit 时才登记。
+                if response.ready_successors.is_empty() {
+                    FailureOutcome::Settled
+                } else {
+                    FailureOutcome::Successors(
+                        response
+                            .ready_successors
+                            .into_iter()
+                            .map(Box::new)
+                            .collect(),
+                    )
+                }
+            }
+            TaskResultIngest::Settled => FailureOutcome::Settled,
         }
     }
 }
@@ -278,7 +325,7 @@ impl Actor for WorkflowActor {
     async fn on_start(&mut self) -> Result<()> {
         // 启动超时监控与定期落盘循环。
         // 句柄存入 self，on_stop 时发送 cancel 信号。
-        self.timeout_cancel = Some(self.orchestrator.start_timeout_watcher());
+        self.timeout_cancel = Some(self.orchestrator.start_time_watcher());
         self.persist_cancel = Some(self.orchestrator.start_persist_flush());
         Ok(())
     }
@@ -319,12 +366,12 @@ impl Actor for WorkflowActor {
                     decode(&msg.payload)?;
                 // actor 协议只承载「空 DAG 外壳 + 逐节点 ADD_NODE」的增量提交
                 // （Python 生产路径）。整图提交是 Rust 嵌入方的直连路径
-                // （`Orchestrator::submit` + `start`，不经 actor）：START 消息
-                // 已随协议收敛删除，此处若静默登记整图，工作流会停在 Pending
-                // 且无人派发、重启后才被 recover 捡起——显式拒绝而非无声空档。
+                // （`Orchestrator::submit_dag`，不经 actor）：此处若静默登记
+                // 整图，工作流会停在 Pending 且无人派发、重启后才被 recover
+                // 捡起——显式拒绝而非无声空档。
                 if dag.node_count() > 0 {
                     return Err(crate::common::ActantError::InvalidState(format!(
-                        "actor SUBMIT only accepts an empty workflow shell, workflow {} carries {} node(s); full-DAG submission is the direct-embedder path (Orchestrator::submit + start)",
+                        "actor SUBMIT only accepts an empty workflow shell, workflow {} carries {} node(s); full-DAG submission is the direct-embedder path (Orchestrator::submit_dag)",
                         workflow_id.as_str(),
                         dag.node_count()
                     )));
@@ -344,7 +391,7 @@ impl Actor for WorkflowActor {
                 // 与 SUBMIT 同契约：拒绝非空 DAG（见上）。
                 if dag.node_count() > 0 {
                     return Err(crate::common::ActantError::InvalidState(format!(
-                        "actor SUBMIT_WITH_TIMEOUT only accepts an empty workflow shell, workflow {} carries {} node(s); full-DAG submission is the direct-embedder path (Orchestrator::submit + start)",
+                        "actor SUBMIT_WITH_TIMEOUT only accepts an empty workflow shell, workflow {} carries {} node(s); full-DAG submission is the direct-embedder path (Orchestrator::submit_dag)",
                         workflow_id.as_str(),
                         dag.node_count()
                     )));
@@ -353,6 +400,21 @@ impl Actor for WorkflowActor {
                     .submit_with_timeout_and_invocation(workflow_id, dag, timeout_ms, invocation)
                     .await?;
                 Ok(ok_result(msg_id))
+            }
+            workflow_methods::SUBMIT_DAG => {
+                // 不带 invocation：声明式 DAG 由内核自己推进，不是 flow
+                // 重放目标——带 invocation 会让 `host_flows` 试图用 flow 函数体
+                // 重建它，等于对同一张图二次提交节点。
+                let (workflow_id, dag, timeout_ms): (WorkflowId, Dag, Option<u64>) =
+                    decode(&msg.payload)?;
+                // 整图提交 + 启动是一次原子的内核操作：根任务随响应返回，
+                // 由绑定层推入与 `submit_task` 相同的调度通道，避免 Python 侧
+                // 逐节点增量提交（每节点一次 append）。
+                let roots = self
+                    .orchestrator
+                    .submit_dag(workflow_id, dag, timeout_ms, None)
+                    .await?;
+                Ok(payload_result(msg_id, encode(&roots)?))
             }
             workflow_methods::COMPLETE_TASK => {
                 // 提交侧已对大结果引用化；此处兜底拦截未引用化的超大载荷（如
@@ -373,7 +435,7 @@ impl Actor for WorkflowActor {
                     .on_task_result(
                         &workflow_id,
                         &task_id,
-                        TaskResultOutcome::Completed(result),
+                        TaskOutcome::Completed(result),
                         attempt,
                         ResultSource::Local,
                     )
@@ -392,6 +454,12 @@ impl Actor for WorkflowActor {
                     decode(&msg.payload)?;
                 let outcome = self.orchestrator.add_node(&workflow_id, node, deps).await?;
                 Ok(payload_result(msg_id, encode(&outcome)?))
+            }
+            workflow_methods::ADD_NODES => {
+                let (workflow_id, nodes): (WorkflowId, Vec<(DagNode, Vec<TaskId>)>) =
+                    decode(&msg.payload)?;
+                let outcomes = self.orchestrator.add_nodes(&workflow_id, nodes).await?;
+                Ok(payload_result(msg_id, encode(&outcomes)?))
             }
             workflow_methods::CANCEL_WORKFLOW => {
                 let workflow_id: WorkflowId = decode(&msg.payload)?;
@@ -412,7 +480,7 @@ impl Actor for WorkflowActor {
                 let (workflow_id, task_id, outcome, attempt, source): (
                     WorkflowId,
                     TaskId,
-                    TaskResultOutcome,
+                    TaskOutcome,
                     u32,
                     ResultSource,
                 ) = decode(&msg.payload)?;
@@ -420,25 +488,50 @@ impl Actor for WorkflowActor {
                 // 忽略——重复失败已在直连/本地路径裁决）；Final 触发终态发布；
                 // Ignored / Settled 无发布动作（迟到重复失败不得被当作终局——
                 // 结果回灌是 at-least-once）。线上格式直接复用 `FailureOutcome`。
-                let verdict = match self
-                    .on_task_result(&workflow_id, &task_id, outcome, attempt, source)
-                    .await?
-                {
-                    TaskResultIngest::Retry(task, delay_ms) => {
-                        crate::runtime::workflow::FailureOutcome::Retry(task, delay_ms)
-                    }
-                    TaskResultIngest::FinalFailure => {
-                        crate::runtime::workflow::FailureOutcome::Final
-                    }
-                    TaskResultIngest::Ignored => crate::runtime::workflow::FailureOutcome::Ignored,
-                    TaskResultIngest::Superseded => {
-                        crate::runtime::workflow::FailureOutcome::Superseded
-                    }
-                    TaskResultIngest::Completed(_) | TaskResultIngest::Settled => {
-                        crate::runtime::workflow::FailureOutcome::Settled
-                    }
-                };
+                let verdict = Self::verdict_of(
+                    self.on_task_result(&workflow_id, &task_id, outcome, attempt, source)
+                        .await?,
+                );
                 Ok(payload_result(msg_id, encode(&verdict)?))
+            }
+            workflow_methods::ON_TASK_RESULTS_BATCH => {
+                let results: Vec<(WorkflowId, TaskId, TaskOutcome, u32, ResultSource)> =
+                    decode(&msg.payload)?;
+                // 整批在同一 journal 作用域内推进：逐条结算产生的
+                // `TaskCompleted` / 工作流终态事件在出作用域后合并成一次
+                // `append_events`，Sync 模式下每批只付一次 fsync。单个条目的
+                // 编排错误不影响同批其余结果（对应位置返回 None）。
+                let verdicts = crate::runtime::workflow::orchestrator::JOURNAL_BATCH
+                    .scope(std::cell::RefCell::new(Vec::new()), async {
+                        let mut verdicts = Vec::with_capacity(results.len());
+                        for (workflow_id, task_id, outcome, attempt, source) in results {
+                            match self
+                                .on_task_result(
+                                    &workflow_id,
+                                    &task_id,
+                                    outcome,
+                                    attempt,
+                                    source,
+                                )
+                                .await
+                            {
+                                Ok(ingest) => verdicts.push(Some(Self::verdict_of(ingest))),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        workflow = %workflow_id.as_str(),
+                                        task = %task_id.as_str(),
+                                        error = %e,
+                                        "batched task result ingest failed; no verdict for this entry"
+                                    );
+                                    verdicts.push(None);
+                                }
+                            }
+                        }
+                        self.orchestrator.flush_journal_batch();
+                        verdicts
+                    })
+                    .await;
+                Ok(payload_result(msg_id, encode(&verdicts)?))
             }
             workflow_methods::MARK_TASK_RUNNING => {
                 let (workflow_id, task_id): (WorkflowId, TaskId) = decode(&msg.payload)?;
@@ -497,15 +590,20 @@ impl Actor for WorkflowActor {
                 let snapshot = self.orchestrator.dag_snapshot(&workflow_id);
                 Ok(payload_result(msg_id, encode(&snapshot)?))
             }
+            workflow_methods::PENDING_NODES => {
+                let workflow_id: WorkflowId = decode(&msg.payload)?;
+                let pending = self.orchestrator.pending_nodes(&workflow_id);
+                Ok(payload_result(msg_id, encode(&pending)?))
+            }
             workflow_methods::GET_HISTORY => {
                 let (workflow_id, after): (
                     WorkflowId,
-                    Option<crate::runtime::state::event_log::EventId>,
+                    Option<crate::runtime::state::log::EventId>,
                 ) = decode(&msg.payload)?;
                 let entries = self.orchestrator.workflow_history(&workflow_id, after);
                 // 只回传不透明载荷与 ID；kind/task_id/error 由 PyO3 边界解码，
                 // 避免把 LogEntry 布局变成跨语言契约。
-                let slim: Vec<(crate::runtime::state::event_log::EventId, Vec<u8>)> =
+                let slim: Vec<(crate::runtime::state::log::EventId, Vec<u8>)> =
                     entries.into_iter().map(|e| (e.id, e.payload)).collect();
                 Ok(payload_result(msg_id, encode(&slim)?))
             }
@@ -525,6 +623,13 @@ impl Actor for WorkflowActor {
             workflow_methods::DELETE_WORKFLOW => {
                 let workflow_id: WorkflowId = decode(&msg.payload)?;
                 self.orchestrator.delete_workflow(&workflow_id).await;
+                Ok(ok_result(msg_id))
+            }
+            workflow_methods::DISCARD_PLACEHOLDER => {
+                // 占位符释放走独立原语：见 Orchestrator::discard_placeholder
+                // 与 evict_workflow 的语义差异注释。
+                let workflow_id: WorkflowId = decode(&msg.payload)?;
+                self.orchestrator.discard_placeholder(&workflow_id).await;
                 Ok(ok_result(msg_id))
             }
             workflow_methods::REMOVE_ACTIVE_WORKFLOW => {
@@ -605,8 +710,19 @@ impl Actor for WorkflowActor {
                 // 返回 `Option<Vec<u8>>`：`None` = 无该等待点（信号已入缓冲）；
                 // `Some(payload)` = 已唤醒（含"重放体已收到 → 直接返回"的幂等路径）。
                 // payload 由递交方提供，随 SignalReceived 进入工作流历史。
-                let (workflow_id, wait_key, payload): (WorkflowId, String, Vec<u8>) =
-                    decode(&msg.payload)?;
+                // 上限与 actor 报文一致：信号在已注册 / 缓冲路径上有 2–5 份副本
+                // 并整体随历史落盘，64 MiB 级信号在最坏路径会放大到数百 MB
+                // 峰值内存。控制面只承载引用——大载荷走 Ref/ValueStore 句柄。
+                let (workflow_id, wait_key, payload): (WorkflowId, String, Vec<u8>) = {
+                    if msg.payload.len() > crate::common::serialization::MAX_DECODE_SIZE {
+                        return Err(ActantError::Config(format!(
+                            "signal payload ({} bytes) exceeds the {} byte control-plane                              limit; deliver large payloads as Ref/ValueStore handles",
+                            msg.payload.len(),
+                            crate::common::serialization::MAX_DECODE_SIZE
+                        )));
+                    }
+                    decode(&msg.payload)?
+                };
                 let delivered =
                     self.orchestrator
                         .signal_wait_point(&workflow_id, &wait_key, payload)?;

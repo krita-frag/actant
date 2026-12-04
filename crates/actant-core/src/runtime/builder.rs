@@ -3,19 +3,24 @@
 //! 负责根据配置顺序构造 network → store → actor → workflow → capability 各子系统。
 //! 此处只包含不依赖 PyO3 的纯 Rust 初始化逻辑；Python callable 的注册保留在 `src/py/`。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::common::scheduler_kind;
-use crate::common::{ActantConfig, ActantError, ActorId, NodeId};
+use crate::common::{ActantConfig, ActantError, ActorId, NodeId, TaskDefinition, WorkerPoolSpec};
 use crate::runtime::actor::ActorSystem;
-use crate::runtime::dispatcher::{ProcessTaskDispatcher, TaskDispatcher, WorkerLaunchSpec};
+use crate::runtime::dispatcher::{
+    DisabledTaskDispatcher, ProcessTaskDispatcher, TaskDispatcher, WorkerLaunchSpec,
+};
 use crate::runtime::events::EventTap;
+use crate::runtime::layout::{IDENTITY_KEY_FILE, ORCHESTRATOR_DIR, STORE_DIR};
 use crate::runtime::network::Transport;
+use crate::runtime::pool::{PoolLayout, PooledTaskDispatcher, DEFAULT_POOL_NAME};
 use crate::runtime::state::{LmdbStore, Store};
 use crate::runtime::workflow::orchestrator::Orchestrator;
 use crate::runtime::workflow::Worker;
-use crate::runtime::workflow::{FailoverManager, TaskQueue};
+use crate::runtime::workflow::{FailoverManager, Scheduler, TaskQueue};
 
 const FORBIDDEN_SYSTEM_DIRS: &[&str] = &[
     "/",
@@ -76,11 +81,15 @@ pub(crate) fn validate_data_dir(data_dir: &str) -> Result<(), ActantError> {
     let canonical = loop {
         match probe.canonicalize() {
             Ok(base) => {
-                // probe 是 candidate 的路径前缀（由重复 parent() 得到），
-                // strip_prefix 必然成功；unwrap_or 兜底空路径。
-                let suffix = candidate
-                    .strip_prefix(&probe)
-                    .unwrap_or_else(|_| Path::new(""));
+                // probe 由 candidate 逐级 parent() 得到，必为其路径前缀。
+                // 不变量被破坏时无法可靠归一化，fail-closed 拒绝配置而非
+                // 用空后缀静默放行。
+                let Ok(suffix) = candidate.strip_prefix(&probe) else {
+                    return Err(ActantError::Config(format!(
+                        "data_dir {trimmed:?} cannot be normalized against {}",
+                        probe.display()
+                    )));
+                };
                 break base.join(suffix);
             }
             Err(_) => match probe.parent() {
@@ -120,20 +129,18 @@ pub(crate) fn validate_data_dir(data_dir: &str) -> Result<(), ActantError> {
 pub(crate) fn init_actor_system(
     node_id: &NodeId,
     config: &crate::common::ActorConfig,
-    tap: &EventTap,
 ) -> Result<Arc<ActorSystem>, ActantError> {
     let system = Arc::new(
         ActorSystem::new()
             .with_config(config.clone())
-            .with_node_id(node_id.clone())
-            .with_tap(tap.clone()),
+            .with_node_id(node_id.clone()),
     );
     Ok(system)
 }
 
 /// 读取 `data_dir/identity.key`；不存在时返回 `None`。
 fn read_identity_key(data_dir: &Path) -> Result<Option<iroh::SecretKey>, ActantError> {
-    let path = data_dir.join("identity.key");
+    let path = data_dir.join(IDENTITY_KEY_FILE);
     if !path.exists() {
         return Ok(None);
     }
@@ -155,7 +162,7 @@ fn read_identity_key(data_dir: &Path) -> Result<Option<iroh::SecretKey>, ActantE
 /// `allowed_peer_ids` 白名单可维护）；否则生成并写入。调用方保证 `data_dir`
 /// 已存在（`validate_data_dir` 之后）。
 fn load_or_create_identity(data_dir: &Path) -> Result<iroh::SecretKey, ActantError> {
-    let path = data_dir.join("identity.key");
+    let path = data_dir.join(IDENTITY_KEY_FILE);
     if let Some(key) = read_identity_key(data_dir)? {
         tracing::info!("loaded node identity key from {}", path.display());
         return Ok(key);
@@ -215,10 +222,12 @@ pub fn read_node_id(data_dir: &str) -> Result<Option<NodeId>, ActantError> {
     Ok(read_identity_key(Path::new(data_dir))?.map(|key| NodeId::new(key.public().to_string())))
 }
 
-/// 校验并规范化 `allowed_peer_ids`：元素必须是 iroh endpoint id（z32）。
+/// 校验并去重 `allowed_peer_ids`：元素是节点身份字符串（形态由传输层定义）。
 ///
-/// 写成完整 `endpoint_addr` 虽然看起来像"节点地址"，但永远不会与对端
-/// 心跳/直连里的 endpoint id 相等，结果是节点静默失联；此处提前失败。
+/// 只做结构性校验（非空、无首尾空白、无内部空白）——身份字符串的语法归传输层：
+/// iroh 是 z32 endpoint id，自定义 fabric 可以是任意节点名。写成完整
+/// `endpoint_addr` 虽然看起来像"节点地址"，但永远不会与对端身份相等，结果是
+/// 节点静默失联；带空白的条目几乎必然是配置笔误，故提前失败。
 fn normalize_allowed_peer_ids(peers: &[String]) -> Result<Vec<String>, ActantError> {
     let mut normalized: Vec<String> = Vec::with_capacity(peers.len());
     for raw in peers {
@@ -228,18 +237,72 @@ fn normalize_allowed_peer_ids(peers: &[String]) -> Result<Vec<String>, ActantErr
                 "invalid allowed_peer_ids entry '': empty entries are not allowed".into(),
             ));
         }
-        let id: iroh::EndpointId = trimmed.parse().map_err(|e| {
-            ActantError::Config(format!(
-                "invalid allowed_peer_ids entry '{raw}': expected iroh endpoint id \
-                 (z32, e.g. Runtime.peer_id), not a full endpoint_addr: {e}"
-            ))
-        })?;
-        let canonical = id.to_string();
-        if !normalized.contains(&canonical) {
-            normalized.push(canonical);
+        if trimmed.contains(char::is_whitespace) {
+            return Err(ActantError::Config(format!(
+                "invalid allowed_peer_ids entry '{raw}': identity strings must not contain whitespace"
+            )));
+        }
+        if !normalized.iter().any(|e| e == trimmed) {
+            normalized.push(trimmed.to_string());
         }
     }
     Ok(normalized)
+}
+
+/// 归一化本地执行池布局，供 `build` 构造分发器。
+///
+/// - `worker_pools` 为空且 `max_concurrent_tasks > 0`：用该值与全局启动规格
+///   合成单个 `default` 池。
+/// - `worker_pools` 为空且 `max_concurrent_tasks == 0`：submit-only 节点，
+///   不合成池、也不拉起 worker（builder 使用禁用分发器）。
+/// - 显式配置池：布局合法性由 [`crate::common::WorkerConfig::validate_pools`]
+///   统一校验；总容量 = 各池 worker 数之和，写回 `max_concurrent_tasks`。
+///
+/// 池名同时是配额键：所有池（含合成的 `default` 池）的 `workers` 都会写进
+/// `node_quotas`。显式 `pool="default"` 会注入 `claim["default"] = 1`，缺少该
+/// 配额键会让任务被准入拒绝，因此合成池也必须登记。`node_quotas` 里同名键的
+/// 既有值必须与池容量一致；不一致说明同一份容量被声明了两遍且互相矛盾，
+/// 启动期直接拒绝。
+fn normalize_worker_pools(worker: &mut crate::common::WorkerConfig) -> Result<(), ActantError> {
+    if worker.worker_pools.is_empty() {
+        if worker.max_concurrent_tasks == 0 {
+            return Ok(());
+        }
+        worker.worker_pools.push(WorkerPoolSpec {
+            name: DEFAULT_POOL_NAME.to_string(),
+            workers: worker.max_concurrent_tasks,
+            worker_program: worker.worker_program.clone(),
+            worker_args: worker.worker_args.clone(),
+            worker_env: worker.worker_env.clone(),
+        });
+    }
+
+    worker.validate_pools()?;
+    let mut total = 0usize;
+    for pool in &worker.worker_pools {
+        total = total.checked_add(pool.workers).ok_or_else(|| {
+            ActantError::Config("worker pool sizes overflow the local concurrency counter".into())
+        })?;
+    }
+
+    for pool in &worker.worker_pools {
+        let capacity = pool.workers as u32;
+        match worker.node_quotas.get(&pool.name) {
+            Some(existing) if *existing != capacity => {
+                return Err(ActantError::Config(format!(
+                    "worker pool '{}' declares {} workers but node_quotas['{}'] is {}: \
+                     the pool size is the quota capacity",
+                    pool.name, pool.workers, pool.name, existing
+                )));
+            }
+            Some(_) => {}
+            None => {
+                worker.node_quotas.insert(pool.name.clone(), capacity);
+            }
+        }
+    }
+    worker.max_concurrent_tasks = total;
+    Ok(())
 }
 
 /// 初始化 orchestrator，可选持久化。
@@ -250,10 +313,10 @@ pub(crate) async fn init_orchestrator(
     data_dir: Option<&str>,
     node_id: &NodeId,
     config: &ActantConfig,
-    event_log_override: Option<Arc<dyn crate::runtime::state::event_log::EventLog>>,
+    event_log_override: Option<Arc<dyn crate::runtime::state::log::EventLog>>,
 ) -> Result<Orchestrator, ActantError> {
     if let Some(dir) = data_dir {
-        let db_path = Path::new(dir).join("orchestrator");
+        let db_path = Path::new(dir).join(ORCHESTRATOR_DIR);
         // orchestrator 子存储与主存储使用同一 StoreConfig（map_size / max_dbs /
         // sync_mode），保证持久化语义一致。LMDB open（mmap + 可能 fsync）是
         // 阻塞 IO，挪到阻塞线程池，与本文件外 `Store::open_with_config` 的
@@ -266,11 +329,16 @@ pub(crate) async fn init_orchestrator(
         .map_err(|e| ActantError::Storage(format!("store open task panicked: {e}")))?
         .map_err(|e| ActantError::Storage(format!("failed to open store: {}", e)))?;
         let async_store = Store::new(store.clone());
-        let event_log = event_log_override.unwrap_or_else(|| {
-            Arc::new(crate::runtime::state::event_log::LmdbEventLog::new(
-                store.clone(),
-            ))
-        });
+        // 事件日志启动恢复失败（seq 元数据 / HLC 下界的 IO 级读取失败）必须
+        // 使打开失败：带病运行会让时钟回拨时新事件键覆盖旧事件（fail-fast）。
+        let event_log = match event_log_override {
+            Some(log) => log,
+            None => Arc::new(
+                crate::runtime::state::log::LmdbEventLog::new(store.clone()).map_err(|e| {
+                    ActantError::Storage(format!("failed to recover event log: {e}"))
+                })?,
+            ),
+        };
         Ok(
             Orchestrator::recover(async_store, config.clone(), Some(event_log.clone()))
                 .await
@@ -279,6 +347,11 @@ pub(crate) async fn init_orchestrator(
                 .with_event_log(event_log),
         )
     } else {
+        if config.workflow.event_log_max_events_per_workflow == 0 {
+            tracing::info!(
+                "event_log_max_events_per_workflow=0: journal grows unbounded per workflow                  (including terminal result bytes); set a cap or rely on store.map_size                  alerts for disk headroom"
+            );
+        }
         let mut orchestrator = Orchestrator::new()
             .with_node_id(node_id.clone())
             .with_config(config.clone());
@@ -300,12 +373,15 @@ pub(crate) struct WorkerInitParams<'a> {
     /// 任务结果 correctness 通道发布端。
     pub result_feed: crate::runtime::events::TaskResultFeed,
     /// 本地节点标签，注入 Worker 用于放置适配校验。
-    pub node_labels: &'a std::collections::BTreeMap<String, String>,
+    pub node_labels: &'a BTreeMap<String, String>,
     /// 预构造远端路由策略。`None` 使用内置 `DefaultRoutePolicy`。
     pub route_policy: Option<Arc<dyn crate::runtime::workflow::RoutePolicy>>,
     /// 预构造调度器（注入）。`Some` 时忽略 `scheduler_kind` 字符串——
     /// 该实现被 [`TaskQueue::external`] 包装后作为 Worker 的队列。
     pub scheduler: Option<Arc<dyn crate::runtime::workflow::Scheduler>>,
+    /// 多池布局。`Some` 时调度器按池分 lane，Worker 使用按池票据；
+    /// `None` 保持单队列 + 全局票据（单池 / submit-only / 注入 dispatcher）。
+    pub pool_layout: Option<Arc<PoolLayout>>,
     /// 本地编排回灌桥开关，透传给 Worker。Python 绑定层保持 false。
     pub orchestrator_ingest: bool,
     pub scheduler_kind: &'a str,
@@ -330,7 +406,20 @@ pub(crate) async fn init_worker(params: WorkerInitParams<'_>) -> Result<Worker, 
     // 事件驱动唤醒不经过事件系统。
     // 注入的现成调度器优先；字符串 kind 仅选择内置实现。
     let task_enqueued_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-    let queue: Arc<TaskQueue> = if let Some(scheduler) = params.scheduler.clone() {
+    let queue: Arc<TaskQueue> = if let Some(layout) = params.pool_layout.clone() {
+        if params.scheduler.is_some() {
+            return Err(ActantError::Config(
+                "a custom scheduler cannot be partitioned across worker pools; \
+                 use a single pool or the built-in scheduler"
+                    .into(),
+            ));
+        }
+        Arc::new(TaskQueue::pooled(
+            layout,
+            params.scheduler_kind,
+            task_enqueued_notify.clone(),
+        )?)
+    } else if let Some(scheduler) = params.scheduler.clone() {
         // 注入实现：队列操作转发给它，唤醒信号由包装层补齐。
         Arc::new(TaskQueue::external(scheduler, task_enqueued_notify.clone()))
     } else {
@@ -356,7 +445,7 @@ pub(crate) async fn init_worker(params: WorkerInitParams<'_>) -> Result<Worker, 
     let worker = Worker::new(
         params.node_id.clone(),
         params.network.clone(),
-        crate::runtime::workflow::runtime::WorkerChannels {
+        crate::runtime::workflow::worker::WorkerChannels {
             tap: params.tap,
             result_feed: params.result_feed,
             task_notify: task_enqueued_notify,
@@ -372,6 +461,12 @@ pub(crate) async fn init_worker(params: WorkerInitParams<'_>) -> Result<Worker, 
     .with_capacity_callback(Arc::new(move |available, max| {
         failover_cb.update_local_capacity(available, max);
     }));
+
+    // 多池布局同时作用于调度器（lane）与 Worker（每池票据）。
+    let worker = match params.pool_layout.clone() {
+        Some(layout) => worker.with_pool_layout(layout),
+        None => worker,
+    };
 
     let worker = match params.workflow_actor_id {
         Some(id) => worker.with_workflow_actor_id(id),
@@ -408,7 +503,13 @@ pub struct RuntimeBuilder {
     route_policy: Option<Arc<dyn crate::runtime::workflow::RoutePolicy>>,
     task_dispatcher: Option<Arc<dyn TaskDispatcher>>,
     transport: Option<Arc<dyn Transport>>,
-    event_log: Option<Arc<dyn crate::runtime::state::event_log::EventLog>>,
+    event_log: Option<Arc<dyn crate::runtime::state::log::EventLog>>,
+    /// 宿主注册的具名图语义（`Dag::graph_semantics = named:<name>` 选择）。
+    ///
+    /// 内置 `all_of` / `any_of` / `quorum:k` 不需要注册。注册发生在 `build`
+    /// 之后、`recover_ready_tasks` 之前——恢复期只看得见内置实现，重挂必须早于
+    /// 「按 pending 计数重建可执行任务」。
+    graph_semantics: Vec<(String, Arc<dyn crate::runtime::workflow::GraphSemantics>)>,
     /// 本地编排回灌桥：Rust 原生 DAG 提交路径的依赖推进需要它。
     /// **默认关闭**——Python 绑定层由事件泵承担同职责，双重回灌会产生
     /// 重试裁决竞态；仅 Rust 嵌入方（无事件泵）应显式开启。
@@ -458,12 +559,13 @@ impl RuntimeBuilder {
             task_dispatcher: None,
             transport: None,
             event_log: None,
+            graph_semantics: Vec::new(),
             orchestrator_ingest: false,
         }
     }
 
-    /// 生效的拓扑角色：节点拓扑角色由 `config.worker.role` 声明（构建期的
-    /// 唯一来源，role 覆盖曾以 `with_role` 提供但因零调用方删除）。
+    /// 生效的拓扑角色：节点拓扑角色由 `config.worker.role` 声明，是构建期的
+    /// 唯一来源。
     fn effective_role(&self) -> crate::common::NodeRole {
         self.config.worker.role
     }
@@ -479,10 +581,27 @@ impl RuntimeBuilder {
         self
     }
 
+    /// 注册具名图语义实现，供 `Dag::graph_semantics = GraphSemanticsSpec::Named`
+    /// 选择（Python 侧 `submit_dag(..., semantics="named:<name>")`）。
+    ///
+    /// 名字与内置值（`all_of` / `any_of` / `quorum`）冲突、或重复注册时，
+    /// `build` 报配置错误——同一份 DAG 在不同节点解析到不同实现是静默错误。
+    pub fn with_graph_semantics(
+        mut self,
+        name: impl Into<String>,
+        semantics: Arc<dyn crate::runtime::workflow::GraphSemantics>,
+    ) -> Self {
+        self.graph_semantics.push((name.into(), semantics));
+        self
+    }
+
     /// 注入自定义任务调度器。
     ///
     /// 替换内置的 priority/fifo [`TaskQueue`] 装配。注入时
     /// `config.worker.scheduler_kind` 字符串被忽略。
+    ///
+    /// 多执行池（`worker_pools` 长度 > 1）与注入调度器互斥：单个实现无法
+    /// 复制成多条独立 lane，`build` 在启动期返回 [`ActantError::Config`]。
     pub fn with_scheduler(
         mut self,
         scheduler: Arc<dyn crate::runtime::workflow::Scheduler>,
@@ -502,8 +621,9 @@ impl RuntimeBuilder {
 
     /// 注入自定义任务分发器。
     ///
-    /// 替换内置进程池 `ProcessTaskDispatcher`——Rust 引擎实现
-    /// [`TaskDispatcher`]（进程内/shell/任意语言 worker）即在此接入。
+    /// 替换内置的池路由——Rust 引擎实现 [`TaskDispatcher`]（进程内/shell/
+    /// 任意语言 worker）即在此接入。与显式 `config.worker.worker_pools`
+    /// 互斥：同时给出时 `build` 报配置错误。
     pub fn with_task_dispatcher(mut self, dispatcher: Arc<dyn TaskDispatcher>) -> Self {
         self.task_dispatcher = Some(dispatcher);
         self
@@ -518,7 +638,7 @@ impl RuntimeBuilder {
     /// 注入自定义事件日志。替换按 store 有无选择的 LMDB/Memory 实现。
     pub fn with_event_log(
         mut self,
-        event_log: Arc<dyn crate::runtime::state::event_log::EventLog>,
+        event_log: Arc<dyn crate::runtime::state::log::EventLog>,
     ) -> Self {
         self.event_log = Some(event_log);
         self
@@ -542,6 +662,11 @@ impl RuntimeBuilder {
         // 启动前校验所有配置约束：未知 discovery/scheduler、Failover 时序、
         // payload 签名硬失败（require_payload_signing=true 且 key 为空时直接报错）。
         self.config.validate()?;
+        // 是否由配置显式声明了执行池：注入自定义分发器与显式池互斥，必须在
+        // 归一化（非 submit-only 的空池集合会合成 default 池）之前判定。
+        let explicit_pools = !self.config.worker.worker_pools.is_empty();
+        // 归一化池布局：按需合成 default 池 / 校验池名与容量 / 回写并发与配额。
+        normalize_worker_pools(&mut self.config.worker)?;
         // 白名单元素必须是 endpoint id；写成完整地址会让成员校验永远失败，
         // 表现为"启动正常但 peers 恒空"，在启动期直接拒绝。
         self.config.network.allowed_peer_ids =
@@ -617,31 +742,16 @@ impl RuntimeBuilder {
             }
         };
 
-        // 心跳签名把节点身份绑定到 endpoint 公钥：`node_id` 必须与之一致，
-        // 否则持合法密钥的成员可以冒用他人 node_id 接收任务与结果。这里在
-        // 启动期失败，而不是让对端静默拒绝所有心跳。
-        if self.config.network.require_signed_records
-            && self.node_id.as_str() != network.local_peer_id()
-        {
-            return Err(ActantError::Config(format!(
-                "require_signed_records requires node_id to equal the endpoint id \
-                 (node_id='{}', endpoint_id='{}'); omit name to derive it from the \
-                 persisted identity, and use node_labels for human-readable names",
-                self.node_id.as_str(),
-                network.local_peer_id()
-            )));
-        }
-
         let tap = EventTap::new();
         // correctness 通道：发布端注入 failover / Worker / Runtime，唯一接收端
         // 存入 Runtime，由绑定层结果泵经 `take_result_receiver` 取走。
         let (result_feed, result_rx) = crate::runtime::events::TaskResultFeed::new();
 
         tracing::debug!("build: init_actor_system enter");
-        let actor_system = init_actor_system(&self.node_id, &self.config.actor, &tap)?;
+        let actor_system = init_actor_system(&self.node_id, &self.config.actor)?;
         tracing::debug!("build: init_actor_system done");
 
-        let store_path = Path::new(&data_dir).join("store");
+        let store_path = Path::new(&data_dir).join(STORE_DIR);
         // 主存储使用配置中的 StoreConfig（map_size / max_dbs / sync_mode），
         // 不退回默认配置。open_with_config 内部创建目录并可能 fsync，是阻塞 IO：
         // 与 init_orchestrator 同口径丢到阻塞线程池，避免占用 tokio worker。
@@ -663,27 +773,58 @@ impl RuntimeBuilder {
             Err(e) => tracing::warn!(error = %e, "failed to read store capacity snapshot"),
         }
 
-        // 使用方自带分发器（进程内/shell/任意语言 worker）优先；
-        // 缺省走内置进程池。任务日志边带出口须在构造时提供——
-        // 进程池在此刻拉起，后置注入会错过首批 worker 的 stderr 事件流。
+        // 使用方自带分发器（进程内/shell/任意语言 worker）优先；显式声明
+        // 执行池时不能再注入单一分发器——那会绕过池路由，二者互斥。
+        // 缺省为每个池构造进程池，由池路由按任务 claim 分发。任务日志边带出口
+        // 须在构造时提供——进程池在此刻拉起，后置注入会错过首批 worker 的
+        // stderr 事件流；所有池共享同一个 tap。
+        let mut pool_layout: Option<Arc<PoolLayout>> = None;
         let task_dispatcher: Arc<dyn TaskDispatcher> = match self.task_dispatcher.clone() {
-            Some(d) => d,
-            None => Arc::new(
-                ProcessTaskDispatcher::new(
-                    self.config.worker.num_worker_processes.max(1),
-                    WorkerLaunchSpec::new(
-                        self.config.worker.worker_program.clone(),
-                        self.config.worker.worker_args.clone(),
-                        self.config.worker.worker_env.clone(),
-                    ),
-                    self.config.worker.worker_cancel_grace_ms,
-                    self.config.payload_signing_key.clone(),
-                    Some(tap.clone()),
-                )
-                .map_err(|e| {
-                    ActantError::Config(format!("failed to create task dispatcher: {}", e))
-                })?,
-            ),
+            Some(d) => {
+                if explicit_pools {
+                    return Err(ActantError::Config(
+                        "with_task_dispatcher cannot be combined with worker_pools: the \
+                         injected dispatcher replaces the entire pool routing"
+                            .into(),
+                    ));
+                }
+                d
+            }
+            None => {
+                if self.config.worker.max_concurrent_tasks == 0 {
+                    // submit-only：不拉起任何 worker。Worker 的并发闸在
+                    // `max_concurrent_tasks == 0` 时拒绝本地派发；这里只为满足
+                    // Runtime 对 dispatcher 的持有要求。
+                    Arc::new(DisabledTaskDispatcher)
+                } else {
+                    let layout =
+                        Arc::new(PoolLayout::from_specs(&self.config.worker.worker_pools)?);
+                    let mut pools: BTreeMap<String, Arc<dyn TaskDispatcher>> = BTreeMap::new();
+                    for spec in &self.config.worker.worker_pools {
+                        let dispatcher = ProcessTaskDispatcher::new(
+                            spec.workers,
+                            WorkerLaunchSpec::new(
+                                spec.worker_program.clone(),
+                                spec.worker_args.clone(),
+                                spec.worker_env.clone(),
+                            ),
+                            self.config.worker.worker_cancel_grace_ms,
+                            self.config.payload_signing_key.clone(),
+                            Some(tap.clone()),
+                        )
+                        .map_err(|e| {
+                            ActantError::Config(format!(
+                                "failed to create worker pool '{}': {}",
+                                spec.name, e
+                            ))
+                        })?;
+                        pools.insert(spec.name.clone(), Arc::new(dispatcher));
+                    }
+                    let dispatcher = Arc::new(PooledTaskDispatcher::new(layout.clone(), pools)?);
+                    pool_layout = Some(layout);
+                    dispatcher
+                }
+            }
         };
 
         // ── Capability 注册 ────────────────────────────────────────────
@@ -697,13 +838,18 @@ impl RuntimeBuilder {
         // Orchestrator 状态由 WorkflowActor 独占；on_start 启动 timeout/persist 循环。
         tracing::debug!("build: workflow actor spawn enter");
         let workflow_actor_id = crate::common::ActorId::workflow(&self.node_id);
-        let orchestrator = init_orchestrator(
+        let mut orchestrator = init_orchestrator(
             Some(data_dir.as_str()),
             &self.node_id,
             &self.config,
             self.event_log.clone(),
         )
         .await?;
+        // 注册宿主语义并重挂已恢复的工作流：必须早于下面按 pending 计数
+        // 重建可执行任务——配额换了而计数没换，合流节点会永远等不齐。
+        for (name, semantics) in &self.graph_semantics {
+            orchestrator = orchestrator.with_graph_semantics(name.clone(), semantics.clone())?;
+        }
         // recover 完成后立即重建"Pending 且依赖已满足"的任务。
         // 此处 WorkflowActor 尚未 spawn，Orchestrator 状态仍为独占引用，读取安全；
         // 返回的任务在 init_worker 产出调度器后重新入队（见下方 enqueue_batch）。
@@ -752,10 +898,12 @@ impl RuntimeBuilder {
             .with_replica_origins(replica_origins.clone())
             .with_role(self.effective_role())
             .with_node_metadata(Some(platform), self.config.node_labels.clone())
-            // 身份与信任：心跳签名密钥 = endpoint keypair；require_signed_records
-            // 开启时拒绝缺签/坏签心跳，allowlist 非空时同时校验成员资格。
-            .with_identity(
-                Some(identity),
+            // 身份与信任：心跳与 claim 以集群共享密钥计算 MAC（与数据面同一
+            // 信任边界）；require_signed_records 开启时拒绝缺 MAC/坏 MAC 记录，
+            // allowlist 非空时同时按节点 id 校验成员资格。
+            .with_trust(
+                (!self.config.payload_signing_key.is_empty())
+                    .then(|| self.config.payload_signing_key.clone()),
                 self.config.network.require_signed_records,
                 self.config.network.allowed_peer_ids.clone(),
             )
@@ -794,7 +942,6 @@ impl RuntimeBuilder {
             result_feed.clone(),
             result_rx,
             task_dispatcher.clone(),
-            Some(blob_store),
         ));
         runtime.subscribe_cancel().await?;
         failover.subscribe_topics().await?;
@@ -810,6 +957,10 @@ impl RuntimeBuilder {
             tap: tap.clone(),
             result_feed: result_feed.clone(),
             scheduler: self.scheduler.clone(),
+            pool_layout: pool_layout
+                .as_ref()
+                .filter(|layout| layout.len() > 1)
+                .cloned(),
             node_labels: &self.config.node_labels,
             route_policy: self.route_policy.clone(),
             orchestrator_ingest: self.orchestrator_ingest,
@@ -855,14 +1006,27 @@ impl RuntimeBuilder {
         if !recovered_ready_tasks.is_empty() {
             let count = recovered_ready_tasks.len();
             let scheduler = worker.scheduler_clone();
-            if let Err(e) = scheduler.enqueue_batch(recovered_ready_tasks).await {
-                tracing::error!(
-                    count,
-                    error = %e,
-                    "failed to re-enqueue recovered ready tasks; they will remain pending"
-                );
-            } else {
-                tracing::info!(count, "re-enqueued recovered ready tasks after restart");
+            match scheduler.enqueue_batch(recovered_ready_tasks).await {
+                Ok(()) => {
+                    tracing::info!(count, "re-enqueued recovered ready tasks after restart");
+                }
+                Err(failure) => {
+                    // 恢复发生在 Worker 消费循环启动之前，队列软上限
+                    // （`DEFAULT_MAX_QUEUED_TASKS`）可能小于恢复出的 ready 任务
+                    // 数，`enqueue_batch` 会整批拒绝。这些任务既不在队列、也不
+                    // 在结果流中，没有其它推进路径——只记日志会让工作流永久
+                    // 停在 Pending。转交后台重试：Worker 在 build 返回后立即开始
+                    // 消费，通常一两轮即可全部入队。
+                    tracing::warn!(
+                        count,
+                        unconsumed = failure.unconsumed.len(),
+                        error = %failure.error,
+                        "recovered ready tasks rejected by scheduler; retrying in background"
+                    );
+                    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                    rt.register_background_loop_cancel(cancel_tx);
+                    spawn_recovered_enqueue_retry(scheduler, failure.unconsumed, cancel_rx);
+                }
             }
         }
         // 所有依赖就绪后再启动心跳/故障检测后台循环（消耗 failover Arc）。
@@ -876,6 +1040,66 @@ impl RuntimeBuilder {
         tracing::info!("build: runtime ready");
         Ok(runtime)
     }
+}
+
+/// 恢复期被调度器拒绝的 ready 任务的入队重试。
+///
+/// 恢复发生在 Worker 消费循环启动之前，`enqueue_batch` 的软上限检查会整批
+/// 拒绝超量任务。任务既不在队列、也不在结果流中，没有其它推进路径：必须
+/// 重试到全部入队，或 Runtime 关闭（关闭后由停机路径统一结算）。
+fn spawn_recovered_enqueue_retry(
+    scheduler: Arc<dyn Scheduler>,
+    tasks: Vec<TaskDefinition>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    if tasks.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut pending = tasks;
+        let mut delay = std::time::Duration::from_millis(20);
+        let mut logged = false;
+        loop {
+            if *cancel_rx.borrow() {
+                tracing::warn!(
+                    remaining = pending.len(),
+                    "runtime shut down before recovered tasks could be re-enqueued"
+                );
+                return;
+            }
+            match scheduler.enqueue_batch(pending).await {
+                Ok(()) => {
+                    tracing::info!("recovered ready tasks re-enqueued after retry");
+                    return;
+                }
+                Err(failure) => {
+                    if !logged {
+                        tracing::warn!(
+                            unconsumed = failure.unconsumed.len(),
+                            error = %failure.error,
+                            "recovered ready tasks still rejected; retrying with backoff"
+                        );
+                        logged = true;
+                    }
+                    pending = failure.unconsumed;
+                    if pending.is_empty() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            tracing::warn!(
+                                remaining = pending.len(),
+                                "runtime shut down before recovered tasks could be re-enqueued"
+                            );
+                            return;
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    delay = (delay * 2).min(std::time::Duration::from_secs(2));
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

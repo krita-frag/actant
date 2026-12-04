@@ -65,8 +65,8 @@ class NatTopology:
     network_overrides: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.mode is NatMode.RELAY_ONLY and not self.relay_endpoints:
-            raise NatError("RELAY_ONLY requires at least one relay endpoint")
+        # 非 DIRECT 模式（RELAY_ONLY / HOLE_PUNCH）一律要求显式 relay 端点：
+        # 一条检查覆盖全部，错误消息带具体 mode。
         if self.mode is not NatMode.DIRECT and not self.relay_endpoints:
             raise NatError(f"{self.mode.value} requires relay_endpoints")
 
@@ -83,8 +83,12 @@ class NatTopology:
             )
 
     def network_config(self, **overrides: Any) -> _NetworkConfig:
-        """构造 ``_NetworkConfig``（外部场景先做可用性门禁）。"""
-        from actant.actant import _NetworkConfig
+        """构造 ``_NetworkConfig``（外部场景先做可用性门禁）。
+
+        经 ``actant.ext.runtime_config`` 公共构建器装配，契约层不直接构造
+        核心下划线配置类。
+        """
+        from actant.ext.config import runtime_config
 
         self.ensure_available()
         kwargs: dict[str, Any] = dict(self.network_overrides)
@@ -92,7 +96,7 @@ class NatTopology:
         kwargs["preset"] = kwargs.get("preset", self.preset)
         if self.relay_endpoints:
             kwargs["relay_endpoints"] = list(self.relay_endpoints)
-        return _NetworkConfig(**kwargs)
+        return runtime_config().network(**kwargs).build().network
 
     def describe(self) -> dict[str, Any]:
         return {

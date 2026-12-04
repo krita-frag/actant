@@ -174,7 +174,6 @@ class TestCluster:
         max_concurrent_tasks: int | None = None,
         mode: NodeMode = "in-process",
         config: Any | None = None,
-        image: str | None = None,
         command: Sequence[str] | None = None,
         env: dict[str, str] | None = None,
         resources: ResourceLimits | None = None,
@@ -191,7 +190,6 @@ class TestCluster:
             max_concurrent_tasks=max_concurrent_tasks,
             mode=mode,
             config=config,
-            image=image,
             command=tuple(command) if command is not None else None,
             env=dict(env or {}),
             resources=resources,
@@ -256,7 +254,6 @@ class TestCluster:
                 "heartbeat_interval_ms": self.heartbeat_interval_ms,
                 "failure_timeout_ms": self.failure_timeout_ms,
                 "starvation_timeout_ms": self.starvation_timeout_ms,
-                "stderr_path": str(self._sandbox.log_path(spec.name)),
             },
         )
         handle = self._backend.launch(spec, context)
@@ -323,7 +320,6 @@ class TestCluster:
         max_concurrent_tasks: int | None = None,
         mode: NodeMode = "in-process",
         config: Any | None = None,
-        image: str | None = None,
         command: Sequence[str] | None = None,
         env: dict[str, str] | None = None,
         resources: ResourceLimits | None = None,
@@ -343,7 +339,6 @@ class TestCluster:
             max_concurrent_tasks=max_concurrent_tasks,
             mode=mode,
             config=config,
-            image=image,
             command=tuple(command) if command is not None else None,
             env=dict(env or {}),
             resources=resources,
@@ -611,22 +606,18 @@ class TestCluster:
         topology = self._topology
         if topology is None:
             raise ClusterError("cluster has no topology")
-        for left, right in sorted(self._connected_pairs):
+        # 边集 = 拓扑边 ∪ 已连接对（分区过但仍在 _connected_pairs 的对）。
+        # 合并去重：两个循环各自双向 reopen 会让同一对被重开两次。
+        pairs = sorted(set(_pairs(topology.edges)) | set(self._connected_pairs))
+        for left, right in pairs:
+            self._fabric_heal(left, right)
             left_handle = self._handles.get(left)
             right_handle = self._handles.get(right)
             if left_handle is not None and left_handle.alive and right_handle is not None:
                 left_handle.reopen_peer(right_handle.node_id)
             if right_handle is not None and right_handle.alive and left_handle is not None:
                 right_handle.reopen_peer(left_handle.node_id)
-        for pair in sorted(_pairs(topology.edges)):
-            self._fabric_heal(*pair)
-            left_handle = self._handles.get(pair[0])
-            right_handle = self._handles.get(pair[1])
-            if left_handle is not None and left_handle.alive and right_handle is not None:
-                left_handle.reopen_peer(right_handle.node_id)
-            if right_handle is not None and right_handle.alive and left_handle is not None:
-                right_handle.reopen_peer(left_handle.node_id)
-            self._ensure_pair(pair, force=True)
+            self._ensure_pair((left, right), force=True)
         self._report.record("network_healed")
         self.wait_converged(
             timeout_s=timeout_s,

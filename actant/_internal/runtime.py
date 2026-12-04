@@ -15,15 +15,16 @@ Python 侧只做 handler 分桶与分发链：Rust `CapabilityRuntime` 承载 `S
 
 # 模块结构
 
-`Runtime` 由若干 mixin 组合；共享状态与底层原语在 ``runtime_base``，本模块按职责
+`Runtime` 由若干 mixin 组合；共享状态与底层原语在 ``base``，本模块按职责
 自上而下排列：
 
 - ``Layer`` / ``_RuntimeEffectsMixin``：ERH 扩展模型的 handler 注册；
 - ``_request_cancel`` / ``_cancel_workflow_tasks``：取消请求的唯一实现（两个公开
   取消入口与 flow 失败兜底共用），只依赖运行时的任务表与 Rust core；
-- ``_RuntimeTaskMixin``：本地任务句柄、终态回调与生命周期事件；
+- ``_RuntimeTaskMixin``：本地任务句柄、终态回调、生命周期事件与任务查询；
 - ``_RuntimeWorkflowMixin``：持久化工作流读写、上下文值，以及 flow 提交与重放驱动；
-- ``_RuntimeNetworkMixin``：节点身份、P2P 网络、指标与并发上限。
+- ``_RuntimeNetworkMixin``：节点身份、P2P 网络、节点状态更新；
+- ``_RuntimeOpsMixin``：存储、健康、诊断与 Worker 控制面。
 
 # 用法
 
@@ -44,19 +45,17 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import tempfile
 import threading
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
-import cloudpickle
-
-from actant._internal.persistence import IdempotencyLedger, TerminalRecordStore
-from actant._internal.runtime_base import (
+from actant._internal.base import (
     _CONTINUED_TO_CONTEXT_KEY,
     REF_INLINE_THRESHOLD,
     TASK_STATE_CANCELLED,
@@ -65,16 +64,22 @@ from actant._internal.runtime_base import (
     TASK_STATE_RUNNING,
     _RuntimeBase,
 )
-from actant._internal.state import RunState, _flow_run_state, _task_run_state
-from actant._internal.tasks.helpers import (
-    RESULT_FLAG_FAILURE,
+from actant._internal.config import build_actant_config
+from actant._internal.layout import NODE_META_FILE
+from actant._internal.persistence import IdempotencyLedger, TerminalRecordStore
+from actant._internal.tasks.frame import (
     RESULT_FLAG_SUCCESS,
-    _decode_result_value,
-    _emit_task_event,
-    _EventBatcher,
-    _is_result_ref,
-    _make_result_ref,
+    classify_result_frame,
+    decode_error_payload,
+    decode_result_value,
+    is_result_ref,
+    make_result_ref,
 )
+from actant._internal.tasks.helpers import (
+    _emit_task_event,
+    _EventTaskGrouper,
+)
+from actant._internal.view import RunState, _flow_run_state, _task_run_state
 from actant.actant import (
     _ActantConfig,
     _NetworkConfig,
@@ -94,14 +99,16 @@ from actant.capabilities import (
 from actant.exceptions import (
     ConfigError,
     InvalidStateError,
-    TaskCancelledError,
     reconstruct_error,
 )
 
 if TYPE_CHECKING:
+    from actant._internal.dag import DagNodeSpec
+    from actant._internal.flow import DefinitionProvider
     from actant.actant import _ActantConfig, _StoreStats
     from actant.driver import FlowDriver
-    from actant.tasks import AsyncResult, BatchProgress
+    from actant.ext.extension import Extension
+    from actant.tasks import Future, SubmissionProgress
 
 # 当前线程的 Runtime 上下文。使用 threading.local 保证每个线程有独立的活跃 Runtime。
 # `Task.submit` 沿途的 perform/ask 请求经本变量解析活跃 Runtime；任务本身在 worker
@@ -118,95 +125,6 @@ _PACKAGE_VERSION = _get_extension_version()
 #: 避免命中生产默认的 30s 等待。
 TEST_DRAIN_TIMEOUT_SECS = 5
 
-#: ``stop()`` 等待后台 auto_resume 重放线程的秒数上限。重放会执行用户 flow
-#: 代码，可能长耗时；超时只记 warning 不阻断关停（该线程是 daemon）。
-_AUTO_RESUME_JOIN_TIMEOUT_SECS = 5.0
-
-
-def _validate_production_safety(
-    payload_signing_key: str,
-    *,
-    allowed_peer_ids: Any,
-    require_signed_records: bool,
-) -> None:
-    """生产安全硬约束的**唯一**校验实现。
-
-    ``Runtime.production()`` 与 ``ext.config.RuntimeConfigBuilder``（用户开启
-    生产约束时）共用：两条装配路径若各写一份校验，约束集合必然漂移。
-
-    - ``payload_signing_key`` 非空：空密钥会静默禁用 payload 完整性保护；
-    - ``allowed_peer_ids`` 非空：空 allowlist = 任意 iroh 节点都能加入集群
-      gossip 视图，开放成员身份不属于生产语义；
-    - ``require_signed_records`` 为真：节点记录必须由其 iroh endpoint 私钥签名，
-      未持密钥的对端无法伪造身份加入集群视图。
-
-    Raises:
-        ConfigError: 任一约束不满足（配置语义错误，镜像 Rust
-            ``ActantError::Config``）。
-    """
-    if not payload_signing_key:
-        raise ConfigError(
-            "production payload safety requires a non-empty payload_signing_key: "
-            "payload integrity protection must be enabled in production"
-        )
-    if not allowed_peer_ids:
-        raise ConfigError(
-            "production payload safety requires a non-empty network.allowed_peer_ids — "
-            "open membership is not safe for production. Pass "
-            "_NetworkConfig(allowed_peer_ids=['node-a', ...], require_signed_records=True) "
-            "to restrict membership to known peers; query each node's endpoint id "
-            "via its peer_id."
-        )
-    if not require_signed_records:
-        raise ConfigError(
-            "production payload safety requires network.require_signed_records=True: "
-            "node records must be signed by their iroh endpoint key"
-        )
-
-
-def _classify_result_frame(task_id: str, raw: bytes) -> tuple[str, Any, str]:
-    """把结果帧 ``[1B 成功标志][cloudpickle(payload)]`` 分类为终态三元组。
-
-    返回 ``(kind, value, error_text)``：
-
-    - ``"completed"``：成功帧，``value`` 为 ``None``（载荷按需解码，见
-      :func:`_on_task_state_completed`，避免大结果在分类阶段被物化）；
-    - ``"cancelled"``：``value`` 为 ``None``；
-    - ``"failed"``：``value`` 是异常对象（解码失败时为错误文本），
-      ``error_text`` 是用于跨进程传输的文本。
-
-    结果引用帧（``[0x02][BlobRef]``）恒为已完成：引用只在成功结果落 blob 时
-    产生，分类阶段无需拉取正文。
-
-    解码失败必须归类为 ``failed`` 而非上抛：结果回调由 Rust 结果泵调用，
-    逃逸的异常会让该次结果被丢弃，句柄与编排工作流永久停在 pending。
-    因此这里捕获 ``Exception`` 全量（不含 ``BaseException``）。
-    """
-    if not raw:
-        msg = f"empty result frame for task {task_id!r}"
-        return "failed", msg, msg
-    if _is_result_ref(raw):
-        # 控制面只传引用：大结果正文在本地/对端 blob store，按需拉取。
-        return "completed", None, ""
-    flag = raw[0:1]
-    if flag == RESULT_FLAG_SUCCESS:
-        # 不加载载荷：大结果的原始字节随后直接落 blob（Ref），无需先物化对象。
-        return "completed", None, ""
-    if flag != RESULT_FLAG_FAILURE:
-        msg = (
-            f"unknown result frame flag {flag!r} for task {task_id!r} "
-            "(expected success/failure marker)"
-        )
-        return "failed", msg, msg
-    try:
-        payload_obj = cloudpickle.loads(raw[1:])
-    except Exception as exc:  # 任何解码失败都要转成失败终态，不能上抛
-        msg = f"undecodable result for task {task_id!r}: {exc}"
-        return "failed", msg, msg
-    if isinstance(payload_obj, TaskCancelledError):
-        return "cancelled", None, ""
-    return "failed", payload_obj, f"{type(payload_obj).__name__}: {payload_obj}"
-
 
 def get_current_runtime() -> Runtime | None:
     """返回当前线程的活跃 Runtime，无则返回 `None`。
@@ -221,8 +139,7 @@ def get_current_runtime() -> Runtime | None:
 def _require_runtime(op: str) -> Runtime:
     """取当前线程绑定的 Runtime；缺失时抛 ``InvalidStateError``。
 
-    ``op`` 为调用点描述（如 ``"task.submit"``），统一拼入错误文案——此前
-    12 处各自复制同型三行，文案靠粘贴保持一致。
+    ``op`` 为调用点描述（如 ``"task.submit"``），统一拼入错误文案。
     """
     runtime = get_current_runtime()
     if runtime is None:
@@ -260,8 +177,8 @@ class _DefaultValueStoreHandler:
         if core is None:
             raise InvalidStateError("ValueStore requires a started Runtime")
         if req.op == "store":
-            return cast(bytes, core.value_store(req.data))
-        return cast(bytes, core.value_fetch(req.ref))
+            return core.value_store(req.data)
+        return core.value_fetch(req.ref)
 
 
 class Layer:
@@ -307,34 +224,6 @@ class Layer:
             raise TypeError(f"handler must be callable, got {type(handler)}")
         self._runtime.chain(self._meta.name, handler)
         return self
-
-    def remove(self, handler: Callable[[Any], Any]) -> bool:
-        """移除一个已注册的 handler。
-
-        按 ``==`` 比较。对于多次注册的同一 handler，仅移除最后一个（栈顶）。
-
-        Returns:
-            ``True`` 若找到并移除，``False`` 若未注册。
-        """
-        with self._runtime._lock:
-            handlers = self._runtime._layers.get(self._meta.name, [])
-            for i in range(len(handlers) - 1, -1, -1):
-                if handlers[i] == handler:
-                    del handlers[i]
-                    return True
-            return False
-
-    def clear(self) -> int:
-        """清空该 capability 的所有 handler。
-
-        Returns:
-            移除的 handler 数量。
-        """
-        with self._runtime._lock:
-            handlers = self._runtime._layers.get(self._meta.name, [])
-            count = len(handlers)
-            handlers.clear()
-            return count
 
     def handlers(self) -> list[Callable[[Any], Any]]:
         """返回已注册 handler 列表的**副本**（委托 ``Runtime.handlers``）。"""
@@ -420,6 +309,19 @@ class _RuntimeEffectsMixin(_RuntimeBase):
                 raise KeyError(f"capability {name!r} not registered")
             return list(self._layers[name])
 
+    @property
+    def capabilities(self) -> list[str]:
+        """返回所有已注册 capability 的名称。"""
+        with self._lock:
+            return list(self._metas.keys())
+
+    def capability_meta(self, name: str) -> CapabilityMeta:
+        """返回指定 capability 的元数据（含自定义 capability）。"""
+        with self._lock:
+            if name not in self._metas:
+                raise KeyError(f"capability {name!r} not registered")
+            return self._metas[name]
+
 
 def _cancel_workflow_tasks(
     runtime: _RuntimeTaskMixin,
@@ -430,38 +332,118 @@ def _cancel_workflow_tasks(
     """逐个取消本节点上属于 ``workflow_id`` 的任务。
 
     两个调用方是同一件事的两种入口：``flow`` 失败兜底（没有发起方句柄）与
-    ``AsyncResult.cancel(propagate=True)``（跳过发起方自己，故有 ``exclude``）。
+    ``Future.cancel(propagate=True)``（跳过发起方自己，故有 ``exclude``）。
     任务表遍历只此一处，避免两条路径对「哪些任务算同一 workflow」各自判断，
     也避免 ``_request_cancel`` 的级联退化成第二次手写过滤。
 
     单个任务取消失败不阻断其余任务：记 warning 后继续，失败本身由调用方的
     flow 异常向上传播。
     """
-    for task_id in runtime._list_tasks():
-        if task_id == exclude:
-            continue
-        handle = runtime._get_task(task_id)
-        if handle is None or handle.workflow_id != workflow_id:
-            continue
+    # 一次性取句柄快照：任务表遍历只此一处，避免 list_tasks + 逐 id get_task
+    # 的 2N 次加锁。取消动作在锁外执行（可能触发 P2P 广播）。
+    with runtime._lock:
+        handles = [
+            handle
+            for task_id, handle in runtime._tasks.items()
+            if task_id != exclude and handle.workflow_id == workflow_id
+        ]
+    for handle in handles:
         try:
             _request_cancel(runtime, handle)
         except Exception:
             _logger.warning(
                 "workflow %s: failed to cancel task %s",
                 workflow_id,
-                task_id,
+                handle.task_id,
                 exc_info=True,
             )
 
 
+def _offload_result_frame(task_id: str, raw: bytes, runtime: Any) -> tuple[bytes, bytes | None]:
+    """大成功结果帧引用化：返回 ``(control_frame, ref_bytes)``。
+
+    控制面只承载引用（actor 消息解码上限与 wire 帧上限都不应被结果正文触发）：
+    超过 ``REF_INLINE_THRESHOLD`` 的成功帧先落本节点 blob store，控制面帧换成
+    引用帧。引用帧（远端执行节点由 Rust 结算路径产生）原样透传，不重复落
+    blob；小结果与非成功帧不引用化。落 blob 失败降级为上报原始帧并 warning，
+    ``ref_bytes`` 为 ``None``。
+
+    ``_orphan_report`` 与 ``_prepare_completed`` 的两处引用化块共用本助手，
+    判定/降级/告警口径不允许漂移。
+    """
+    if is_result_ref(raw):
+        return raw, raw[1:]
+    if len(raw) <= REF_INLINE_THRESHOLD or raw[:1] != RESULT_FLAG_SUCCESS:
+        return raw, None
+    # ref 模块模块级依赖本模块（get_current_runtime），无法上提；且仅
+    # 大结果路径需要——小结果热路径零延迟导入开销。
+    from actant._internal.tasks.ref import _value_store
+
+    try:
+        ref_bytes = _value_store(raw, runtime=runtime)
+    except Exception:
+        # 降级原因经 exc_info 日志承载，不静默。落 blob 失败时仍上报
+        # 原始帧：小结果不受影响，大结果会被 actor 解码上限拒绝。
+        _logger.warning(
+            "task %s: result (%d bytes) failed to store as blob ref; "
+            "reporting inline result",
+            task_id,
+            len(raw),
+            exc_info=True,
+        )
+        return raw, None
+    return make_result_ref(ref_bytes), ref_bytes
+
+
+class _TerminalPlan(NamedTuple):
+    """单条终态的两阶段结算计划。
+
+    第一阶段（``_prepare_*``）只做分类/解码并构造上报载荷，不产生任何副作用；
+    批量入口收集整批 ``report`` 后一次上报，第二阶段 ``finalize(verdict)`` 才
+    落句柄终态、发事件并返回「是否保持等待」。这样批量与单条共用同一套结算
+    逻辑，只在「何时上报」上不同。
+    """
+
+    handle: Any
+    task_id: str
+    state: str
+    report: dict[str, Any] | None
+    finalize: Callable[[str], bool]
+
+
+# 批量上报单次携带的结果字节预算。actor 消息解码上限为 4 MiB，而单条内联
+# 结果上限为 1 MiB；按字节切块保证整批（含重复的 workflow/task id）不会触发
+# 解码上限，且单条超大结果仍能独占一块发送。
+_REPORT_BATCH_MAX_BYTES = 1 << 20
+
+# 批量节点提交的单批字节预算。ADD_NODES 的载荷包含每个节点的完整 payload，
+# 同样受 actor 4 MiB 解码上限约束；按 payload 估算切块，避免大载荷扇出被整批
+# 拒绝。单块仍只付一次 journal fsync。
+_ADD_NODES_MAX_BYTES = 1 << 20
+
+
+_U32_MAX = (1 << 32) - 1
+
+
+def _force_after_ms(force_after: float | None) -> int:
+    """把秒数转换为 Cancel 帧的 u32 毫秒；非法值在副作用发生前拒绝。"""
+    if force_after is None:
+        return 0
+    if isinstance(force_after, bool) or not isinstance(force_after, (int, float)):
+        raise TypeError(f"force_after must be a number or None, got {force_after!r}")
+    if not math.isfinite(force_after) or force_after < 0:
+        raise ValueError(f"force_after must be finite and >= 0, got {force_after!r}")
+    return min(int(force_after * 1000), _U32_MAX)
+
+
 def _request_cancel(
     runtime: _RuntimeTaskMixin | None,
-    handle: AsyncResult,
+    handle: Future,
     *,
     propagate: bool = False,
     force_after: float | None = None,
 ) -> bool:
-    """提交一次取消请求：``AsyncResult.cancel`` 与 ``Runtime.cancel_task`` 的唯一实现。
+    """提交一次取消请求：``Future.cancel`` 与 ``Runtime.cancel_task`` 的唯一实现。
 
     两个入口必须产生同一组副作用，否则同一次取消会因入口不同只覆盖一部分节点
     或一半职责（典型漂移：句柄入口广播 P2P、按 id 的入口只置本地 cancel_flag，
@@ -470,16 +452,19 @@ def _request_cancel(
     排队期占位终态。
 
     取消是**请求**而非结论——任务可能抢在协作检查点之前跑完。本函数不发布任何
-    事件：``TaskLifecycle(kind="cancelled")`` 由 :meth:`_finalize_cancelled` 在
-    句柄真正进入取消终态时发布一次，保证事件与句柄终态同源。
+    事件：``TaskLifecycle(kind="cancelled")`` 由 :meth:`_prepare_cancelled` 的
+    结算闭包在句柄真正进入取消终态时发布一次，保证事件与句柄终态同源。
 
     Args:
         runtime: 提交方所属的运行时（``Runtime`` 的本地任务部分）；
             ``None`` 表示句柄脱离运行时（手工构造或 shutdown 之后），此时
-            只能执行本地协作取消。
+            只能执行本地协作取消，步骤 2-5 全部跳过。
         handle: 目标任务的句柄。
         propagate: 级联取消同一 ``workflow_id`` 下的其他本地任务。
         force_after: 取消后若未在给定秒数内协作退出，强制调用清理钩子。
+            ``runtime=None`` 时 Cancel 帧通道不存在，宽限由协作上下文的
+            force_after 定时器独自承载（步骤 1）；有 Runtime 时宽限随
+            Cancel 帧下发（步骤 3），上下文定时器只覆盖本地协作检查点。
 
     Returns:
         ``True``：请求已提交（已取消的任务幂等返回 ``True``）。
@@ -493,10 +478,12 @@ def _request_cancel(
 
     task_id = handle.task_id
     workflow_id = handle.workflow_id
-    # 1. 协作式取消：任务在下一个检查点看到取消信号并自行退出。
-    #    force_after 不在这里生效：清理钩子注册在执行进程的 TaskContext 上，
-    #    父进程的定时器只会调用父进程的空回调。宽限随 Cancel 帧下发（步骤 3）。
-    handle._cancel_context()
+    # 先校验并换算，再触碰任何状态：非法 force_after 不得留下预取消标记或定时器。
+    force_after_ms = _force_after_ms(force_after)
+    # 1. 协作式取消：任务在下一个检查点看到取消信号并自行退出。force_after
+    #    在此直传：runtime=None 时这是唯一的宽限承载通道（无 Cancel 帧可
+    #    下发），静默丢弃会让调用方传入的宽限悄悄失效。
+    handle._cancel_context(force_after)
 
     if runtime is not None:
         # 2. 预取消标记：dispatch handler 启动时检查，取消尚未被 Worker 取走的任务。
@@ -505,9 +492,6 @@ def _request_cancel(
         if core is not None:
             # 3. 本地 cancel_flag：运行中的任务在下一个检查点退出。失败不阻断
             #    其余步骤（尽力而为语义），但不可静默。
-            force_after_ms = (
-                max(0, int(force_after * 1000)) if force_after is not None else 0
-            )
             try:
                 core.cancel_task(task_id, force_after_ms)
             except Exception:
@@ -532,7 +516,7 @@ def _request_cancel(
             runtime._clear_task_cancelled(task_id)
         return False
     # 6. 排队期占位终态：让提交方不必等到 Worker 回应就能拿到结论。真实结局
-    #    到达时 AsyncResult._finish 会覆盖它，反向不成立。
+    #    到达时 Future._finish 会覆盖它，反向不成立。
     if final_state == "pending":
         handle._set_cancelled()
     return True
@@ -550,10 +534,11 @@ class _RuntimeTaskMixin(_RuntimeBase):
     ) -> None:
         """事件批处理器渲染回调：把本 Runtime 绑定到当前线程后直接 emit。
 
-        由 ``_EventBatcher`` 的后台 flush 线程调用（该线程无线程局部 Runtime）。
+        由 ``_EventTaskGrouper`` 的后台 flush 线程调用（该线程无线程局部 Runtime）。
 
         Args:
-            kind: ``TaskLifecycle`` 事件类型（started/completed/failed）。
+            kind: ``TaskLifecycle`` 事件类型（started / completed / failed /
+                cancelled / retried）。
             task_id: 事件源任务 id。
             workflow_id: 事件源工作流 id。
             event_kwargs: 事件附加字段（attempt/error 等）。
@@ -567,24 +552,25 @@ class _RuntimeTaskMixin(_RuntimeBase):
         无任何 ``TaskLifecycle`` 消费者时自动静默：该 capability 是纯可观测事件，
         唯一消费面为 Python handler，任务执行仍由 worker 结果回调（``_on_task_result``）
         驱动，跳过 emit 不影响执行语义。零消费者由 ``_task_lifecycle_consumers`` 判定。
-        已启用批处理（start() 后）时把事件累积到 ``_event_batcher`` 批量派发；
-        未启用（未 start / 防御性路径）时退化为带运行时上下文的同步 emit。
+        已启用批处理（首个事件到达时惰性创建）时把事件累积到
+        ``_event_grouper`` 批量派发；未启用（无消费者 / 未 start / 防御性路径）
+        时退化为带运行时上下文的同步 emit。
         """
         if not self._task_lifecycle_consumers():
             return
-        batcher = self._event_batcher
+        batcher = self._event_grouper
         if batcher is None:
             # 未启动/停止中不走后台批处理：此时创建线程会留下无人关闭的
-            # 空转线程，改为同步 emit。启动标记与线程创建必须在同一把锁内
+            # 空转线程，因此同步 emit。启动标记与线程创建必须在同一把锁内
             # 判定，否则 stop() 刚翻转为 False 时并发回调仍可能新建 batcher，
             # 该线程之后无人 close/flush。
             with self._lock:
                 if self._started:
-                    if self._event_batcher is None:
-                        self._event_batcher = _EventBatcher(
+                    if self._event_grouper is None:
+                        self._event_grouper = _EventTaskGrouper(
                             render=self._publish_task_event
                         )
-                    batcher = self._event_batcher
+                    batcher = self._event_grouper
             if batcher is None:
                 self._publish_task_event(kind, task_id, workflow_id, kwargs)
                 return
@@ -610,367 +596,191 @@ class _RuntimeTaskMixin(_RuntimeBase):
         with self._lock:
             return bool(self._layers.get(TASK_LIFECYCLE))
 
-    def _report_task_result_to_orchestrator(
-        self,
-        handle: Any,
-        state: str,
-        *,
-        result: bytes | None = None,
-        error: str | None = None,
-    ) -> str:
-        """把编排任务终态上报 orchestrator，返回裁决字符串。
+    def _on_task_results(self, completions: list[Any]) -> None:
+        """批量任务结果回调：Rust 结果泵按分片批量触发。
 
-        - ``"retry"``：orchestrator 已排定重试（按 ``delay_ms`` 延迟入队），
-          句柄保持等待。
-        - ``"final"``：终局失败，句柄应结算为失败。
-        - ``"ignored"``：迟到重复失败被忽略（重试在途），真实终态会经后续
-          结果帧到达，句柄应保持等待。
-        - ``"superseded"``：本代已被放弃（attempt fencing 拒绝），新代结果
-          仍在途，句柄应保持等待。
-        - ``"none"``：无裁决动作（完成/取消入账、淘汰守卫）。
-          后续不会再有任何结果帧，句柄应结算。
-        - ``"unavailable"``：编排不可用（非编排任务或上报失败），调用方按
-          既有语义终结句柄。
+        每条 ``completion`` 是 ``_TaskCompletion``，含 task_id / state /
+        result / error / attempt。Started 逐条处理；需要编排裁决的终态（有本地
+        句柄的与无句柄的接管/重派发结果）统一收集后**一次**上报整批
+        （``report_task_results_batch``），拿到等长裁决后按原顺序结算句柄。
+        同一任务在一批内只保留首条句柄终态，其余按无句柄回灌——与逐条处理时
+        「首条结算后句柄已移除」一致。
 
-        非编排任务（``workflow_id`` 为空）直接返回 ``"unavailable"``——任务队列
-        语义下 orchestrator 不持有该任务。
-
-        上报失败（workflow 已终态/被淘汰、actor 不可用）**不向上抛**：句柄侧仍有
-        既有事件路径兜底，编排信息缺失不应让提交方永久悬挂。此时返回
-        ``"unavailable"``，调用方按 ``"none"``（无裁决动作）处理，终结句柄。
+        事件与句柄终态同源：完成/失败/取消事件始终在句柄写入终态之后发布。
         """
-        workflow_id = getattr(handle, "workflow_id", "") or ""
-        if not workflow_id:
-            return "unavailable"
-        try:
-            verdict = self._report_task_result(
-                workflow_id,
-                handle.task_id,
-                state,
-                attempt=handle._attempt,
-                result=result,
-                error=error,
-            )
-        except Exception:
-            _logger.warning(
-                "task %s: failed to report %s to orchestrator (workflow %s); "
-                "finalizing handle without orchestration verdict",
-                handle.task_id,
-                state,
-                workflow_id,
-                exc_info=True,
-            )
-            return "unavailable"
-        return str(verdict.get("verdict", "none"))
+        # 条目按到达顺序排列：report 为上报载荷，plan 为需要结算的本地句柄
+        # （无句柄的接管结果 plan 为 None）。
+        entries: list[tuple[dict[str, Any] | None, _TerminalPlan | None]] = []
+        seen: set[str] = set()
+        # 本批成员的提交终态先收集、结束后一次上报，避免每个成员跨一次
+        # PyO3 边界。
+        submission_records: list[tuple[str, str]] = []
+        for completion in completions:
+            task_id = completion.task_id
+            with self._lock:
+                handle = self._tasks.get(task_id)
+            if handle is None or task_id in seen:
+                if task_id in seen:
+                    # 同批重复终态：首条已上报/结算，后续帧是取消双路径或
+                    # 回灌重投的重复，丢弃即可（跨批重复走下面的无句柄回灌）。
+                    continue
+                # 无本地句柄 ≠ 与本地无关：接管/重派发场景下工作流归本节点
+                # 编排，任务却由别的节点以「无提交句柄」的方式执行。结果仍
+                # 必须回灌 orchestrator，否则接管方的工作流永远停在 Running。
+                report = self._orphan_report(completion)
+                if report is not None:
+                    # 同一批内同一任务的重复无句柄终态只上报一次；与有句柄
+                    # 路径共用同一去重集合，避免 orchestrator 收到重复裁决。
+                    seen.add(task_id)
+                    entries.append((report, None))
+                continue
+            # 派发代数随每条事件带回：上报时原样交回，编排器据此丢弃被放弃
+            # 那次执行的迟到结果。
+            handle._attempt = getattr(completion, "attempt", 0)
+            if completion.state == TASK_STATE_RUNNING:
+                self._apply_task_started(handle)
+                continue
+            seen.add(task_id)
+            plan = self._prepare_terminal(handle, completion)
+            if plan is None:
+                # 取消不成立（真实结局已到）：回收已终态句柄，避免其永久留在
+                # 注册表。一次性取消标记被另一路径占用时句柄仍在途，留给占用方结算。
+                if handle.state in ("completed", "failed"):
+                    if handle._submission_id is not None:
+                        submission_records.append((task_id, handle.state))
+                    self._unregister_task(task_id)
+                continue
+            entries.append((plan.report, plan))
+        reports = [report for report, _ in entries if report is not None]
+        verdicts = self._report_task_results_batch(reports)
+        index = 0
+        for report, plan in entries:
+            if report is not None:
+                verdict = verdicts[index] if index < len(verdicts) else "unavailable"
+                index += 1
+            else:
+                verdict = "unavailable"
+            if plan is None:
+                # 无句柄结果只回灌 orchestrator，裁决不作用于本地句柄。
+                continue
+            keep = plan.finalize(verdict)
+            self._after_terminal(plan, keep, submission_records)
+        if submission_records:
+            self._record_submission_terminals(submission_records)
 
     def _on_task_result(self, completion: Any) -> None:
-        """任务结果回调：由 Rust 结果通道泵触发，解析对应的 ``AsyncResult``。
+        """单条任务结果入口（flow 重放与测试使用）。
 
-        ``completion`` 是 ``_TaskCompletion``，含 task_id / state / result / error。
-        ``result`` 是 dispatch handler 返回的字节，编码为
-        ``[1B 成功标志][cloudpickle(payload_obj)]``——payload_obj 是
-        未序列化的 result 或 exc 对象（消除双层 dumps 优化）。
-
-        各终态分派到私有方法解析：payload 对 Rust 不透明，本回调是唯一能区分
-        「任务成功」与「任务业务失败」的一侧。终态解析后上报 orchestrator；上报
-        返回重试裁决时句柄保持等待（不发终态事件、不移出注册表），重试结果到达
-        时经同一回调解析——与 worker 层重试的句柄语义一致。
-
-        终态事件由 :meth:`_finalize_cancelled` / :meth:`_finalize_failed` 与
-        成功路径在**写入句柄终态之后**发布，本回调只用 ``handle.state`` 做 batch
-        计账与注册表回收。事件永远与句柄终态同源：不按"到达顺序"发，也不在
-        请求期发。
+        结算语义只维护在批量路径 :meth:`_on_task_results`；本方法只是长度为 1
+        的批量调用，避免单条与批量两套上报/结算逻辑各自漂移。
         """
-        task_id = completion.task_id
-        with self._lock:
-            handle = self._tasks.get(task_id)
-        if handle is None:
-            # 无本地句柄 ≠ 与本地无关：接管/重派发场景下工作流归本节点编排，
-            # 任务却是由别的节点（或本节点）以「无提交句柄」的方式执行的。
-            # 结果仍必须回灌 orchestrator，否则接管方的工作流永远停在 Running
-            # （任务早已跑完，却等不到封口）。
-            self._report_result_without_handle(completion)
-            return
-        # 派发代数随每条事件带回：上报时原样交回，编排器据此丢弃被放弃那次
-        # 执行的迟到结果。
-        handle._attempt = getattr(completion, "attempt", 0)
+        self._on_task_results([completion])
+
+    def _apply_task_started(self, handle: Any) -> None:
+        """把句柄置为 running 并发布 started（非终态，不移出注册表）。"""
+        handle._set_running()
+        # 乱序帧（终态先于 RUNNING 到达，如重放命中与真实帧并发）不补发
+        # started：completed 之后的 started 是订阅者无法消化的事件噪声，
+        # 与「事件与句柄终态同源」纪律一致。
+        if handle.state in ("pending", "running"):
+            self._emit_lifecycle(handle, "started")
+
+    def _prepare_terminal(self, handle: Any, completion: Any) -> _TerminalPlan | None:
+        """按终态类型构造结算计划；无动作（重复取消等）时返回 ``None``。"""
         state = completion.state
-        if state == TASK_STATE_RUNNING:
-            # Worker 已开始执行任务，更新为 running（非终态，不从注册表移除）。
-            handle._set_running()
-            # 乱序帧（终态先于 RUNNING 到达，如重放命中与真实帧并发）不补发
-            # started：completed 之后的 started 是订阅者无法消化的事件噪声，
-            # 与「事件与句柄终态同源」纪律一致。
-            if handle.state in ("pending", "running"):
-                self._emit_lifecycle(handle, "started")
-            return
-        batch_state: str | None = None
+        task_id = completion.task_id
         if state == TASK_STATE_COMPLETED:
-            keep = self._on_task_state_completed(handle, task_id, completion.result or b"")
-            # 业务失败在 Rust 侧同样以 COMPLETED 到达；解析 payload 后句柄
-            # 状态才是权威终态（重试裁决时 keep=True，不结算 batch）。
-            if not keep:
-                batch_state = handle.state
-        elif state == TASK_STATE_FAILED:
-            # error 字段是 Rust 端生成的字符串，经 reconstruct_error 重建异常
-            # 子类，保留错误类型（如 timeout → ActantTimeoutError）。
-            keep = self._on_task_state_failed(handle, task_id, completion.error or "unknown error")
-            batch_state = handle.state
-        elif state == TASK_STATE_CANCELLED:
-            # 取消同为编排终态：上报后 orchestrator 才能收尾该节点。
-            # superseded 取消属于旧代结果，句柄必须保持等待新代结果。
-            keep = self._finalize_cancelled(handle, task_id)
-            batch_state = None if keep else handle.state
-        else:
-            return
-        if not keep:
-            if batch_state is not None:
-                self._record_batch_terminal(task_id, batch_state)
-            # 终态后从注册表移除（本地孤儿回收）；编排裁决为重试时保持等待。
-            self._unregister_task(task_id)
-
-    def _report_result_without_handle(self, completion: Any) -> None:
-        """无本地句柄时把终态原样回灌 orchestrator。
-
-        只在接管/重派发这类「工作流归本节点编排、任务无提交句柄」的场景下
-        发生：截获结果的是执行者本人，句柄却留在提交方（可能已死亡）。
-        Rust 侧结果帧正文对编排器不透明（业务失败也编码成 COMPLETED），
-        因此成败必须在这里解码后显式上报。
-
-        上报失败只记 warning：本回调运行在事件派发线程上，抛异常会中断后续
-        结果处理，而句柄语义下也不存在「向谁传播」的问题。
-        """
-        workflow_id = getattr(completion, "workflow_id", "") or ""
-        task_id = completion.task_id
-        state = completion.state
-        if not workflow_id or state == TASK_STATE_RUNNING:
-            return
-
-        try:
-            if state == TASK_STATE_COMPLETED:
-                raw = completion.result or b""
-                # 控制面只承载引用（同 `_on_task_state_completed`）：大成功结果
-                # 先落 blob，上报引用帧，避免 actor 消息解码上限拒绝结果。
-                # 失败/取消帧不含待上报的结果正文，不在此引用化。
-                control_frame = raw
-                if (
-                    raw[:1] == RESULT_FLAG_SUCCESS
-                    and len(raw) > REF_INLINE_THRESHOLD
-                ):
-                    from actant._internal.tasks.ref import _value_store
-
-                    try:
-                        control_frame = _make_result_ref(_value_store(raw, runtime=self))
-                    except Exception:
-                        _logger.warning(
-                            "task %s: result (%d bytes) failed to store as blob ref; "
-                            "reporting inline result",
-                            task_id,
-                            len(raw),
-                            exc_info=True,
-                        )
-                kind, _value, error_text = _classify_result_frame(task_id, control_frame)
-                attempt = getattr(completion, "attempt", 0)
-                if kind == "completed":
-                    self._report_task_result(
-                        workflow_id, task_id, "Completed", attempt=attempt, result=control_frame
-                    )
-                elif kind == "cancelled":
-                    self._report_task_result(
-                        workflow_id, task_id, "Cancelled", attempt=attempt
-                    )
-                else:
-                    self._report_task_result(
-                        workflow_id, task_id, "Failed", attempt=attempt, error=error_text
-                    )
-            elif state == TASK_STATE_CANCELLED:
-                self._report_task_result(
-                    workflow_id,
-                    task_id,
-                    "Cancelled",
-                    attempt=getattr(completion, "attempt", 0),
-                )
-            else:
-                self._report_task_result(
-                    workflow_id,
-                    task_id,
-                    "Failed",
-                    attempt=getattr(completion, "attempt", 0),
-                    error=completion.error or "task failed (no detail reported)",
-                )
-        except Exception:
-            _logger.warning(
-                "task %s: failed to report %s for orphaned handle (workflow %s)",
-                task_id,
-                state,
-                workflow_id,
-                exc_info=True,
+            return self._prepare_completed(handle, task_id, completion.result or b"")
+        if state == TASK_STATE_FAILED:
+            # 任务业务失败由内核按帧类型直接定终态（不再伪装成 COMPLETED 到达）。
+            # payload 携带原异常帧；内核自身失败（超时/失联/panic）没有载荷，
+            # 只有 error 文本，经 reconstruct_error 重建异常子类。
+            error_text = completion.error or "unknown error"
+            payload = getattr(completion, "payload", None)
+            exc = (
+                decode_error_payload(task_id, payload)
+                if payload
+                else reconstruct_error(error_text)
             )
+            return self._prepare_failed(handle, task_id, exc, error_text)
+        if state == TASK_STATE_CANCELLED:
+            return self._prepare_cancelled(handle, task_id)
+        return None
 
-    def _on_task_state_completed(self, handle: Any, task_id: str, raw: bytes) -> bool:
-        """解析 COMPLETED 结果帧，返回「编排是否裁决重试（句柄保持等待）」。
-
-        进程池后端任务在 worker 内以 silent=True 抑制 TaskLifecycle 事件；
-        started/completed/failed 事件改由父进程侧依据 completion 状态发布，
-        保持进程隔离前后可观测性契约一致。
-        """
-        kind, payload_obj, error_text = _classify_result_frame(task_id, raw)
+    def _prepare_completed(
+        self, handle: Any, task_id: str, raw: bytes
+    ) -> _TerminalPlan | None:
+        """解析 COMPLETED 结果帧，构造上报载荷与终态结算闭包。"""
+        kind, payload_obj, error_text = classify_result_frame(task_id, raw)
         if kind == "cancelled":
             # 取消经 COMPLETED 帧（携带 TaskCancelledError）到达时同样可能被判
             # superseded：必须把 keep 透传给调用方，否则旧代取消会注销句柄、
             # 让等待新代结果的提交方永久悬挂。
-            return self._finalize_cancelled(handle, task_id)
+            return self._prepare_cancelled(handle, task_id)
         if kind == "failed":
             # 解码失败同样在这里落终态——否则编排节点会永久停留在 Running，
             # 工作流无法封口收尾。
-            return self._finalize_failed(handle, task_id, payload_obj, error_text)
-        # 控制面只承载引用：大成功结果先落 blob，结果位放引用帧。actor 消息
-        # 解码上限（4 MiB）与 wire 帧上限都不应被结果正文触发——超限会让
-        # 编排器拒绝结果、工作流永久停留在 Running。引用帧（远端执行节点由
-        # Rust 结算路径产生）直接沿用，不重复落 blob。
-        ref_bytes: bytes | None = None
-        control_frame = raw
-        if _is_result_ref(raw):
-            ref_bytes = raw[1:]
-        elif len(raw) > REF_INLINE_THRESHOLD and raw[:1] == RESULT_FLAG_SUCCESS:
-            # ref 模块模块级依赖本模块（get_current_runtime），无法上提；且仅
-            # 大结果路径需要——小结果热路径零延迟导入开销。
-            from actant._internal.tasks.ref import _value_store
-
-            try:
-                ref_bytes = _value_store(raw, runtime=self)
-                control_frame = _make_result_ref(ref_bytes)
-            except Exception:
-                # 降级原因经 exc_info 日志承载，不静默。落 blob 失败时仍上报
-                # 原始帧：小结果不受影响，大结果会被 actor 解码上限拒绝。
-                _logger.warning(
-                    "task %s: result (%d bytes) failed to store as blob ref; "
-                    "reporting inline result",
-                    task_id,
-                    len(raw),
-                    exc_info=True,
-                )
-        # 编排任务的完成必须回灌 orchestrator（DAG 状态机由 orchestrator 推进，
-        # seal 前全部任务终态才允许工作流终态判定）；非编排任务（workflow_id 空）
-        # 为 no-op。
-        verdict = self._report_task_result_to_orchestrator(
-            handle, "Completed", result=control_frame
-        )
-        if verdict == "superseded":
-            # 本代结果属于已被放弃的执行：新代结果仍在途，不能用陈旧结果
-            # 结算句柄。保持注册，等新代结果经同一回调到达。
-            _logger.info(
-                "task %s: completion superseded by a newer attempt; handle stays pending",
-                task_id,
-            )
-            return True
-        # 成功帧的载荷此时才解码：大结果走 Ref（不物化），小结果需要对象。
+            return self._prepare_failed(handle, task_id, payload_obj, error_text)
+        # 控制面只承载引用：大成功结果先落 blob，结果位放引用帧（引用化、
+        # 降级与告警口径见 ``_offload_result_frame``）。
+        control_frame, ref_bytes = _offload_result_frame(task_id, raw, self)
+        # 成功帧的载荷先解码再上报：解码失败必须让编排器看到 Failed。反序
+        # （先报 Completed、再解码失败）会在同一 attempt 上产生两条互相矛盾的
+        # 裁决——终态守卫丢弃后一条，工作流按 Completed 推进后继，而提交方句柄
+        # 却以失败结算，DAG 视图与句柄分叉。大结果走 Ref 不物化，无需解码。
         inline_value: Any = None
         if ref_bytes is None:
             try:
-                inline_value = _decode_result_value(raw)
+                inline_value = decode_result_value(raw)
             except Exception as exc:
                 msg = f"undecodable result for task {task_id!r}: {exc}"
-                return self._finalize_failed(handle, task_id, msg, msg)
-        if not handle.workflow_id:
-            # 独立任务才落终态记录；编排节点结果已在 orchestrator exec 表，
-            # 重复写 Store 只会放大体积。先写记录再唤醒等待者，使
-            # ``result()`` 返回后 ``get_task_result`` 立即可读。
-            self._persist_task_result(task_id, raw, ref_bytes)
-        if ref_bytes is not None:
-            written = handle._set_result_ref(ref_bytes)
-        else:
-            # 内联对象路径：直接存对象避免二次序列化；任务返回 bytes
-            # （如 echo(b"x")）也按对象存储，不会被误当作序列化结果。
-            written = handle._set_result(inline_value)
-        # 以 _finish 的真实写入为唯一 emit 条件：并发双路径（真实结果帧与
-        # 重放命中重建）只有一个能写入终态，事件与写入一一对应，杜绝
-        # completed 双发。占位终态（排队期预取消）被真实结局覆盖时
-        # _finish 返回 True（supersedes-cancel 例外），此处照常发布。
-        if written:
-            self._emit_lifecycle(handle, "completed")
-        return False
+                return self._prepare_failed(handle, task_id, msg, msg)
+        report = self._terminal_report(
+            handle, task_id, TASK_STATE_COMPLETED, result=control_frame
+        )
 
-    def _on_task_state_failed(self, handle: Any, task_id: str, error_text: str) -> bool:
-        """处理 Rust 侧 FAILED（超时/崩溃耗尽/panic）终态。
-
-        error 是 Rust 端字符串，经 ``reconstruct_error`` 解析 kind 前缀
-        （``[actant:KIND] message``）重建对应 Python 异常子类。
-        """
-        return self._finalize_failed(handle, task_id, reconstruct_error(error_text), error_text)
-
-    def _finalize_cancelled(self, handle: Any, task_id: str) -> bool:
-        """取消终态统一出口：回灌 orchestrator、落记录、结算句柄并发布事件。
-
-        取消有两条到达路径：Rust 侧 ``CANCELLED`` 结果帧，或 ``COMPLETED`` 帧里
-        携带 ``TaskCancelledError``（预取消标记使 dispatch handler 立即返回）。
-        两者对编排器、Store、句柄、事件的效果完全相同，必须走同一出口——否则
-        事件只在其中一条路径上出现，订阅者看到的取消流取决于取消时机。
-
-        事件与句柄终态同源：句柄可能已被 ``cancel_task`` 预置为 ``cancelled``
-        （排队期占位终态，此时 ``_set_cancelled`` 是 no-op），但这仍是该任务
-        唯一一次取消事件，必须发布。反之若真实结局（成功/失败）已先到达，
-        取消就不成立——不覆盖句柄，也不再向编排器重复上报相反结论。
-
-        Returns:
-            ``True`` 表示编排器判定本次取消属于已放弃的旧代（superseded），
-            新代结果仍在途，调用方**不得**注销句柄；``False`` 表示句柄已结算
-            或本次取消不成立，可以走正常终态回收。
-        """
-        if handle.state in ("completed", "failed"):
-            _logger.info(
-                "task %s: cancel terminal arrived after %s; keeping real outcome",
-                task_id,
-                handle.state,
-            )
+        def finalize(verdict: str) -> bool:
+            if verdict == "superseded":
+                # 本代结果属于已被放弃的执行：新代结果仍在途，不能用陈旧结果
+                # 结算句柄。保持注册，等新代结果经同一回调到达。
+                _logger.info(
+                    "task %s: completion superseded by a newer attempt; "
+                    "handle stays pending",
+                    task_id,
+                )
+                return True
+            if not handle.workflow_id:
+                # 独立任务才落终态记录；编排节点结果已在 orchestrator exec 表，
+                # 重复写 Store 只会放大体积。先写记录再唤醒等待者，使
+                # ``result()`` 返回后 ``get_task_result`` 立即可读。
+                self._persist_task_result(task_id, raw, ref_bytes)
+            if ref_bytes is not None:
+                written = handle._set_result_ref(ref_bytes)
+            else:
+                # 内联对象路径：直接存对象避免二次序列化；任务返回 bytes
+                # （如 echo(b"x")）也按对象存储，不会被误当作序列化结果。
+                written = handle._set_result(inline_value)
+            # 以 _finish 的真实写入为唯一 emit 条件：并发双路径（真实结果帧与
+            # 重放命中重建）只有一个能写入终态，事件与写入一一对应，杜绝
+            # completed 双发。占位终态（排队期预取消）被真实结局覆盖时
+            # _finish 返回 True（supersedes-cancel 例外），此处照常发布。
+            if written:
+                self._emit_lifecycle(handle, "completed")
             return False
-        # 一次性标记：两条取消路径并发到达时只有第一条做结算与发布。
-        # 标记由 ``AsyncResult`` 在自身锁内原子抢占。
-        if not handle._try_begin_cancel_event():
-            return False
-        verdict = self._report_task_result_to_orchestrator(handle, "Cancelled")
-        if verdict == "superseded":
-            # 陈旧取消同样不得结算句柄；撤销发布标记，让新代的真实取消
-            # 仍能走完这条路径。
-            handle._reset_cancel_event()
-            _logger.info(
-                "task %s: cancellation superseded by a newer attempt; handle stays pending",
-                task_id,
-            )
-            return True
-        if not handle.workflow_id:
-            self._persist_task_failure(task_id, "Cancelled", "cancelled")
-        handle._set_cancelled()
-        if handle.state in ("completed", "failed"):
-            # 上报窗口内另一结果帧抢占了句柄：_set_cancelled 是 no-op，此时
-            # 再发 cancelled 会让事件流与句柄终态互相矛盾。
-            _logger.info(
-                "task %s: real outcome %s won during cancel; skipping cancel event",
-                task_id,
-                handle.state,
-            )
-            return False
-        self._emit_lifecycle(handle, "cancelled")
-        return False
 
-    def _finalize_failed(
+        return _TerminalPlan(handle, task_id, TASK_STATE_COMPLETED, report, finalize)
+
+    def _prepare_failed(
         self,
         handle: Any,
         task_id: str,
         error_payload: Any,
         error_text: str,
-    ) -> bool:
-        """失败终态统一出口：先经 orchestrator 裁决，返回「是否保持句柄等待」。
+    ) -> _TerminalPlan:
+        """构造失败终态的上报载荷与结算闭包。"""
+        report = self._terminal_report(handle, task_id, TASK_STATE_FAILED, error=error_text)
 
-        编排任务的裁决为 ``"retry"``（重试已排定）、``"ignored"``（迟到重复
-        失败被忽略、重试在途）或 ``"superseded"``（本代已被放弃、新代结果
-        在途）时句柄保持 pending、不发失败事件、不移出注册表——真实终态
-        到达时经同一回调解析，与 worker 层重试语义一致（重试耗尽前提交方
-        见不到失败）。``"final"`` / ``"none"``（不会再有结果帧）/
-        ``"unavailable"``（上报失败/编排不可用）照常终结句柄——等待不会有任何
-        后续，提交方不应永久悬挂。"""
-        if getattr(handle, "workflow_id", ""):
-            verdict = self._report_task_result_to_orchestrator(handle, "Failed", error=error_text)
+        def finalize(verdict: str) -> bool:
             if verdict in ("retry", "ignored", "superseded"):
                 _logger.info(
                     "task %s: orchestrator verdict %r; handle stays pending",
@@ -996,65 +806,235 @@ class _RuntimeTaskMixin(_RuntimeBase):
                     "task %s: orchestrator finalized failure; handle settles as failed",
                     task_id,
                 )
-        # _set_error 接受 BaseException（含 reconstruct 后的异常对象），内部
-        # dumps 存入 _error_payload。先落记录再唤醒等待者（同成功路径）。
-        if not handle.workflow_id:
-            # 失败文本按跨语言编码原样保存；异常对象可序列化时一并保存，
-            # 使 get_task_result 重抛与同进程 result() 相同的异常类型。
-            self._persist_task_failure(task_id, "Failed", error_text, exc=error_payload)
-        written = handle._set_error(error_payload)
-        if written:
-            self._emit_lifecycle(handle, "failed", error=error_text)
-        return False
+            # _set_error 接受 BaseException（含 reconstruct 后的异常对象），内部
+            # dumps 存入 _error_payload。先落记录再唤醒等待者（同成功路径）。
+            if not handle.workflow_id:
+                # 失败文本按跨语言编码原样保存；异常对象可序列化时一并保存，
+                # 使 get_task_result 重抛与同进程 result() 相同的异常类型。
+                self._persist_task_failure(
+                    task_id, TASK_STATE_FAILED, error_text, exc=error_payload
+                )
+            written = handle._set_error(error_payload)
+            if written:
+                self._emit_lifecycle(handle, "failed", error=error_text)
+            return False
 
-    def _register_task(self, task_id: str, handle: AsyncResult) -> None:
-        """注册一个已提交任务的句柄（由 ``Task.submit`` 调用）。"""
-        with self._lock:
-            self._tasks[task_id] = handle
+        return _TerminalPlan(handle, task_id, TASK_STATE_FAILED, report, finalize)
 
-    def _report_task_result(
+    def _prepare_cancelled(self, handle: Any, task_id: str) -> _TerminalPlan | None:
+        """构造取消终态的上报载荷与结算闭包；不成立的取消返回 ``None``。"""
+        if handle.state in ("completed", "failed"):
+            _logger.info(
+                "task %s: cancel terminal arrived after %s; keeping real outcome",
+                task_id,
+                handle.state,
+            )
+            return None
+        # 一次性标记：两条取消路径并发到达时只有第一条做结算与发布。
+        # 标记由 ``Future`` 在自身锁内原子抢占。
+        if not handle._try_begin_cancel_event():
+            return None
+        report = self._terminal_report(handle, task_id, TASK_STATE_CANCELLED)
+
+        def finalize(verdict: str) -> bool:
+            if verdict == "superseded":
+                # 陈旧取消同样不得结算句柄；撤销发布标记，让新代的真实取消
+                # 仍能走完这条路径。
+                handle._reset_cancel_event()
+                _logger.info(
+                    "task %s: cancellation superseded by a newer attempt; "
+                    "handle stays pending",
+                    task_id,
+                )
+                return True
+            if not handle.workflow_id:
+                self._persist_task_failure(
+                    task_id, TASK_STATE_CANCELLED, "cancelled"
+                )
+            handle._set_cancelled()
+            if handle.state in ("completed", "failed"):
+                # 上报窗口内另一结果帧抢占了句柄：_set_cancelled 是 no-op，此时
+                # 再发 cancelled 会让事件流与句柄终态互相矛盾。
+                _logger.info(
+                    "task %s: real outcome %s won during cancel; skipping cancel event",
+                    task_id,
+                    handle.state,
+                )
+                return False
+            self._emit_lifecycle(handle, "cancelled")
+            return False
+
+        return _TerminalPlan(handle, task_id, TASK_STATE_CANCELLED, report, finalize)
+
+    def _terminal_report(
         self,
-        workflow_id: str,
+        handle: Any,
         task_id: str,
         state: str,
         *,
+        result: bytes | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any] | None:
+        """构造批量上报条目；非编排任务（无 workflow_id）返回 ``None``。"""
+        workflow_id = getattr(handle, "workflow_id", "") or ""
+        if not workflow_id:
+            return None
+        return {
+            "workflow_id": workflow_id,
+            "task_id": task_id,
+            "state": state,
+            "attempt": getattr(handle, "_attempt", 0),
+            "result": result,
+            "error": error,
+        }
+
+    def _after_terminal(
+        self,
+        plan: _TerminalPlan,
+        keep: bool,
+        submission_records: list[tuple[str, str]],
+    ) -> None:
+        """终态结算后的批次记账与注册表回收；裁决为保持等待时跳过。
+
+        成员终态收集到 ``submission_records``，由调用方在整批结算后一次性
+        上报，减少逐成员 PyO3 穿越。
+        """
+        if keep:
+            return
+        if plan.handle._submission_id is not None:
+            submission_records.append((plan.task_id, plan.handle.state))
+        # 终态后从注册表移除（本地孤儿回收）；编排裁决为重试时保持等待。
+        self._unregister_task(plan.task_id)
+
+    def _report_task_results_batch(self, reports: list[dict[str, Any]]) -> list[str]:
+        """批量上报终态并按字节预算切块，返回与输入等长的裁决字符串。
+
+        上报失败（Runtime 未启动 / actor 不可达）时保留已成功切块的真实裁决，
+        仅把未上报部分标为 ``"unavailable"``——一个后续切块的失败不能把前面
+        已排定的重试误判为终局。调用方据此按无后续帧结算句柄，避免提交方
+        永久悬挂。
+        """
+        if not reports:
+            return []
+        verdicts: list[str] = []
+        try:
+            core = self._require_core()
+            chunk: list[dict[str, Any]] = []
+            chunk_bytes = 0
+            for report in reports:
+                size = len(report.get("result") or b"") + len(
+                    (report.get("error") or "").encode()
+                )
+                if chunk and chunk_bytes + size > _REPORT_BATCH_MAX_BYTES:
+                    verdicts.extend(
+                        str(entry.get("verdict", "none"))
+                        for entry in core.report_task_results_batch(chunk)
+                    )
+                    chunk = []
+                    chunk_bytes = 0
+                chunk.append(report)
+                chunk_bytes += size
+            if chunk:
+                verdicts.extend(
+                    str(entry.get("verdict", "none"))
+                    for entry in core.report_task_results_batch(chunk)
+                )
+        except Exception:
+            # 生产结果泵路径：Rust 已在传输层重试（``call_task_result_actor``），
+            # 此处失败意味着编排器持续不可达。句柄必须结算（否则提交方永久
+            # 悬挂）；工作流由租约到期 / 故障转移接管后重新派发在途任务。
+            _logger.error(
+                "task result batch report failed after transport retries; "
+                "%d result(s) will settle locally without an orchestration verdict "
+                "(workflow recovers via lease expiry / failover)",
+                len(reports),
+                exc_info=True,
+            )
+            return (verdicts + ["unavailable"] * len(reports))[: len(reports)]
+        if len(verdicts) != len(reports):
+            # 切块顺序与输入一致，已返回的裁决对应前 N 条；保留它们，只把
+            # 缺失的尾部标为 unavailable——整批覆盖会把已排定的重试误判为终局。
+            _logger.warning(
+                "orchestrator returned %d verdicts for %d results; "
+                "keeping known verdicts and treating the remainder as unavailable",
+                len(verdicts),
+                len(reports),
+            )
+            missing = len(reports) - len(verdicts)
+            if missing > 0:
+                verdicts.extend(["unavailable"] * missing)
+            else:
+                del verdicts[len(reports) :]
+        return verdicts
+
+    def _orphan_report(self, completion: Any) -> dict[str, Any] | None:
+        """把无本地句柄的终态转成上报条目；无需上报时返回 ``None``。
+
+        只在接管/重派发这类「工作流归本节点编排、任务无提交句柄」的场景下
+        发生：截获结果的是执行者本人，句柄却留在提交方（可能已死亡）。成败
+        由内核按帧类型判定，本方法只把终态转成编排器可消费的形态。
+        """
+        workflow_id = getattr(completion, "workflow_id", "") or ""
+        task_id = completion.task_id
+        state = completion.state
+        if not workflow_id or state == TASK_STATE_RUNNING:
+            return None
+        attempt = getattr(completion, "attempt", 0)
+        if state == TASK_STATE_COMPLETED:
+            raw = completion.result or b""
+            # 控制面只承载引用：大成功结果先落 blob，上报引用帧，避免
+            # actor 消息解码上限拒绝结果。失败/取消帧不含待上报的结果
+            # 正文，不在此引用化（助手内判定）。
+            control_frame, _ref_bytes = _offload_result_frame(task_id, raw, self)
+            kind, _value, error_text = classify_result_frame(task_id, control_frame)
+            if kind == "cancelled":
+                return self._orphan_entry(workflow_id, task_id, attempt, TASK_STATE_CANCELLED)
+            if kind == "failed":
+                return self._orphan_entry(
+                    workflow_id, task_id, attempt, TASK_STATE_FAILED, error=error_text
+                )
+            return self._orphan_entry(
+                workflow_id,
+                task_id,
+                attempt,
+                TASK_STATE_COMPLETED,
+                result=control_frame,
+            )
+        if state == TASK_STATE_CANCELLED:
+            return self._orphan_entry(workflow_id, task_id, attempt, TASK_STATE_CANCELLED)
+        if state == TASK_STATE_FAILED:
+            return self._orphan_entry(
+                workflow_id,
+                task_id,
+                attempt,
+                TASK_STATE_FAILED,
+                error=completion.error or "task failed (no detail reported)",
+            )
+        return None
+
+    @staticmethod
+    def _orphan_entry(
+        workflow_id: str,
+        task_id: str,
         attempt: int,
+        state: str,
+        *,
         result: bytes | None = None,
         error: str | None = None,
     ) -> dict[str, Any]:
-        """上报本地 flow 任务的终态结果给 Rust Orchestrator。
+        return {
+            "workflow_id": workflow_id,
+            "task_id": task_id,
+            "state": state,
+            "attempt": attempt,
+            "result": result,
+            "error": error,
+        }
 
-        worker 结果帧正文对 Rust 不透明（业务失败被 worker 编码进正文，dispatcher
-        对成功与失败都返回 ``Ok(Ok(body))``），成功/失败只能由本层解析。解析后经
-        此上报，由 orchestrator 统一推进 DAG 状态机并做重试裁决。
-
-        Args:
-            workflow_id: 工作流标识。空串表示非编排任务（独立 ``@task``），
-                Rust 侧直接返回无裁决。
-            task_id: 节点标识。
-            state: ``"Completed"`` / ``"Failed"`` / ``"Cancelled"``。
-            attempt: 结果所属派发代数（来自结果事件，不得自行构造）。编排器
-                据此丢弃被放弃那次执行的迟到结果。
-            result: ``Completed`` 时的结果字节。
-            error: ``Failed`` 时的错误信息。
-
-        Returns:
-            ``{"verdict": str, "delay_ms": int}``：``verdict`` 为
-            ``"retry"``（orchestrator 已按 ``delay_ms`` 延迟把重试任务入队调度器，
-            提交方句柄应继续等待）、``"final"``（终局失败）、``"ignored"``
-            （迟到重复失败被忽略，重试在途）、``"superseded"``（本代已被放弃，
-            新代结果在途）——后两者句柄应保持等待——或 ``"none"``（完成/取消
-            入账、淘汰守卫或编排未绑定，无裁决动作，不会再有结果帧）。
-
-        Raises:
-            InvalidStateError: Runtime 未启动。
-            ValueError: ``state`` 不是已知终态。
-        """
-        core = self._require_core()
-        return cast(
-            "dict[str, Any]",
-            core.report_task_result(workflow_id, task_id, state, attempt, result, error),
-        )
+    def _register_task(self, task_id: str, handle: Future) -> None:
+        """注册一个已提交任务的句柄（由 ``Task.submit`` 调用）。"""
+        with self._lock:
+            self._tasks[task_id] = handle
 
     def _unregister_task(self, task_id: str) -> bool:
         """从本地任务表中移除任务句柄（任务完成后孤儿回收）。
@@ -1095,15 +1075,58 @@ class _RuntimeTaskMixin(_RuntimeBase):
         with self._lock:
             return task_id in self._cancelled_tasks
 
-    def _list_tasks(self) -> list[str]:
-        """返回所有已提交（本地）任务的 task_id 列表。"""
+    def list_tasks(self) -> list[str]:
+        """返回本节点在途任务的 ``task_id`` 列表（提交顺序）。
+
+        只含**未终态**任务：任务到达终态（完成 / 失败 / 取消）后即从本地注册表
+        回收，因此列表中不出现已结束的任务。孤儿任务（结果无人接收）同样在
+        终态时移除。
+
+        Returns:
+            `task_id` 列表；无在途任务（或 Runtime 尚未启动）时为空列表。
+        """
         with self._lock:
             return list(self._tasks.keys())
 
-    def _get_task(self, task_id: str) -> AsyncResult | None:
-        """按 task_id 查询任务句柄（``AsyncResult``），不存在返回 ``None``。"""
+    def get_task(self, task_id: str) -> Future | None:
+        """按 ``task_id`` 取在途任务句柄（``Future``），不存在返回 ``None``。
+
+        用于从日志 / 监控里拿到 id 后回查状态：``handle.state`` 是非阻塞快照，
+        ``handle.result()`` 才阻塞。已终态的任务已被回收，返回 ``None``——
+        终态结果请用 :meth:`get_task_result`（持久化记录）。
+        """
         with self._lock:
             return self._tasks.get(task_id)
+
+    def get_task_result(self, task_id: str) -> Any:
+        """读取独立任务被持久化的终态结果（按 ``task_id`` 跨重启查询）。
+
+        独立任务（不经 workflow 提交）的终态记录写入 ``data_dir`` 的 Store：
+        成功任务保存结果帧（大结果只存 ``Ref``），失败/取消保存错误文本。
+        **大结果**经 ``ValueStore`` 拉取，与 ``Future.result()`` 语义一致。
+
+        Args:
+            task_id: 任务标识（``Future.task_id``）。
+
+        Returns:
+            任务返回值。
+
+        Raises:
+            InvalidStateError: Runtime 未启动。
+            NotFoundError: 没有该 ``task_id`` 的记录——未知任务，或它由
+                workflow 提交（节点结果请查 :meth:`get_workflow_state`）。
+            TaskCancelledError: 任务以取消终态结束。
+            ActantError: 任务以失败终态结束；重抛记录的异常（与
+                ``Future.result()`` 同类型），不可反序列化时按文本重建。
+        """
+        # 不把 core 绑定到局部变量：本方法可能抛异常，异常 traceback 会持有
+        # 当前帧的局部引用；局部 core 会延长 LMDB env 的生命周期直到 GC
+        # （同进程立即重开同一 data_dir 会撞上 "environment already open"）。
+        self._require_core()
+        store = self._terminal
+        if store is None:
+            raise InvalidStateError("Runtime not started")
+        return store.task_result(task_id)
 
     def cancel_task(self, task_id: str) -> bool:
         """尝试取消指定任务。
@@ -1111,59 +1134,53 @@ class _RuntimeTaskMixin(_RuntimeBase):
         取消是请求而非结论：任务可能抢在协作检查点之前跑完。返回 ``True``
         只表示请求已提交，句柄终态随后由真实结局决定（跑完即 ``completed``，
         ``result()`` 正常返回）。``TaskLifecycle(kind="cancelled")`` 由
-        :meth:`_finalize_cancelled` 在句柄真正进入取消终态时发布一次。
+        :meth:`_prepare_cancelled` 的结算闭包在句柄真正进入取消终态时发布一次。
 
-        与 ``AsyncResult.cancel()`` 走同一条实现（:func:`_request_cancel`），
+        与 ``Future.cancel()`` 走同一条实现（:func:`_request_cancel`），
         因此本入口对 flow 任务同样会广播 P2P 取消，而不只是置本地 cancel_flag。
 
         Returns:
             ``True`` 表示任务存在且取消请求已提交；``False`` 表示任务不存在或已完成。
         """
-        handle = self._get_task(task_id)
+        handle = self.get_task(task_id)
         if handle is None:
             return False
         return _request_cancel(self, handle)
 
-    def batch_progress(self, batch_id: str) -> BatchProgress | None:
-        """查询 batch/array job 进度；未注册返回 ``None``。
+    def submission_progress(self, submission_id: str) -> SubmissionProgress | None:
+        """查询一次提交的进度；未注册返回 ``None``。
 
-        进度由核心 `BatchTracker` 计数，但终态由 Python 结果泵在解析 payload
-        后经 ``_record_batch_terminal`` 上报（Rust 结果通道无法区分协议成功与
-        业务失败）：Completed / Failed / Cancelled 各计一档，
+        进度由核心 `SubmissionTracker` 计数，但终态由 Python 结果泵在解析
+        payload 后经 ``_record_submission_terminals`` 上报（Rust 结果通道无法
+        区分协议成功与业务失败）：Completed / Failed / Cancelled 各计一档，
         `pending` 为未结算项。
 
-        batch 进度是**进程内存态**，不会自动过期；批次结束后请调用
-        :meth:`remove_batch` 释放成员索引，避免长期运行进程无界增长。
+        提交进度是**进程内存态**：成员索引随各项终态结算逐项移除，提交计数
+        条目在终态后仍保留最后一次快照（供轮询方读到 ``finished``），终态提交
+        由核心保留最近 64 个、超限自动逐出最旧（已逐出的提交返回 ``None``），
+        条目本身只含提交 id 与四个计数。
         """
-        from actant.tasks import BatchProgress
+        from actant.tasks import SubmissionProgress
 
         if self._rust_core is None:
             return None
-        data = self._rust_core.batch_progress(batch_id)
-        return BatchProgress.from_dict(data) if data is not None else None
+        data = self._rust_core.submission_progress(submission_id)
+        return SubmissionProgress.from_dict(data) if data is not None else None
 
-    def remove_batch(self, batch_id: str) -> bool:
-        """移除 batch 注册与成员索引；返回该批次此前是否存在。"""
-        if self._rust_core is None:
-            return False
-        return bool(self._rust_core.remove_batch(batch_id))
+    def _record_submission_terminals(self, records: list[tuple[str, str]]) -> None:
+        """批量上报提交成员终态（整批一次 PyO3 穿越）。
 
-    def _record_batch_terminal(self, task_id: str, state: str) -> None:
-        """把解析后的任务终态计入 batch 进度（非 batch 成员时为空操作）。
-
-        由 ``_on_task_result`` 在唯一能区分业务成功/失败的 Python 侧调用；
-        观测失败不翻转任务语义，记录告警后继续。
+        只对 ``map`` 成员调用；观测失败不翻转任务语义，记录告警后继续。
         """
         core = self._rust_core
-        if core is None:
+        if core is None or not records:
             return
         try:
-            core.record_batch_terminal(task_id, state)
+            core.record_submission_terminals(records)
         except (RuntimeError, ValueError, TypeError) as e:
             _logger.warning(
-                "task %s: failed to record batch terminal state %r: %s",
-                task_id,
-                state,
+                "failed to record %d submission terminal state(s): %s",
+                len(records),
                 e,
                 exc_info=True,
             )
@@ -1172,6 +1189,11 @@ class _RuntimeTaskMixin(_RuntimeBase):
 class _RuntimeWorkflowMixin(_RuntimeBase):
     """Orchestrator 工作流的提交、查询与上下文值读写。"""
 
+    @property
+    def definition_provider(self) -> DefinitionProvider:
+        """本 Runtime 使用的 flow 定义查询面（默认进程级 ``FLOW_REGISTRY``）。"""
+        return cast("DefinitionProvider", self._definition_provider)
+
     def start_flow(
         self,
         name: str,
@@ -1179,6 +1201,7 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
         version: int | None = None,
         timeout_ms: int | None = None,
         failure_strategy: str | None = None,
+        provider: DefinitionProvider | None = None,
         **kwargs: Any,
     ) -> Any:
         """提交一个 ``@flow`` 工作流，**不在调用方执行函数体**。
@@ -1219,6 +1242,7 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
             version=version,
             timeout_ms=timeout_ms,
             failure_strategy=failure_strategy,
+            provider=self._definition_provider if provider is None else provider,
             **kwargs,
         )
 
@@ -1235,7 +1259,8 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
         主入口是模块级 :func:`actant.host_flows`；本方法是绑定当前 Runtime 的
         便捷形式，二者语义一致。
 
-        定义来自进程内 ``FLOW_REGISTRY``（由 ``@flow`` 导入登记），flow 名与
+        定义来自本 Runtime 的 ``definition_provider``（默认进程级
+        ``FLOW_REGISTRY``，由 ``@flow`` 导入登记），flow 名与
         入参来自 journal 的 ``Submitted.invocation``——因此提交进程与执行进程
         可以不同。缺失定义/参数的单个工作流会 warning 并跳过，不阻塞其余。
 
@@ -1243,7 +1268,9 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
             once: ``True`` 扫描一轮后返回；``False`` 持续轮询（host 服务形态），
                 直到 ``stop_check`` 返回 ``True``。
             stop_check: 每轮扫描后查询的停止判据；``None`` 表示持续运行。
-            timeout_ms: 重放体的工作流级 deadline（0 表示不设）。
+            timeout_ms: 重放体的工作流级 deadline（0 表示不设）；仅在需要
+                新建工作流外壳时生效——外壳已存在（重放恢复）时沿用既有
+                deadline。
             driver: 重放执行策略；``None`` 时使用唯一内建驱动 ``EventLoopDriver``。
 
         Returns:
@@ -1259,46 +1286,33 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
 
         return _host_flows(
             runtime=self, once=once, timeout_ms=timeout_ms, driver=driver,
-            stop_check=stop_check,
+            stop_check=stop_check, provider=self._definition_provider,
         )
-
-    def _spawn_auto_resume(self) -> None:
-        """在后台线程执行单轮 ``host_flows``（`start(auto_resume=True)`）。
-
-        重放可能要等到工作流终态（长生命周期 flow），不能阻塞启动路径；
-        失败只记录日志——单个工作流异常不应让节点起不来。
-
-        使用 ``EventLoopDriver``：parked 协程只挂起、不占线程，排在后面的工作流
-        继续推进。``driver.close()`` 在后台线程中等待在飞重放结束，同时保持
-        host 锁——避免同一进程出现第二个 host 重复驱动同一工作流。
-        """
-
-        def _run() -> None:
-            from actant.driver import EventLoopDriver
-
-            driver = EventLoopDriver()
-            try:
-                resumed = self.host_flows(once=True, driver=driver)
-                _logger.info("auto_resume: resumed %d workflow(s)", len(resumed))
-            except Exception:
-                _logger.exception("auto_resume: failed to resume workflows")
-            finally:
-                try:
-                    driver.close()
-                except Exception:
-                    _logger.warning(
-                        "auto_resume: driver shutdown failed", exc_info=True
-                    )
-
-        thread = threading.Thread(
-            target=_run, name="actant-auto-resume", daemon=True
-        )
-        self._auto_resume_thread = thread
-        thread.start()
 
     def _continued_to(self, workflow_id: str) -> bytes | None:
-        """返回该代 ``continue_as_new`` 的后继 workflow id；无后继返回 ``None``。"""
-        return self._get_workflow_context_value(workflow_id, _CONTINUED_TO_CONTEXT_KEY)
+        """返回该代 ``continue_as_new`` 的后继 workflow id；无后继返回 ``None``。
+
+        权威源是 orchestrator 的 context 表；retention 淘汰会把该表随
+        ``delete_all_workflow_keys`` 整体删除，故回退到 continue_as_new 时
+        同步写入 Python Store 的淘汰存活副本（见
+        ``persistence.record_flow_successor``）。
+        """
+        recorded = self._get_workflow_context_value(
+            workflow_id, _CONTINUED_TO_CONTEXT_KEY
+        )
+        if recorded is not None:
+            return recorded
+        store = self._terminal
+        if store is None:
+            return None
+        return store.flow_successor(workflow_id)
+
+    def _record_flow_successor(self, workflow_id: str, successor_id: bytes) -> None:
+        """持久化后继指针的淘汰存活副本（写失败只降级为 warning）。"""
+        store = self._terminal
+        if store is None:
+            return
+        store.record_flow_successor(workflow_id, successor_id)
 
     def _submit_workflow(
         self,
@@ -1369,6 +1383,116 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
         """
         core = self._require_core()
         return cast("dict[str, Any]", core.add_workflow_node(workflow_id, node, deps))
+
+    def _add_workflow_nodes(
+        self,
+        workflow_id: str,
+        nodes: list[Any],
+        deps: list[list[str]],
+    ) -> list[dict[str, Any]]:
+        """批量增量加入 DAG 节点（flow 扇出提交核心）。
+
+        与 :meth:`_add_workflow_node` 语义一致，但每个切块只做一次 actor 调用与
+        一次 journal 批次（`Sync` 模式下该块只付一次 fsync）。用于
+        ``map`` / ``map`` 在 flow 内的扇出提交；按 payload 字节预算
+        切块，避免超过 actor 报文解码上限。
+
+        Returns:
+            与 ``nodes``/``deps`` 等长的结果列表；每项字段同
+            :meth:`_add_workflow_node` 的返回值。
+        """
+        core = self._require_core()
+        if len(nodes) != len(deps):
+            raise ValueError(
+                "add_workflow_nodes: nodes and deps length mismatch "
+                f"({len(nodes)} != {len(deps)})"
+            )
+        outcomes: list[dict[str, Any]] = []
+        chunk: list[int] = []
+        chunk_bytes = 0
+        for index, node in enumerate(nodes):
+            # 256 字节近似覆盖 task_id / name / deps 等结构开销。
+            size = len(getattr(node, "payload", b"") or b"") + 256
+            if chunk and chunk_bytes + size > _ADD_NODES_MAX_BYTES:
+                outcomes.extend(
+                    core.add_workflow_nodes(
+                        workflow_id,
+                        [nodes[i] for i in chunk],
+                        [deps[i] for i in chunk],
+                    )
+                )
+                chunk = []
+                chunk_bytes = 0
+            chunk.append(index)
+            chunk_bytes += size
+        if chunk:
+            outcomes.extend(
+                core.add_workflow_nodes(
+                    workflow_id,
+                    [nodes[i] for i in chunk],
+                    [deps[i] for i in chunk],
+                )
+            )
+        return outcomes
+
+    def submit_dag(
+        self,
+        workflow_id: str,
+        nodes: Sequence[DagNodeSpec],
+        *,
+        failure_strategy: str | None = None,
+        timeout_ms: int = 0,
+        semantics: str | None = None,
+    ) -> None:
+        """整图提交并立即启动（声明式 DAG）。
+
+        与 ``@flow`` 的区别在**谁持有程序计数器**：flow 体随执行逐段登记节点
+        （每节点一次 journal append，图只能随上游完成逐段增长）；本方法把整图
+        一次交给内核——journal 只有一个批次，图在执行前完整可见。
+
+        Args:
+            workflow_id: 工作流标识（唯一）。
+            nodes: 节点规格列表，见 :class:`actant.workflow.DagNodeSpec`；节点
+                之间用 ``deps`` 声明顺序依赖，边由它派生。要把上游**结果**
+                当参数用，在 ``args``/``kwargs`` 里写
+                :class:`actant.workflow.DependsOn`——它自动补边，结果由内核
+                在派发前搬进载荷。
+            failure_strategy: ``"fail_fast"`` / ``"continue"``；``None`` 用默认值。
+            timeout_ms: 工作流级 deadline 毫秒；``0`` 表示不限。
+            semantics: 图语义，决定「几个前驱成功才可派发」与失败剪枝：
+
+                - ``"all_of"``（默认）：全部前驱成功；任一前驱失败即剪掉整条
+                  下游锥。
+                - ``"any_of"``：任一前驱成功即派发（OR 合流 / 竞速）。其余
+                  分支成了「放弃的尝试」，只要有节点成功，工作流仍报
+                  ``Completed``。
+                - ``"quorum:<k>"``：前驱中成功 k 个即派发（k-of-n 投票）。
+                - ``"named:<name>"``：宿主注册的实现
+                  （``RuntimeBuilder::with_graph_semantics``）。
+
+                选择随 DAG 持久化并跨节点传输——故障转移到别的机器后按同一
+                套规则继续跑。配 ``"any_of"`` / ``"quorum"`` 时通常应同时给
+                ``failure_strategy="continue"``：``fail_fast`` 会在第一个分支
+                失败时直接终结工作流，竞速语义就失去意义了。
+
+        Raises:
+            ValueError: 节点为空、id 重复、依赖指向未声明节点或自依赖；
+                或 ``semantics`` / ``failure_strategy`` 取值无法识别。
+            ConfigError: 整图序列化后超过 actor 报文上限（4 MiB），需要拆成
+                多个工作流或改用 flow 增量提交。
+            InvalidStateError: Runtime 未启动。
+
+        说明:
+            节点没有 Python 句柄：结果经 :meth:`get_workflow_state` 的
+            ``tasks[*].result`` 读取。被取消/失败的工作流同样如此。
+        """
+        from actant._internal.dag import compile_nodes
+
+        core = self._require_core()
+        dag_nodes, edges = compile_nodes(workflow_id, nodes)
+        core.submit_dag(
+            workflow_id, dag_nodes, edges, failure_strategy, timeout_ms, semantics
+        )
 
     def cancel_workflow(self, workflow_id: str) -> None:
         """取消整个工作流（flow 失败兜底）。
@@ -1449,6 +1573,8 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
             wait_key: 等待点键（flow 内 ``wait_signal(name)`` 对应 ``name``）。
             payload: 随信号携带的任意字节（默认空）。原样进入工作流历史，
                 ``wait_signal`` 返回同一份字节；业务序列化由调用方负责。
+                上限 4 MiB（与 actor 报文一致）：信号会在内存缓冲与历史中
+                各留副本，更大载荷请改传 ``Ref``/值句柄。
 
         Returns:
             ``bytes`` 表示本次递交**唤醒了一个等待点**（返回其记录的 payload；
@@ -1473,6 +1599,7 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
             InvalidStateError: Runtime 未启动。
             NotFoundError: 工作流不存在（递交方 id 写错）。
             ValueError: ``wait_key`` 为空。
+            SerializationError: ``payload`` 超过 4 MiB 内联上限。
         """
         core = self._require_core()
         return cast(
@@ -1692,78 +1819,6 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
         tasks = snapshot.get("tasks") or {}
         return {task_id: _task_run_state(task) for task_id, task in tasks.items()}
 
-    def get_task_result(self, task_id: str) -> Any:
-        """读取独立任务被持久化的终态结果（按 ``task_id`` 跨重启查询）。
-
-        独立任务（不经 workflow 提交）的终态记录写入 ``data_dir`` 的 Store：
-        成功任务保存结果帧（大结果只存 ``Ref``），失败/取消保存错误文本。
-        **大结果**经 ``ValueStore`` 拉取，与 ``AsyncResult.result()`` 语义一致。
-
-        Args:
-            task_id: 任务标识（``AsyncResult.task_id``）。
-
-        Returns:
-            任务返回值。
-
-        Raises:
-            InvalidStateError: Runtime 未启动。
-            NotFoundError: 没有该 ``task_id`` 的记录——未知任务，或它由
-                workflow 提交（节点结果请查 :meth:`get_workflow_state`）。
-            TaskCancelledError: 任务以取消终态结束。
-            ActantError: 任务以失败终态结束；重抛记录的异常（与
-                ``AsyncResult.result()`` 同类型），不可反序列化时按文本重建。
-        """
-        # 不把 core 绑定到局部变量：本方法可能抛异常，异常 traceback 会持有
-        # 当前帧的局部引用；局部 core 会延长 LMDB env 的生命周期直到 GC
-        # （同进程立即重开同一 data_dir 会撞上 "environment already open"）。
-        self._require_core()
-        store = self._terminal
-        if store is None:
-            raise InvalidStateError("Runtime not started")
-        return store.task_result(task_id)
-
-    def forget(
-        self,
-        kind: Literal["task", "workflow_result", "idempotency_key"],
-        key: str,
-    ) -> None:
-        """删除指定类型的持久化登记（幂等）。
-
-        内部记录**不会自动过期**：它们随 ``data_dir`` 长期保留，由部署方按
-        自身保留策略显式清理。已执行的副作用不会撤销。
-
-        Args:
-            kind: 记录类型。
-
-                - ``"task"``：独立任务的终态记录（``task_id``）。删除后
-                  :meth:`get_task_result` 抛 ``NotFoundError``。
-                - ``"workflow_result"``：workflow 返回值记录（``workflow_id``）。
-                  只删除传入 id 这一代；``continue_as_new`` 链上的其它代需逐个删除。
-                - ``"idempotency_key"``：幂等键登记（内存与持久层）。删除后同键
-                  提交会重新入队一次；正在执行的首次提交不受影响。
-            key: 对应记录的主键。
-
-        Raises:
-            InvalidStateError: Runtime 未启动（三种 kind 都需要持久化 Store）。
-            ValueError: 未知的 ``kind``。
-        """
-        if kind == "idempotency_key":
-            self._idempotency.forget(key)
-            return
-        self._require_core()
-        store = self._terminal
-        if store is None:
-            raise InvalidStateError("Runtime not started")
-        if kind == "task":
-            store.forget_task(key)
-        elif kind == "workflow_result":
-            store.forget_workflow_result(key)
-        else:
-            raise ValueError(
-                f"unknown forget kind {kind!r}: expected 'task', "
-                "'workflow_result' or 'idempotency_key'"
-            )
-
     def get_workflow_result(self, workflow_id: str) -> Any:
         """读取 workflow 函数体被持久化的返回值。
 
@@ -1821,13 +1876,13 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
         self,
         workflow_id: str,
         *,
-        raw: bool = False,
-        after: tuple[int, int] | None = None,
+        after: tuple[int, int, int] | None = None,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        """读取工作流的 journal（跨语言消费面）。
+        """读取工作流的规范化 journal（跨语言消费面）。
 
-        ``raw=False``（默认）导出**稳定、自描述**的字段：
-        ``{seq, timestamp_ns, kind, workflow_id, task_id, wait_key,
+        导出**稳定、自描述**的字段：
+        ``{seq, timestamp_ns, logical, kind, workflow_id, task_id, wait_key,
         error, payload, condition, invocation}``。
 
         - ``kind`` 为小写下划线稳定事件名（``"submitted"`` /
@@ -1839,34 +1894,55 @@ class _RuntimeWorkflowMixin(_RuntimeBase):
         - ``condition`` 是等待点条件的字符串标签；``invocation`` 是提交描述
           dict（无则为 ``None``）。
 
-        ``raw=True`` 返回底层事件历史（审计出口）：每项
-        ``{sequence, timestamp_ns, kind, task_id, error, payload}``，``kind`` 为
-        Rust 事件名，``payload`` 是原始编码字节。历史是**事实源**：
-        ``recover`` = 快照 + 其后事件重放，等待点与信号也以事件形式进入同一历史。
-
         Args:
             workflow_id: 工作流标识。
-            raw: ``True`` 读取底层事件历史；``False`` 读取规范化 journal。
-            after: 游标 ``(sequence, timestamp_ns)``（取上一项的对应字段，
-                ``timestamp_ns`` 是 epoch 纳秒），仅 ``raw=True`` 有效；
-                ``None`` 表示从头读取。
+            after: 游标 ``(seq, timestamp_ns, logical)``（取上一项的对应字段）；
+                ``None`` 表示从头读取。轮询消费方传游标可只取增量。
+            limit: 只取**最近** n 条；``None`` 表示全量。长历史工作流的
+                诊断面（bundle / 列表摘要）应传 limit，避免全量读放大。
 
         Returns:
             按 ``seq`` 升序的 journal 记录列表；工作流不存在时为空。
 
         Raises:
             InvalidStateError: Runtime 未启动。
-            ValueError: ``raw=False`` 时传入了 ``after``。
         """
         core = self._require_core()
-        if raw:
-            return cast(
-                "list[dict[str, Any]]",
-                core.get_workflow_history(workflow_id, after=after),
-            )
-        if after is not None:
-            raise ValueError("after is only supported with raw=True")
-        return cast("list[dict[str, Any]]", core.get_workflow_journal(workflow_id))
+        return cast(
+            "list[dict[str, Any]]",
+            core.get_workflow_journal(workflow_id, after=after, limit=limit),
+        )
+
+    def get_workflow_history(
+        self,
+        workflow_id: str,
+        *,
+        after: tuple[int, int, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """读取工作流的底层事件历史（审计出口，事实源）。
+
+        每项 ``{sequence, timestamp_ns, logical, kind, task_id, error, payload}``，
+        ``kind`` 为 Rust 事件名，``payload`` 是原始编码字节。历史是**事实源**：
+        ``recover`` = 快照 + 其后事件重放，等待点与信号也以事件形式进入同一历史。
+
+        Args:
+            workflow_id: 工作流标识。
+            after: 游标 ``(sequence, timestamp_ns, logical)``（取上一项的对应
+                字段，``timestamp_ns`` 是 epoch 纳秒）；``None`` 表示从头读取。
+                ``logical`` 是 HLC 逻辑计数：缺失它会让同一纳秒内的事件在
+                边界处被重复返回。
+
+        Returns:
+            按 ``sequence`` 升序的历史记录列表；工作流不存在时为空。
+
+        Raises:
+            InvalidStateError: Runtime 未启动。
+        """
+        core = self._require_core()
+        return cast(
+            "list[dict[str, Any]]",
+            core.get_workflow_history(workflow_id, after=after),
+        )
 
     def get_workflow_invocation(self, workflow_id: str) -> dict[str, Any] | None:
         """读取工作流的提交描述（``Submitted`` 事件中的 invocation）。
@@ -1928,7 +2004,7 @@ class _RuntimeNetworkMixin(_RuntimeBase):
                 "last_started": datetime.now(timezone.utc).isoformat(),
                 "version": _PACKAGE_VERSION,
             }
-            meta_path = os.path.join(self._data_dir, "node_meta.json")
+            meta_path = os.path.join(self._data_dir, NODE_META_FILE)
             with open(meta_path, "w", encoding="utf-8") as f:
                 json.dump(meta, f, indent=2)
         except OSError:
@@ -2004,18 +2080,59 @@ class _RuntimeNetworkMixin(_RuntimeBase):
         core = self._require_core()
         return list(core.discover_peers())
 
-    @property
-    def capabilities(self) -> list[str]:
-        """返回所有已注册 capability 的名称。"""
-        with self._lock:
-            return list(self._metas.keys())
+    def peers(self) -> list[dict[str, Any]]:
+        """枚举当前在线的 peer 节点（节点可见性）。
 
-    def capability_meta(self, name: str) -> CapabilityMeta:
-        """返回指定 capability 的元数据（含自定义 capability）。"""
-        with self._lock:
-            if name not in self._metas:
-                raise KeyError(f"capability {name!r} not registered")
-            return self._metas[name]
+        每项为 ``node_id`` / ``endpoint`` / ``available_slots`` / ``max_slots`` /
+        ``labels`` / ``platform`` / ``last_heartbeat_ms`` / ``role`` /
+        ``draining`` / ``available_quotas``。在线判定复用心跳新鲜度语义
+        （超过 failure_timeout 未更新即不在线）。
+
+        用于节点可见性与资源核算；基于此数据的路由/调度策略属第 3 层。
+        需要类型化视图时交给 :meth:`actant.ext.NodeView.from_peer`（字段与
+        本方法返回的键一一对应）。
+
+        Raises:
+            InvalidStateError: Runtime 未启动。
+        """
+        core = self._require_core()
+        # PyO3 每次调用都新建 dict 列表，直接返回即可；再 `dict(item)` 拷贝
+        # 一遍纯属浪费（节点可见性可能被高频轮询）。
+        return cast("list[dict[str, Any]]", core.peers())
+
+    def update_node_state(
+        self,
+        *,
+        labels: Mapping[str, str] | None = None,
+        quotas: Mapping[str, int] | None = None,
+        draining: bool | None = None,
+    ) -> None:
+        """运行时更新本节点状态：标签 / 配额容量 / draining。
+
+        任一参数为 ``None`` 表示保持当前值。标签与 draining 随下一次心跳
+        广播给集群；``draining=True`` 停止接纳新任务并让远端路由跳过本节点，
+        在途任务继续完成，``draining=False`` 恢复。配额容量整表替换，已用
+        单元按差值保留。
+
+        Args:
+            labels: 新的标签集（整表覆盖）。总字节量超限抛 ``ConfigError``。
+            quotas: 新的命名配额容量（整表覆盖）。
+            draining: ``True`` 开始软停，``False`` 恢复。
+
+        Raises:
+            InvalidStateError: Runtime 未启动。
+            ConfigError: 标签超出允许的字节量。
+        """
+        core = self._require_core()
+        core.update_node_state(
+            labels=dict(labels) if labels is not None else None,
+            quotas=dict(quotas) if quotas is not None else None,
+            draining=draining,
+        )
+
+
+class _RuntimeOpsMixin(_RuntimeBase):
+    """存储、健康、诊断与 Worker 控制面。"""
 
     def on_task_log(
         self,
@@ -2058,51 +2175,95 @@ class _RuntimeNetworkMixin(_RuntimeBase):
         core = self._require_core()
         core.register_worker_state_callback(callback)
 
-    def peers(self) -> list[dict[str, Any]]:
-        """枚举当前在线的 peer 节点（节点可见性）。
+    def why_pending(self, task_id: str) -> str | None:
+        """返回任务最近一次延后（Defer）的原因，无在途延后时为 ``None``。
 
-        每项为 ``node_id`` / ``endpoint`` / ``available_slots`` / ``max_slots`` /
-        ``labels`` / ``platform`` / ``last_heartbeat_ms`` / ``role`` /
-        ``draining`` / ``available_quotas``。在线判定复用心跳新鲜度语义
-        （超过 failure_timeout 未更新即不在线）。
+        诊断面：任务因放置无匹配或资源不足被延后重入队时，这里能回答
+        「为什么没在跑」——原因含候选级别的失败明细（哪个节点卡在哪个子
+        条件）。任务被放置、转发或到达终态后即清空。
 
-        用于节点可见性与资源核算；基于此数据的路由/调度策略属第 3 层。
+        只覆盖**本节点**的延后记录：任务被转发到对端之后才延后的部分记在
+        对端账上，需要在对端节点查询。工作流节点因上游未完成而停在
+        ``Pending`` 时也不在这里（它从未被派发）——用
+        :meth:`pending_nodes` 查「卡在谁后面」。
 
-        Raises:
-            InvalidStateError: Runtime 未启动。
-        """
-        core = self._require_core()
-        return [dict(item) for item in core.peers()]
-
-    def update_node_state(
-        self,
-        *,
-        labels: Mapping[str, str] | None = None,
-        quotas: Mapping[str, int] | None = None,
-        draining: bool | None = None,
-    ) -> None:
-        """运行时更新本节点状态：标签 / 配额容量 / draining。
-
-        任一参数为 ``None`` 表示保持当前值。标签与 draining 随下一次心跳
-        广播给集群；``draining=True`` 停止接纳新任务并让远端路由跳过本节点，
-        在途任务继续完成，``draining=False`` 恢复。配额容量整表替换，已用
-        单元按差值保留。
+        ``None`` 有三种含义，用 :meth:`list_tasks` / :meth:`get_task` 区分：
+        任务正在跑（从未延后）、任务已终态（记录已随回收清空）、或 id 不存在。
+        想看全体延后任务用 :meth:`deferred_tasks`，不必先知道 id。
 
         Args:
-            labels: 新的标签集（整表覆盖）。总字节量超限抛 ``ConfigError``。
-            quotas: 新的命名配额容量（整表覆盖）。
-            draining: ``True`` 开始软停，``False`` 恢复。
+            task_id: 任务 ID（``Future.task_id``）。
 
         Raises:
             InvalidStateError: Runtime 未启动。
-            ConfigError: 标签超出允许的字节量。
         """
         core = self._require_core()
-        core.update_node_state(
-            labels=dict(labels) if labels is not None else None,
-            quotas=dict(quotas) if quotas is not None else None,
-            draining=draining,
-        )
+        return cast("str | None", core.last_defer_reason(task_id))
+
+    def deferred_tasks(self) -> list[dict[str, Any]]:
+        """本节点处于延后状态的任务快照，按已等时长从长到短排序。
+
+        诊断面：与 :meth:`why_pending` 同源，区别是不需要预先知道 ``task_id``
+        ——排查「谁在等、等什么、等了多久」时先拿这张表，再对具体 id 追
+        :meth:`get_task` 的状态。只覆盖本节点：被转发到对端后才延后的任务
+        记在对端账上。任务被放置或到达终态后即从快照消失，因此空列表表示
+        此刻本节点没有任务在等待放置 / 配额。
+
+        Returns:
+            每项 ``{task_id, reason, waited_ms}``；等最久的排在最前，
+            无延后任务时为空列表。
+
+        Raises:
+            InvalidStateError: Runtime 未启动。
+        """
+        return [dict(item) for item in self._require_core().deferred_tasks()]
+
+    def pending_nodes(self, workflow_id: str) -> list[dict[str, Any]] | None:
+        """列出工作流中**还没开始执行**的节点及其阻塞原因。
+
+        诊断面：工作流停住时，节点常停在 ``Pending`` 而从未被派发——此时
+        :meth:`why_pending` 只能返回 ``None``（本节点 Worker 根本没收到这个
+        任务）。本方法一次回答「谁没跑、卡在谁后面」：
+
+        - ``waiting_on`` 非空：上游未完成；其中若出现 ``Failed`` /
+          ``Cancelled``，该节点不会再跑了；
+        - ``waiting_on`` 为空且 ``reason`` 非空：上游已就绪，阻塞在调度侧
+          （放置无匹配 / 配额不足），原因与本节点 Worker 的延后记录同源；
+        - 两者都为空：节点刚加入、还没轮到派发。
+
+        只读阶段与依赖结构，不搬任务结果，对上百节点的 flow 也只需一次
+        轻量查询；完整结果请在该节点终态后查 :meth:`get_workflow_state`。
+
+        Args:
+            workflow_id: 工作流标识（``@flow`` 返回句柄的 ``workflow_id``）。
+
+        Returns:
+            按 ``task_id`` 排序的列表，每项 ``{task_id, name, waiting_on,
+            reason, waited_ms}``；``waiting_on`` 每项为 ``{task_id, state}``，
+            ``reason`` / ``waited_ms`` 在无延后记录时为 ``None``。工作流
+            不存在时返回 ``None``（空列表表示没有待开始节点）。
+
+        Raises:
+            InvalidStateError: Runtime 未启动。
+        """
+        core = self._require_core()
+        rows = core._pending_nodes(workflow_id)
+        if rows is None:
+            return None
+        deferred = {item["task_id"]: item for item in core.deferred_tasks()}
+        pending: list[dict[str, Any]] = []
+        for row in rows:
+            wait = deferred.get(row["task_id"])
+            pending.append(
+                {
+                    "task_id": row["task_id"],
+                    "name": row["name"],
+                    "waiting_on": [dict(dep) for dep in row["waiting_on"]],
+                    "reason": wait["reason"] if wait is not None else None,
+                    "waited_ms": wait["waited_ms"] if wait is not None else None,
+                }
+            )
+        return pending
 
     def set_max_concurrent_tasks(self, new_max: int) -> bool:
         """运行时调整 Worker 最大并发任务数（仅支持扩容）。
@@ -2110,6 +2271,8 @@ class _RuntimeNetworkMixin(_RuntimeBase):
         Returns:
             是否生效。缩容（``new_max <= 当前值``）不受支持：Tokio
             ``Semaphore`` 不能减少 permits，此时返回 ``False``；需要缩容请重启 Worker。
+            多执行池（池数量 > 1）同样返回 ``False``：每池容量由池声明固定，
+            调整总并发无法在池之间分配。
         """
         core = self._require_core()
         return bool(core.set_max_concurrent_tasks(new_max))
@@ -2119,6 +2282,49 @@ class _RuntimeNetworkMixin(_RuntimeBase):
         """Worker 当前最大并发任务数。"""
         core = self._require_core()
         return int(core.max_concurrent_tasks())
+
+    def forget(
+        self,
+        kind: Literal["task", "workflow_result", "idempotency_key"],
+        key: str,
+    ) -> None:
+        """删除指定类型的持久化登记（幂等）。
+
+        内部记录**不会自动过期**：它们随 ``data_dir`` 长期保留，由部署方按
+        自身保留策略显式清理。已执行的副作用不会撤销。
+
+        Args:
+            kind: 记录类型。
+
+                - ``"task"``：独立任务的终态记录（``task_id``）。删除后
+                  :meth:`get_task_result` 抛 ``NotFoundError``。
+                - ``"workflow_result"``：workflow 返回值记录（``workflow_id``）。
+                  只删除传入 id 这一代；``continue_as_new`` 链上的其它代需逐个删除。
+                - ``"idempotency_key"``：幂等键登记（内存与持久层）。删除后同键
+                  提交会重新入队一次；正在执行的首次提交不受影响。
+            key: 对应记录的主键。
+
+        Raises:
+            InvalidStateError: Runtime 未启动（三种 kind 都需要持久化 Store）。
+            ValueError: 未知的 ``kind``。
+        """
+        if kind not in ("task", "workflow_result", "idempotency_key"):
+            raise ValueError(
+                f"unknown forget kind {kind!r}: expected 'task', "
+                "'workflow_result' or 'idempotency_key'"
+            )
+        if kind == "idempotency_key":
+            self._idempotency.forget(key)
+            return
+        self._require_core()
+        store = self._terminal
+        if store is None:
+            raise InvalidStateError("Runtime not started")
+        if kind == "task":
+            store.forget_task(key)
+        else:
+            store.forget_workflow_result(key)
+
 
     def storage_stats(self) -> _StoreStats:
         """返回本地存储容量与使用情况快照。
@@ -2132,18 +2338,6 @@ class _RuntimeNetworkMixin(_RuntimeBase):
         """
         core = self._require_core()
         return cast("_StoreStats", core.storage_stats())
-
-    def backup_to(self, path: str | os.PathLike[str]) -> int:
-        """在线热备份本地存储到 ``path``，返回备份文件字节数。
-
-        备份启用 compaction，会顺带回收空闲页；可在运行中调用，不影响读写。
-
-        Raises:
-            InvalidStateError: Runtime 未启动。
-            StorageError: 备份目录不可写或复制失败。
-        """
-        core = self._require_core()
-        return int(core.backup_to(os.fspath(path)))
 
     def backup_data_dir(self, dest_dir: str | os.PathLike[str]) -> int:
         """在线备份主 Store 与 orchestrator Store 到目录，返回总字节数。
@@ -2159,6 +2353,41 @@ class _RuntimeNetworkMixin(_RuntimeBase):
         core = self._require_core()
         return int(core.backup_data_dir(os.fspath(dest_dir)))
 
+    @staticmethod
+    def verify_backup(path: str | os.PathLike[str]) -> dict[str, Any]:
+        """校验 ``backup_data_dir()`` 输出，返回布局与 store 统计。
+
+        会启动一个临时 Runtime 实际打开备份 LMDB，而不是只检查文件存在。
+
+        Raises:
+            BackupError: 目录不存在、缺少 store 备份或备份损坏（StorageError 子类）。
+        """
+        from actant._internal.backup import verify_backup as _verify_backup
+
+        return _verify_backup(os.fspath(path))
+
+    @staticmethod
+    def restore_backup(
+        path: str | os.PathLike[str],
+        data_dir: str | os.PathLike[str],
+        *,
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """把备份恢复到 ``data_dir``。
+
+        调用前必须停止目标节点。保留 ``identity.key``，旧 store 目录改名为
+        ``store.bak-<时间>-<pid>``；``data_dir/blobs`` 不在备份范围内。
+
+        Raises:
+            BackupError: 未传 ``confirmed=True``、备份无效或文件系统操作失败
+                （StorageError 子类）。
+        """
+        from actant._internal.backup import restore_backup as _restore_backup
+
+        return _restore_backup(
+            os.fspath(path), os.fspath(data_dir), confirmed=confirmed
+        )
+
     def health(self) -> dict[str, Any]:
         """返回本节点健康 / 就绪快照，供 ``/healthz``、``/readyz`` 等探针聚合。
 
@@ -2168,7 +2397,8 @@ class _RuntimeNetworkMixin(_RuntimeBase):
         draining、且主 Store 可读。
 
         这是**当前状态快照**，不构成持久化正确性承诺；lifecycle 事件是可丢的
-        观测通道，不应作为健康判定依据。
+        观测通道，不应作为健康判定依据。``lifecycle_dropped`` 是进程内累计的
+        TaskLifecycle 缓冲溢出丢弃数（慢 handler 下由有界缓冲丢最旧事件）。
 
         Returns:
             未启动时包含 ``started=False`` / ``ready=False``；启动后包含
@@ -2188,6 +2418,7 @@ class _RuntimeNetworkMixin(_RuntimeBase):
                 "peer_count": 0,
                 "store": None,
                 "store_error": None,
+                "lifecycle_dropped": 0,
             }
         # 探针契约：始终返回快照，不向上抛。stop() 可能在上面取到 core 之后
         # 并发关闭它，因此整个读取段都必须兜住异常。
@@ -2195,7 +2426,7 @@ class _RuntimeNetworkMixin(_RuntimeBase):
             worker_state = str(core.worker_state())
             draining = bool(core.is_draining())
             node_id = str(core.node_id())
-            peer_count = len(core.peers())
+            peer_count = int(core.peer_count())
         except Exception as e:
             _logger.debug("health snapshot failed", exc_info=True)
             return {
@@ -2207,6 +2438,7 @@ class _RuntimeNetworkMixin(_RuntimeBase):
                 "peer_count": 0,
                 "store": None,
                 "store_error": f"{type(e).__name__}: {e}",
+                "lifecycle_dropped": self._lifecycle_dropped(),
             }
         store: dict[str, Any] | None = None
         store_error: str | None = None
@@ -2237,7 +2469,13 @@ class _RuntimeNetworkMixin(_RuntimeBase):
             "peer_count": peer_count,
             "store": store,
             "store_error": store_error,
+            "lifecycle_dropped": self._lifecycle_dropped(),
         }
+
+    def _lifecycle_dropped(self) -> int:
+        """累计被有界缓冲丢弃的 TaskLifecycle 事件数（无批处理器时为 0）。"""
+        batcher = self._event_grouper
+        return int(batcher.dropped) if batcher is not None else 0
 
 
 class Runtime(
@@ -2245,6 +2483,7 @@ class Runtime(
     _RuntimeTaskMixin,
     _RuntimeWorkflowMixin,
     _RuntimeNetworkMixin,
+    _RuntimeOpsMixin,
 ):
     """Capability 注册表 + effect dispatcher。
 
@@ -2298,6 +2537,7 @@ class Runtime(
         route_policy: (
             str | Callable[[dict[str, Any], list[dict[str, Any]]], Any] | None
         ) = None,
+        definition_provider: DefinitionProvider | None = None,
     ) -> None:
         # config 与便捷参数互斥（见类 docstring）：同时给出必然有一方被静默
         # 忽略，用户会以为两份设置都生效——显式拒绝而非静默。
@@ -2323,14 +2563,19 @@ class Runtime(
         self._metas: dict[str, CapabilityMeta] = {}
         self._lock = threading.RLock()
         self._started = False
-        # `start(auto_resume=True)` 拉起的后台重放线程（daemon；默认不创建）。
-        self._auto_resume_thread: threading.Thread | None = None
-        self._rust_runtime: Any = None  # PyCapabilityRuntime，延迟绑定
-        self._rust_core: Any = None  # _RuntimeCore，保活统一运行时
+        self._rust_runtime = None  # PyCapabilityRuntime，延迟绑定
+        self._rust_core = None  # _RuntimeCore，保活统一运行时
         self._name = name  # 节点名称，传给 _RuntimeCore
         # 远端放置策略：内置名称（"default" / "label_affinity"）或 Python
         # callable ``(ctx, candidates) -> 决策``，原样传给 _RuntimeCore 解析。
         self._route_policy = route_policy
+        # flow 定义查询面：默认进程级 FLOW_REGISTRY；多租户/插件宿主可注入
+        # 独立 registry，使 @flow 登记、start_flow 与 host_flows 共用同一作用域。
+        if definition_provider is None:
+            from actant._internal.flow import FLOW_REGISTRY
+
+            definition_provider = FLOW_REGISTRY
+        self._definition_provider = definition_provider
         # data_dir 解析优先级：显式参数 > config.store.data_dir > 自动临时目录。
         # 未指定时自动生成唯一临时目录，避免多实例/多测试共享 LMDB 数据
         # 导致状态污染或测试不稳定。Runtime 拥有该目录时 stop() 负责清理。
@@ -2354,21 +2599,23 @@ class Runtime(
             scheduler=scheduler,
         )
         # 已提交任务的注册表（本地任务追踪），供 list_tasks/get_task/cancel_task 查询。
-        # task_id -> AsyncResult；任务查询/取消 API 的数据来源。
-        self._tasks: dict[str, AsyncResult] = {}
+        # task_id -> Future；任务查询/取消 API 的数据来源。
+        self._tasks: dict[str, Future] = {}
         # 已取消任务集合（Python 端预取消标记），dispatch handler 启动时检查。
         # 用于在 Rust Worker 尚未拉取任务时实现本地取消。
         self._cancelled_tasks: set[str] = set()
         # 提交幂等：进程内句柄缓存 + 持久化映射 + 并发占位协议，见
         # ``IdempotencyLedger``。键基数由调用方控制，未做 TTL/上限裁剪。
-        self._idempotency: IdempotencyLedger[AsyncResult] = IdempotencyLedger(self)
-        # TaskLifecycle 事件批处理器：start() 时创建、stop() 时关闭。
-        # 父进程侧每任务 2 次 emit（started/completed/failed）在后台线程批量派发，
-        # 降低高吞吐下的回调次数。未创建（未 start）时为 None。
-        self._event_batcher: Any = None
+        self._idempotency: IdempotencyLedger[Future] = IdempotencyLedger(self)
+        # TaskLifecycle 事件批处理器：首个事件到达时惰性创建、stop() 时关闭。
+        # 父进程侧每任务 2 次 emit（started/终态）在后台线程批量派发，降低高吞吐
+        # 下的回调次数。无消费者或未 start 时不创建，保持为 None。
+        self._event_grouper: Any = None
         # 终态记录与 workflow 返回值的持久化：start() 时创建、stop() 时关闭。
         # 未 start（或已 stop）时为 None，此时持久化调用被跳过。
         self._terminal: TerminalRecordStore | None = None
+        # 显式安装的扩展：stop() 时逆序 close；无自动发现。
+        self._extensions: list[Extension] = []
         # 注册所有内置 capability 为空 layer
         for cap_name, meta in BUILTIN_CAPABILITIES.items():
             self._metas[cap_name] = meta
@@ -2397,8 +2644,7 @@ class Runtime(
             return config
         preset = "none" if auto_data_dir else "local"
 
-        return _ActantConfig(
-            payload_signing_key="",
+        return build_actant_config(
             network=_NetworkConfig(preset=preset),
             max_concurrent_tasks=max_concurrent_tasks,
             default_task_timeout_ms=default_task_timeout_ms,
@@ -2424,8 +2670,10 @@ class Runtime(
           避免测试环境中 DNS 解析阻塞和端口竞争。
         - **临时 data_dir**：使用 ``tempfile.mkdtemp()`` 创建临时目录，
           ``stop()`` 自动清理，无状态残留。
-        - **空 payload 签名密钥**：测试场景无需跨节点身份认证。
         - **较短 drain 超时**：默认 5s（而非 30s），加速测试 teardown。
+
+        payload 签名密钥与 ``Runtime()`` 默认一致（为空）：测试无需跨节点
+        身份认证，这不是本构造器的差异项。
 
         适合单元测试、集成测试、CI 环境。不适合生产部署——生产环境
         请使用 ``Runtime.production()``。
@@ -2473,22 +2721,22 @@ class Runtime(
           防止生产部署因默认空密钥导致 payload 完整性保护被静默禁用。
         - 显式设置 ``require_payload_signing=True``：任一节点密钥不匹配
           时跨节点消息会被对端拒绝，提供集群身份认证。
-        - **强制心跳节点记录签名**（``require_signed_records=True``）：
-          节点记录必须由其 iroh endpoint 私钥签名，未持密钥的对端无法伪造
-          身份加入集群视图；同时要求 ``node_id`` 等于 endpoint id——``name``
-          必须留空（自动采用持久身份），友好展示名请用 ``node_labels``。
+        - **强制心跳节点记录 MAC**（``require_signed_records=True``）：
+          心跳与 claim 以集群共享密钥计算 BLAKE3 keyed MAC（与数据面同一信任
+          边界），未持密钥的对端无法伪造记录加入集群视图；``name`` 必须留空
+          （node_id 自动采用持久身份），友好展示名请用 ``node_labels``。
         - **空 allowlist 拒启**：``network.allowed_peer_ids`` 为空时直接
-          ``ConfigError``——开放成员身份不属于生产语义。节点 endpoint id 可在
-          启动前经 ``Runtime`` 的 ``peer_id`` 查询，逐一登记进各节点的白名单。
-          白名单元素必须是 endpoint id，写成完整 ``endpoint_addr`` 会在启动期
-          报 ``ConfigError``。
+          ``ConfigError``——开放成员身份不属于生产语义。节点身份字符串可在
+          启动前经 ``Runtime`` 的 ``peer_id`` 查询（iroh 传输下即 endpoint id），
+          逐一登记进各节点的白名单；白名单元素是节点身份字符串，含空白或空
+          条目会在启动期报 ``ConfigError``。
         - ``data_dir`` 必填：生产部署必须显式指定持久化目录，
           避免使用临时目录导致重启后状态丢失。节点身份密钥持久化于
           ``data_dir/identity.key``，endpoint id 因此跨重启稳定，
           白名单登记一次即长期有效。
 
         生产安全硬约束（signing key 非空 / allowlist 非空 / 强制节点记录签名）
-        的校验实现见 :func:`_validate_production_safety`，与
+        的校验实现见 ``actant._internal.config.validate_production_safety``，与
         ``ext.config.RuntimeConfigBuilder`` 共用同一份。
 
         Args:
@@ -2515,23 +2763,9 @@ class Runtime(
                 "production() requires an explicit data_dir: "
                 "temporary directories are not safe for production persistence"
             )
-        from actant.actant import _ActantConfig, _NetworkConfig
-
-        effective_network = network if network is not None else _NetworkConfig(preset="local")
-        # 补齐心跳签名强制：取副本，不就地改写调用方传入的对象。
-        # 同一份 _NetworkConfig 可能被多个 Runtime 共用，就地置位会把它永久
-        # 改掉（后续以非生产方式启动的实例也会被带上强制签名）。
-        effective_network = effective_network.with_required_signatures()
-        # 生产安全硬约束唯一校验实现：升级后的有效配置必须满足全部三条。
-        _validate_production_safety(
-            payload_signing_key,
-            allowed_peer_ids=effective_network.allowed_peer_ids,
-            require_signed_records=effective_network.require_signed_records,
-        )
-
-        config = _ActantConfig(
+        config = build_actant_config(
             payload_signing_key=payload_signing_key,
-            network=effective_network,
+            network=network,
             failover=failover,
             gossip=gossip,
             max_concurrent_tasks=max_concurrent_tasks,
@@ -2539,14 +2773,68 @@ class Runtime(
             drain_timeout_secs=drain_timeout_secs,
             remote_fallback_delay_ms=remote_fallback_delay_ms,
             scheduler=scheduler,
-            require_payload_signing=True,
+            production=True,
         )
         # 生产模式不设 name：node_id 取 data_dir 下的持久身份，与集群
         # 视图和 endpoint id 对齐。
         rt = cls(data_dir=data_dir, config=config)
         return rt
 
-    def start(self, *, auto_resume: bool = False) -> Runtime:
+    def install(self, extension: Extension) -> Runtime:
+        """安装一个显式扩展；``stop()`` 时按安装逆序关闭。
+
+        没有自动发现、没有配置驱动的加载顺序——扩展由调用方显式传入。
+        ``install`` 在 Runtime 已启动后调用；重复安装同一扩展对象报错。
+
+        Raises:
+            InvalidStateError: Runtime 未启动，或扩展已安装。
+            TypeError: 对象缺少 ``install(runtime)`` / ``close()``。
+        """
+        # 延迟导入：`actant.ext` 包初始化会加载配置/发现模块，不应成为 Runtime
+        # 模块导入的一部分（也避免潜在的 runtime ↔ ext 初始化环）。
+        from actant.ext.extension import Extension
+
+        if not isinstance(extension, Extension):
+            raise TypeError(
+                "extension must provide name, install(runtime) and close(): "
+                f"got {type(extension).__name__}"
+            )
+        with self._lock:
+            if not self._started:
+                raise InvalidStateError("Runtime must be started before install()")
+            if extension in self._extensions:
+                raise InvalidStateError(
+                    f"extension {getattr(extension, 'name', extension)!r} already installed"
+                )
+            self._extensions.append(extension)
+        try:
+            extension.install(self)
+        except BaseException:
+            with self._lock:
+                if extension in self._extensions:
+                    self._extensions.remove(extension)
+            raise
+        return self
+
+    def _close_extensions(self) -> Exception | None:
+        """逆序关闭扩展；单个失败不阻断其余，返回首个异常。"""
+        with self._lock:
+            extensions = list(self._extensions)
+            self._extensions.clear()
+        first: Exception | None = None
+        for extension in reversed(extensions):
+            try:
+                extension.close()
+            except Exception as exc:
+                _logger.warning(
+                    "extension %r close failed",
+                    getattr(extension, "name", extension),
+                    exc_info=True,
+                )
+                first = first or exc
+        return first
+
+    def start(self) -> Runtime:
         """启动 Runtime，设置为当前线程的活跃 Runtime。
 
         启动时创建统一的 Rust `_RuntimeCore`，并从中获取 `_CapabilityRuntime`
@@ -2556,14 +2844,11 @@ class Runtime(
         分布式任务执行：启动时创建 Rust `_RuntimeCore` 并以进程池后端执行任务。
         提交的任务经 ``submit_task`` 投递到后台 channel，由 **scheduler
         ``enqueue`` → ``ProcessTaskDispatcher``** 分发到 worker 子进程执行；
-        注册结果回调，使 ``AsyncResult`` 能在任务完成时被解析。
+        注册结果回调，使 ``Future`` 能在任务完成时被解析。
 
-        Args:
-            auto_resume: 启动后在**后台线程**重放本节点未终态工作流（见
-                :meth:`host_flows`）。默认 ``False``：重放会执行用户 flow
-                代码并重新派发任务，是否在启动时自动执行应由调用方显式决定。
-                后台执行不阻塞 ``start()``；单个工作流重放失败只记录日志，
-                不影响 Runtime 启动与其它工作流。
+        工作流恢复不在启动路径内隐式执行：重放会执行用户 flow 代码并重新派发
+        任务，必须由调用方显式调用 :meth:`host_flows`（或运行
+        ``actant worker --host-flows``）。
         """
         with self._lock:
             if self._started:
@@ -2581,9 +2866,9 @@ class Runtime(
                 # 保留 core 引用，避免其被提前释放导致 tokio runtime 关闭。
                 # 后续如需访问 workflow / network 句柄，也通过此 core。
                 self._rust_core = core
-            core = self._rust_core
-            if core is not None:
-                core.register_task_result_callback(self._on_task_result)
+            rust_core = self._rust_core
+            if rust_core is not None:
+                rust_core.register_task_result_callback(self._on_task_results)
                 # ValueStore 默认 handler（Python→Rust blob 桥）。
                 # 用户预注册的 handler 优先（perform 取链末位），仅链为空时链入。
                 if not self._layers.get(VALUE_STORE):
@@ -2591,7 +2876,7 @@ class Runtime(
             self._started = True
             # TaskLifecycle 事件批处理器按需创建：没有订阅者时不启动后台
             # 线程，避免每个 Runtime 常驻一个 25ms 唤醒的空转线程。
-            self._event_batcher = None
+            self._event_grouper = None
             self._terminal = TerminalRecordStore(self)
         _runtime_local.runtime = self
         # 启动 Worker 守护循环（订阅 P2P topic + 任务执行循环）。
@@ -2609,8 +2894,6 @@ class Runtime(
         except BaseException:
             self._rollback_start()
             raise
-        if auto_resume:
-            self._spawn_auto_resume()
         return self
 
     def _release_resources(self) -> Exception | None:
@@ -2621,13 +2904,13 @@ class Runtime(
         """
         first_err: Exception | None = None
         # 批处理器须在 rust core 释放前关闭，使剩余事件仍能正常 emit。
-        if self._event_batcher is not None:
+        if self._event_grouper is not None:
             try:
-                self._event_batcher.close()
+                self._event_grouper.close()
             except Exception as e:
                 _logger.warning("failed to close event batcher", exc_info=True)
                 first_err = first_err or e
-            self._event_batcher = None
+            self._event_grouper = None
         # 终态记录写入经 Store capability 访问 LMDB，同样必须先于 core 释放。
         if self._terminal is not None:
             try:
@@ -2646,10 +2929,12 @@ class Runtime(
         if core is not None:
             try:
                 core.shutdown()
-                del core
             except Exception as e:
                 _logger.warning("runtime shutdown failed", exc_info=True)
                 first_err = first_err or e
+            finally:
+                # shutdown 可能抛错；无论成败都在释放 GIL 的当下丢弃 core 引用。
+                del core
         if getattr(_runtime_local, "runtime", None) is self:
             _runtime_local.runtime = None
         # 重复 stop() 时目录可能已被第一次清理；存在性检查后再删。
@@ -2666,47 +2951,51 @@ class Runtime(
 
         Rust ``shutdown`` 内部自带 15s 软超时；超时不阻塞 Python 主线程。
         清理失败不阻断后续步骤，首个错误在资源全部释放后向上抛出。
+
+        **提交进度终态保证**：仍在册的任务句柄在核心释放**之前**结算为
+        cancelled，并把终态计入核心 ``SubmissionTracker``——每次已注册提交必然
+        达到 ``finished``，进度不会停在中间计数。stop 返回后 core 已释放，
+        ``submission_progress`` 恒返回 ``None``：提交最终快照只在 stop 过程中可读
+        （TaskLifecycle cancelled 事件则是停机前的完整终态流）。
         """
         # 先翻转启动状态：并发事件回调不再创建新的后台批处理线程，
         # 避免它们在 close() 之后把线程重新拉起而无人回收。
         with self._lock:
             self._started = False
 
-        # 后台 auto_resume 重放会执行用户 flow 并重新派发任务，须在核心释放前结束，
-        # 否则它会在 core 关停后继续提交任务。
-        resume_thread = self._auto_resume_thread
-        if (
-            resume_thread is not None
-            and resume_thread.is_alive()
-            and resume_thread is not threading.current_thread()
-        ):
-            resume_thread.join(timeout=_AUTO_RESUME_JOIN_TIMEOUT_SECS)
-            if resume_thread.is_alive():
-                _logger.warning(
-                    "auto_resume thread did not exit within %ss; abandoning join",
-                    _AUTO_RESUME_JOIN_TIMEOUT_SECS,
-                )
-        self._auto_resume_thread = None
-
-        shutdown_err = self._release_resources()
-        # 仍在册的句柄必须先结算为 cancelled：shutdown 之后不会再有结果回灌，
+        # 扩展可能在 close 中调用 Runtime（停线程/读状态），必须在核心释放前关闭。
+        extension_err = self._close_extensions()
+        # 仍在册的句柄必须结算为 cancelled：shutdown 之后不会再有结果回灌，
         # 留着 pending 会让 ``h.result()`` 一直阻塞到超时、``h.state`` 永远停在
         # running。已在 shutdown 期间拿到真实结果的句柄已由 ``_on_task_result``
-        # 注销，这里只会碰到真正未结算的那批。
+        # 注销，这里只会碰到真正未结算的那批。结算必须在 ``_release_resources``
+        # 置空 core 之前完成：batch 终态记账（``_record_submission_terminals``）与
+        # cancelled 事件都要在核心存活时落账，否则已注册批次的进度会永久停在
+        # 中间计数。
         with self._lock:
             unsettled = list(self._tasks.values())
             self._tasks.clear()
             self._cancelled_tasks.clear()
+        cancelled_records: list[tuple[str, str]] = []
         for handle in unsettled:
             try:
                 handle._set_cancelled()
                 # 句柄进入终态就必须有对应事件：这是订阅者最后一次能观察到该任务
-                # 的机会。batcher 已关闭，此处走同步 emit 路径。
-                # 与 _finalize_cancelled 共用 _cancel_event_published 一次性守卫。
-                if handle.state == "cancelled" and handle._try_begin_cancel_event():
-                    self._emit_lifecycle(handle, "cancelled")
+                # 的机会。批处理线程尚未关闭，事件经 batcher 合并、由其 close()
+                # 统一刷出（无订阅者时为空操作）。
+                # 与 _prepare_cancelled 的结算闭包共用 _cancel_event_published 一次性守卫。
+                if handle.state == "cancelled":
+                    if handle._submission_id is not None:
+                        cancelled_records.append((handle.task_id, "cancelled"))
+                    if handle._try_begin_cancel_event():
+                        self._emit_lifecycle(handle, "cancelled")
             except Exception:  # 单个句柄结算失败不得阻断 stop
                 _logger.warning("failed to settle pending task on stop", exc_info=True)
+        self._record_submission_terminals(cancelled_records)
+        shutdown_err = self._release_resources()
+        # 按发生顺序上报首个错误：扩展关闭先于核心释放。
+        if extension_err is not None:
+            raise extension_err
         if shutdown_err is not None:
             raise shutdown_err
 

@@ -15,16 +15,29 @@ def fetch(url: str) -> str:
     ...  # 自动重试 3 次，每次间隔 100ms，单次超时 5s
 
 with Runtime() as rt:
-    handle = add.submit(2, 3)   # 异步提交，返回 AsyncResult
+    handle = add.submit(2, 3)   # 异步提交，返回 Future
     print(handle.result())       # 5（阻塞等待结果）
 
     # 直接调用（同步，不走执行池）
     print(add(2, 3))             # 5
 ```
 
+## 批量提交
+
+`map(*iterables)` 按内置 `map` 的拉链语义组参，返回的 `Submission` 迭代即结果：
+
+```python
+with Runtime():
+    submission = add.map([1, 2, 3], [10, 20, 30])  # add(1,10) / add(2,20) / add(3,30)
+    print(list(submission))                          # [11, 22, 33]
+    print(submission.result())                       # 一次取回全部结果
+```
+
+批量任务仍可查进度、整组取消；需要句柄时用 `submission.futures`。
+
 ## 任务依赖
 
-`AsyncResult` 作为下游任务的参数时自动阻塞等待，依赖解析会递归处理 `list` / `tuple` / `dict`：
+`Future` 作为下游任务的参数时自动阻塞等待，依赖解析会递归处理 `list` / `tuple` / `dict`：
 
 ```python
 @task

@@ -1,6 +1,6 @@
 """值引用（Ref）跨节点传输 e2e：双节点 100MB 单次序列化。
 
-验收口径（方案①）：
+验收口径：
 
 1. ``test_dual_node_100mb_single_serialization``：节点 A 任务返回 ~100MB
    bytes（结果帧超阈值 → 原样落 A 本地 blob，handle 持 Ref），节点 B 提交
@@ -247,8 +247,8 @@ class TestRefTransfer:
         """远端执行节点的大结果回传 origin：控制面只传引用，origin 按引用拉取。
 
         执行节点（B）产出 >4MiB 结果时，回传路径若直接内联正文会撞上 wire 帧
-        上限与 origin 的解码上限。修复后 B 先把结果落本地 blob，wire 只传引用
-        帧；origin（A）按引用跨节点拉取还原。
+        上限与 origin 的解码上限。B 先把结果落本地 blob，wire 只传引用帧；
+        origin（A）按引用跨节点拉取还原。
         """
         rt_a, rt_b = two_nodes
         # 32MiB：超过默认 16 MiB wire 帧上限。未引用化时结果正文会在回传时被
@@ -257,10 +257,10 @@ class TestRefTransfer:
         expected = _sha_streamed(size)
 
         with actant.use_runtime(rt_a):
-            handle = task(rt.produce_big).submit_to(
-                rt_b.node_id,
+            handle = task(rt.produce_big).submit(
                 size,
-                endpoint_addr=rt_b.listen_addresses()["endpoint_addr"],
+                target=rt_b.node_id,
+                target_endpoint=rt_b.listen_addresses()["endpoint_addr"],
             )
             value = handle.result(timeout=150)
 
@@ -271,14 +271,14 @@ class TestRefTransfer:
     def test_remote_flow_node_large_result(self, two_labeled_nodes) -> None:
         """远端执行的 flow 节点大结果：执行节点引用化 → origin actor 入账 → 拉取。
 
-        这是 ``>4MiB 挂起`` P0 的远端组合路径：节点在 B 执行，结果经 wire 回到
-        A 的 workflow actor（引用帧），flow 正常封口，``.result()`` 跨节点拉取。
+        节点在 B 执行，结果经 wire 回到 A 的 workflow actor（引用帧），flow
+        正常封口，``.result()`` 跨节点拉取。
         """
         rt_a, _ = two_labeled_nodes
         size = 5 * 1024 * 1024
         expected = _sha_streamed(size)
 
-        @task(tags=["node=b"], timeout_ms=60_000)
+        @task(where={"node": "b"}, timeout_ms=60_000)
         def produce(size: int) -> bytes:
             return (bytes(range(256)) * (size // 256 + 1))[:size]
 
@@ -296,7 +296,7 @@ class TestRefTransfer:
     def test_ref_survives_blob_missing(self, two_nodes) -> None:
         """Ref 指向的 blob 缺失：消费方收到语义化错误，节点不挂起不崩溃。
 
-        消费动作 = 携带 Ref 的 submit：解析发生在提交方父进程（方案①），
+        消费动作 = 携带 Ref 的 submit：解析发生在提交方父进程，
         blob 缺失表现为 submit 同步抛 ``NotFoundError``（Rust
         ``ActantError::NotFound`` 镜像）——本地未命中 + 远端 provider 无此
         hash，均为确定性路径，无轮询窗口。
@@ -312,7 +312,7 @@ class TestRefTransfer:
 
         with actant.use_runtime(rt_b), pytest.raises(NotFoundError):
             # 悬空 hash 必须包成 Ref 对象随参数提交：解析发生在提交方
-            # 父进程（方案①），_materialize_refs 对 Ref 调 value_fetch
+            # 父进程，_materialize_refs 对 Ref 调 value_fetch
             # 才触发取值路径；裸 bytes 参数不会触发解析。
             task(rt.consume_sha256).submit(Ref(_dangling_ref(ref._ref_bytes)))
 

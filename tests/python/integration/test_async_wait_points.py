@@ -107,3 +107,18 @@ def test_cancelled_await_does_not_write_to_cancelled_future() -> None:
         error for error in loop_errors if isinstance(error, asyncio.InvalidStateError)
     ]
     assert invalid_state == [], f"cancelled future was written: {invalid_state!r}"
+
+
+def test_signal_payload_over_control_plane_limit_is_rejected() -> None:
+    """信号载荷超过 actor 报文上限（4 MiB）在入口拒绝。
+
+    信号在已注册 / 缓冲路径上有 2–5 份副本并整体随历史落盘：不设上限会让
+    大信号把峰值内存放大到数百 MB。控制面只承载引用——错误信息引导走
+    Ref/ValueStore 句柄。
+    """
+    with Runtime() as rt:
+        workflow_id = "wf-signal-oversize"
+        _register(rt, [workflow_id])
+        oversized = b"x" * (4 * 1024 * 1024 + 1)
+        with pytest.raises(Exception, match="control-plane"):
+            rt.signal_wait_point(workflow_id, "go", oversized)

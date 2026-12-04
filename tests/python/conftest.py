@@ -35,6 +35,12 @@ _EXTENSION_ROOT = Path(__file__).resolve().parents[2] / "extensions" / "act-ext-
 if str(_EXTENSION_ROOT) not in sys.path:
     sys.path.insert(0, str(_EXTENSION_ROOT))
 
+# CLI 在线命令与 TUI 共享 act-service 的协议辅助函数；测试用 fake client 时
+# 不拉起服务，但仍需能导入这些纯函数。
+_SERVICE_ROOT = Path(__file__).resolve().parents[2] / "extensions" / "act-service"
+if str(_SERVICE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SERVICE_ROOT))
+
 pytest_plugins = ["act_ext_testkit.pytest_plugin"]
 
 # ---------------------------------------------------------------------------

@@ -22,7 +22,6 @@ def _config(*, quotas: dict[str, int], starvation_ms: int = 50) -> _ActantConfig
         payload_signing_key="",
         network=_NetworkConfig(preset="none"),
         max_concurrent_tasks=2,
-        num_worker_processes=2,
         starvation_timeout_ms=starvation_ms,
         node_quotas=quotas,
     )
@@ -34,12 +33,12 @@ class TestQuota:
         rt.start()
         try:
 
-            @task(quota="gpu")
+            @task(needs={"gpu": 1})
             def compute(x: int) -> int:
                 return x
 
             handle = compute.submit(1)
-            with pytest.raises(Exception, match="quota"):
+            with pytest.raises(Exception, match=r"needs=\{gpu=1\}"):
                 handle.result(timeout=30)
         finally:
             rt.stop()
@@ -54,7 +53,7 @@ class TestQuota:
         rt.start()
         try:
 
-            @task(quota="gpu")
+            @task(needs={"gpu": 1})
             def compute(x: int) -> int:
                 return x
 
@@ -62,7 +61,7 @@ class TestQuota:
             def pipeline() -> int:
                 return compute.submit(1).result()
 
-            with pytest.raises(Exception, match="quota"):
+            with pytest.raises(Exception, match=r"needs=\{gpu=1\}"):
                 pipeline()
         finally:
             rt.stop()
@@ -73,7 +72,7 @@ class TestQuota:
         rt.start()
         try:
 
-            @task(tags=["gpu-required"])
+            @task(where=lambda n: n.gpu_required != "")
             def placed(x: int) -> int:
                 return x
 
@@ -81,7 +80,7 @@ class TestQuota:
             def pipeline() -> int:
                 return placed.submit(1).result()
 
-            with pytest.raises(Exception, match="required labels"):
+            with pytest.raises(Exception, match="required placement"):
                 pipeline()
         finally:
             rt.stop()
@@ -92,7 +91,7 @@ class TestQuota:
         rt.start()
         try:
 
-            @task(tags=["never-matches"])
+            @task(where=lambda n: n.never_matches != "")
             def blocked(x: int) -> int:
                 return x
 
@@ -108,7 +107,7 @@ class TestQuota:
         rt.start()
         try:
 
-            @task(quota="gpu")
+            @task(needs={"gpu": 1})
             def timed(tag: str) -> None:
                 with path.open("a", encoding="utf-8") as fh:
                     fh.write(f"{tag} start {time.monotonic()}\n")

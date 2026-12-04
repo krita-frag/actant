@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use actant_core::common::placement::{Placement, Sexp};
 use actant_core::common::{epoch_millis, NodeId, NodeRole};
 use actant_core::runtime::workflow::{
     DefaultRoutePolicy, LabelAffinityRoutePolicy, PeerInfo, RouteCandidate, RouteContext,
@@ -19,19 +20,31 @@ use actant_core::runtime::workflow::{
 };
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 
-fn context(local_slots: u32, required_tags: &[&str]) -> RouteContext {
-    RouteContext {
-        local_max_slots: 4,
-        local_role: NodeRole::Both,
-        local_draining: false,
-        local_available_slots: local_slots,
+fn context(local_slots: u32, required_zone: Option<&str>) -> RouteContext {
+    let placement = match required_zone {
+        None => Placement::default(),
+        Some(zone) => Placement {
+            require: Some(Sexp::List(vec![
+                Sexp::Str("=".into()),
+                Sexp::List(vec![Sexp::Str("label".into()), Sexp::Str("zone".into())]),
+                Sexp::Str(zone.into()),
+            ])),
+            claim: BTreeMap::new(),
+            ..Placement::default()
+        },
+    };
+    RouteContext::new(
+        NodeId::new("local".to_string()),
+        NodeRole::Both,
+        false,
+        local_slots,
+        4,
         // TTL 取最大值：基准运行时长远超真实心跳周期，避免候选在测量中途过期。
-        heartbeat_ttl_ms: u64::MAX,
-        local_labels: BTreeMap::new(),
-        required_tags: required_tags.iter().map(|tag| (*tag).to_string()).collect(),
-        required_quota: None,
-        local_available_quotas: BTreeMap::new(),
-    }
+        u64::MAX,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        placement,
+    )
 }
 
 fn candidates(count: usize) -> Vec<RouteCandidate> {
@@ -52,6 +65,7 @@ fn candidates(count: usize) -> Vec<RouteCandidate> {
                 last_heartbeat_ms: now,
                 labels,
                 available_quotas,
+                platform: None,
             }
         })
         .collect()
@@ -90,8 +104,8 @@ fn bench_route_policies(c: &mut Criterion) {
     // local_fits：本地满足诉求，DefaultRoutePolicy 仍需比较远端最优节点；
     // remote_only：本地不满足，两个策略都必须扫描候选。
     let contexts = [
-        ("local_fits", context(8, &[])),
-        ("remote_only", context(0, &["zone=az-1"])),
+        ("local_fits", context(8, None)),
+        ("remote_only", context(0, Some("az-1"))),
     ];
 
     for peers in [10usize, 100, 500, 1000] {
@@ -160,6 +174,7 @@ fn bench_candidate_build(c: &mut Criterion) {
                             last_heartbeat_ms: info.last_heartbeat_ms,
                             labels: info.labels.clone(),
                             available_quotas: info.available_quotas.clone(),
+                            platform: info.platform.clone(),
                         })
                         .collect();
                     black_box(candidates)

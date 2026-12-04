@@ -27,7 +27,6 @@ def _config() -> _ActantConfig:
         payload_signing_key="",
         network=_NetworkConfig(preset="none"),
         max_concurrent_tasks=2,
-        num_worker_processes=1,
         role="both",
     )
 

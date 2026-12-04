@@ -1,8 +1,11 @@
 """生成并校验公开 API 快照。
 
-快照覆盖三处公开面，任一处的增删都会在 CI 中失败，迫使变更被显式声明：
+快照覆盖以下公开面，任一处的增删都会在 CI 中失败，迫使变更被显式声明：
 
 - ``actant/__init__.py`` 的 ``__all__``
+- 公开子命名空间模块的 ``__all__``
+- 纯 Python 公开类（``Task`` / ``Future`` / ``Submission`` / ``FlowHandle`` /
+  ``Runtime`` / ``Layer`` / ``RunState``）的成员（含同文件基类）
 - ``actant/actant.pyi`` 中每个类的公开方法/属性
 - ``src/py/*.rs`` 中 ``#[pymethods]`` 暴露给 Python 的成员，以及
   ``#[pyclass]`` 结构体上 ``#[pyo3(get)]`` 的字段
@@ -60,17 +63,36 @@ NAMESPACE_MODULES: dict[str, Path] = {
     "actant.driver": ROOT / "actant" / "driver.py",
 }
 
+#: 纯 Python 公开类：``.pyi`` 只覆盖 PyO3 面，这些类的成员不在存根里，
+#: 新增/删除方法同样需要门禁。类名 -> (定义文件, 类名)。
+PYTHON_CLASSES: dict[str, tuple[Path, str]] = {
+    "Task": (ROOT / "actant" / "_internal" / "tasks" / "task.py", "Task"),
+    "Future": (ROOT / "actant" / "_internal" / "tasks" / "result.py", "Future"),
+    "Submission": (ROOT / "actant" / "_internal" / "tasks" / "result.py", "Submission"),
+    "FlowHandle": (ROOT / "actant" / "_internal" / "flow.py", "FlowHandle"),
+    # Runtime 的公开成员分布在同文件 mixin 中；收集器会沿同文件基类合并。
+    "Runtime": (ROOT / "actant" / "_internal" / "runtime.py", "Runtime"),
+    "Layer": (ROOT / "actant" / "_internal" / "runtime.py", "Layer"),
+    "RunState": (ROOT / "actant" / "_internal" / "view.py", "RunState"),
+}
+
 #: 命名空间规模预算。**已冻结**：新增公开名必须先在同类接口中合并或删除同等
 #: 数量（净零规则），否则 ``--check`` 失败；删除整个命名空间后，其名额可在同
 #: 一变更内转移到职责相邻的命名空间。
 NAMESPACE_BUDGETS: dict[str, int] = {
     "actant.tasks": 11,
-    "actant.workflow": 15,
+    # 16：新增 `DefinitionProvider`（可注入定义作用域，多租户/插件宿主共用
+    # 提交、service 校验与 host 重放；既有全局 FLOW_REGISTRY 无法表达作用域）。
+    "actant.workflow": 16,
     "actant.effects": 5,
     "actant.capabilities": 19,
     "actant.exceptions": 23,
     "actant.testkit": 5,
-    "actant.ext": 9,
+    # 12：`NodeView` / `PlacementContext` / `PlacementDecision` 是放置与路由的
+    # 稳定投影；`Pool` 声明本地执行池；`Extension` 提供显式 install/close
+    # 生命周期（无自动发现）；其余为发现、配置与放置策略入口。集群快照由
+    # `Runtime.peers()` + `NodeView.from_peer` 组合得到，不另设公开类型。
+    "actant.ext": 12,
     "actant.driver": 3,
 }
 
@@ -85,6 +107,7 @@ STABILITY_TIERS = ("stable", "advanced", "test-only", "internal")
 SURFACE_TIERS: dict[str, str] = {
     "python_all": "stable",
     "python_namespaces": "stable",
+    "python_classes": "stable",
     "stub_classes": "advanced",
     "pyo3_classes": "advanced",
 }
@@ -127,6 +150,49 @@ def _module_all(path: Path) -> list[str]:
         ):
             return sorted(ast.literal_eval(node.value))
     raise SystemExit(f"{path}: __all__ not found")
+
+
+def _class_members(path: Path, class_name: str) -> list[str]:
+    """收集类及其同文件基类的公开成员；跨文件基类不展开。"""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    classes = {
+        node.name: node for node in tree.body if isinstance(node, ast.ClassDef)
+    }
+
+    def collect(name: str, seen: set[str]) -> set[str]:
+        if name in seen:
+            return set()
+        seen.add(name)
+        node = classes.get(name)
+        if node is None:
+            return set()
+        members: set[str] = set()
+        for base in node.bases:
+            if isinstance(base, ast.Name):
+                members |= collect(base.id, seen)
+        for item in node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not item.name.startswith("_"):
+                    members.add(item.name)
+            elif (
+                isinstance(item, ast.AnnAssign)
+                and isinstance(item.target, ast.Name)
+                and not item.target.id.startswith("_")
+            ):
+                members.add(item.target.id)
+        return members
+
+    if class_name not in classes:
+        raise SystemExit(f"{path}: class {class_name} not found")
+    return sorted(collect(class_name, set()))
+
+
+def _python_class_surface() -> dict[str, list[str]]:
+    """收集纯 Python 公开类的公开成员（方法与非下划线属性，含同文件基类）。"""
+    return {
+        owner: _class_members(path, class_name)
+        for owner, (path, class_name) in PYTHON_CLASSES.items()
+    }
 
 
 def _stub_surface() -> dict[str, list[str]]:
@@ -247,6 +313,7 @@ def build_snapshot() -> dict[str, object]:
         "python_namespaces": {
             name: _module_all(path) for name, path in NAMESPACE_MODULES.items()
         },
+        "python_classes": _python_class_surface(),
         "stub_classes": _stub_surface(),
         "pyo3_classes": _pyo3_surface(),
         "stability": {

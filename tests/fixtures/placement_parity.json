@@ -1,0 +1,32 @@
+{
+  "comment": "where 的跨语言对照数据。Python 测试断言 actant/_internal/placement.py 的 _NODE_ATTRS 与本文件的 node_attrs 完全一致，并逐个编译；Rust 测试断言同一份 node_attrs 与 expressions 都能通过 common::placement 的编译。任一侧增删词汇而未同步本文件时，对应语言的测试失败，避免单侧漂移。",
+  "node_attrs": [
+    {"alias": "id", "wire": "id", "ty": "text", "value": "worker-7"},
+    {"alias": "node_id", "wire": "id", "ty": "text", "value": "worker-7"},
+    {"alias": "os", "wire": "os", "ty": "text", "value": "linux"},
+    {"alias": "arch", "wire": "arch", "ty": "text", "value": "aarch64"},
+    {"alias": "role", "wire": "role", "ty": "text", "value": "worker"},
+    {"alias": "draining", "wire": "draining", "ty": "bool", "value": false},
+    {"alias": "slots", "wire": "slots", "ty": "number", "value": 3},
+    {"alias": "available_slots", "wire": "slots", "ty": "number", "value": 3},
+    {"alias": "max_slots", "wire": "max-slots", "ty": "number", "value": 8}
+  ],
+  "expressions": [
+    ["=", ["label", "gpu"], "a100"],
+    ["!=", ["label", "gpu"], ""],
+    ["in", ["label", "gpu"], ["a100", "h100"]],
+    ["notin", ["label", "gpu"], ["v100"]],
+    ["<", ["resource", "gpu"], 4],
+    ["<=", ["resource", "gpu"], 4],
+    ["!=", ["label", "zone"], "us"],
+    [">=", ["resource", "gpu"], 1],
+    ["glob", ["label", "zone"], "us-*"],
+    ["and", ["label", "gpu"], ["label", "zone"]],
+    ["or", ["label", "gpu"], ["label", "zone"]],
+    ["not", ["label", "maintenance"]],
+    ["=", ["node", "id"], "worker-7"],
+    ["=", ["node", "os"], "linux"],
+    ["=", ["node", "draining"], false],
+    [">=", ["node", "slots"], 1]
+  ]
+}

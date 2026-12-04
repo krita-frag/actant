@@ -11,8 +11,7 @@
 - 架构总览与分层：[docs/architecture/overview.md](docs/architecture/overview.md)
 - ERH 扩展模型：[docs/architecture/erh.md](docs/architecture/erh.md)
 - Worker 与进程隔离：[docs/architecture/worker-model.md](docs/architecture/worker-model.md)
-- 框架契约与 Rust 注入缝：[docs/architecture/framework-contract.md](docs/architecture/framework-contract.md)
-- 扩展缝与执行域边界：[docs/architecture/framework-contract.md](docs/architecture/framework-contract.md)
+- 框架契约（扩展缝与执行域边界）：[docs/architecture/framework-contract.md](docs/architecture/framework-contract.md)
 - 任务 / 工作流 / 能力扩展：[docs/guide/](docs/guide/)
 - 代码约定全文：[docs/contributing/code-style.md](docs/contributing/code-style.md)
 - 文档该写在哪：[docs/contributing/doc-map.md](docs/contributing/doc-map.md)
@@ -54,7 +53,7 @@
 
 - 公共 API 必须有类型注解，使用 `from __future__ import annotations`。
 - 私有实现用 `_` 前缀。
-- 异常层级镜像 Rust `ActantError`，经 `raise_for_kind()` / `raise_for_state()` 抛出。
+- 异常层级镜像 Rust `ActantError`，经 `raise_for_kind()` 抛出。
 - 资源对象实现 `__enter__` / `__exit__` 或使用 `try/finally`。
 - 避免延迟导入，除非为打破循环依赖。
 

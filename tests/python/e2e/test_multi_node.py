@@ -17,7 +17,9 @@ import pytest
 
 import actant
 from actant import Runtime, testkit
+from actant._internal.tasks.frame import decode_result_value
 from actant.tasks import task
+from actant.workflow import DagNodeSpec, DependsOn
 from tests.python._helpers import connect_peers, wait_until
 
 # 模块级状态：用于跟踪 flaky 任务在 worker 线程的调用次数
@@ -205,14 +207,59 @@ class TestCrossNodeTaskExecution:
             return x + y
 
         with actant.use_runtime(rt_a):
-            handle = add.submit_to(
-                rt_b.node_id,
+            handle = add.submit(
                 20,
                 22,
-                endpoint_addr=rt_b.listen_addresses()["endpoint_addr"],
+                target=rt_b.node_id,
+                target_endpoint=rt_b.listen_addresses()["endpoint_addr"],
             )
             result = handle.result(timeout=30.0)
             assert result == 42
+
+    def test_declared_dag_data_dependency_runs_across_nodes(
+        self, submit_only_and_worker_nodes
+    ) -> None:
+        """编排在 node-a、执行全在 node-b：上游结果回灌后内联进下游载荷。
+
+        这是数据依赖唯一的跨节点风险面：内核在**编排者**内存里取上游结果、
+        拼载荷，再发给执行节点。若远端结果回灌的字节与本地不一致（格式/签名
+        包装不同），worker 解 `_DeferredInput` 时会炸——单机用例覆盖不到。
+        """
+        rt_a, _ = submit_only_and_worker_nodes
+
+        @task(name="e2e_deferred_double")
+        def dbl(x: int) -> int:
+            return x * 2
+
+        @task(name="e2e_deferred_add")
+        def add(x: int, y: int) -> int:
+            return x + y
+
+        workflow_id = "e2e-deferred"
+        with actant.use_runtime(rt_a):
+            rt_a.submit_dag(
+                workflow_id,
+                [
+                    DagNodeSpec(dbl, (21,), task_id="a"),
+                    # 数据依赖自动补边：没有 deps=(...)
+                    DagNodeSpec(add, (DependsOn("a"), 100), task_id="b"),
+                ],
+            )
+            assert wait_until(
+                lambda: (rt_a.get_workflow_state_summary(workflow_id) or {}).get("state")
+                in {"Completed", "Failed", "Cancelled"},
+                timeout_s=40.0,
+            ), rt_a.get_workflow_state_summary(workflow_id)
+            state = rt_a.get_workflow_state(workflow_id)
+
+        assert state is not None
+        assert state["state"] == "Completed", state.get("error")
+        results = {
+            tid: decode_result_value(entry["result"])
+            for tid, entry in state["tasks"].items()
+            if entry.get("result")
+        }
+        assert results == {"a": 42, "b": 142}
 
     def test_task_with_retries_succeeds(self, two_nodes, tmp_path) -> None:
         """带重试的任务在临时失败后最终成功。"""
@@ -360,7 +407,7 @@ class TestGossipConvergence:
 
 
 class TestFaultInjection:
-    """M2 故障注入钩子：close_peer / reopen_peer 改变本节点 peer 视图。"""
+    """故障注入钩子：close_peer / reopen_peer 改变本节点 peer 视图。"""
 
     def test_close_peer_removes_and_reopen_restores(self, two_nodes) -> None:
         rt_a, rt_b = two_nodes
@@ -377,7 +424,7 @@ class TestFaultInjection:
 
 
 class TestLabelPlacement:
-    """M1 放置契约：任务 tags 只落到标签匹配的节点；无匹配则 Defer 后 Failed。"""
+    """放置契约：任务的 `where` 只落到标签匹配的节点；无匹配则 Defer 后 Failed。"""
 
     @staticmethod
     def _wait_peer_labels(rt_a: Runtime, node_id: str, expected: dict[str, str]) -> None:
@@ -444,7 +491,7 @@ class TestLabelPlacement:
         rt_a, rt_b = placement_nodes({"engine": "a"}, starvation_ms=30_000)
         self._wait_peer_labels(rt_a, rt_b.node_id, {"engine": "a"})
 
-        @task(tags=["engine=a"], timeout_ms=30_000)
+        @task(where={"engine": "a"}, timeout_ms=30_000)
         def tagged() -> str:
             return "ran-on-engine-a"
 
@@ -455,13 +502,13 @@ class TestLabelPlacement:
         rt_a, rt_b = placement_nodes({"engine": "b"}, starvation_ms=2_000)
         self._wait_peer_labels(rt_a, rt_b.node_id, {"engine": "b"})
 
-        @task(tags=["engine=a"], timeout_ms=30_000)
+        @task(where={"engine": "a"}, timeout_ms=30_000)
         def tagged() -> str:
             return "should-not-run"
 
         with actant.use_runtime(rt_a):
             handle = tagged.submit()
-            with pytest.raises(Exception, match="no node satisfies required labels"):
+            with pytest.raises(Exception, match="no node satisfies required placement"):
                 handle.result(timeout=30)
 
 
@@ -503,7 +550,6 @@ def quota_placement_nodes():
             payload_signing_key="",
             network=_NetworkConfig(preset="local"),
             max_concurrent_tasks=a_slots,
-            num_worker_processes=a_slots,
             # B 心跳被冻结后其条目仍需在 A 的路由视图内保持心跳新鲜。
             failover=_FailoverConfig(
                 failure_timeout_ms=30_000,
@@ -517,7 +563,6 @@ def quota_placement_nodes():
             payload_signing_key="",
             network=_NetworkConfig(preset="local"),
             max_concurrent_tasks=b_slots,
-            num_worker_processes=b_slots,
             node_labels={"node": "b"},
             node_quotas=b_quotas or {},
             starvation_timeout_ms=b_starvation_ms,
@@ -559,7 +604,7 @@ class TestQuotaPlacement:
         构造（A 侧看到的是 B 冻结心跳前的快照）：
         1. A 用标签任务占满唯一槽位，使 A 暂时无法本地执行；
         2. B 上以显式 pin 的任务长时间占用 gpu 配额（A 的视图仍显示可用）；
-        3. A 提交 ``quota="gpu"`` 的任务 → 路由到 B → B 本地扣减失败 → 清空目标；
+        3. A 提交 ``needs={"gpu": 1}`` 的任务 → 路由到 B → B 本地扣减失败 → 清空目标；
         4. A 槽位释放后，B 的重路由把任务转回 A 并成功执行。
 
         若路由目标未被释放，任务会一直钉在 B 轮询，直到 starvation 失败。
@@ -576,7 +621,7 @@ class TestQuotaPlacement:
         hold_abort = tmp_path / "hold_abort"
         compute_started = tmp_path / "compute_started"
 
-        @task(tags=["node=a"], timeout_ms=20_000)
+        @task(where={"node": "a"}, timeout_ms=20_000)
         def occupy_a(path: str) -> None:
             import time as _time
             from pathlib import Path
@@ -584,7 +629,7 @@ class TestQuotaPlacement:
             Path(path).write_text("started", encoding="utf-8")
             _time.sleep(6.5)
 
-        @task(quota="gpu", timeout_ms=25_000)
+        @task(needs={"gpu": 1}, timeout_ms=25_000)
         def hold_gpu(started: str, abort: str) -> str:
             import time as _time
             from pathlib import Path
@@ -595,7 +640,7 @@ class TestQuotaPlacement:
                 _time.sleep(0.05)
             return "released"
 
-        @task(quota="gpu", timeout_ms=25_000)
+        @task(needs={"gpu": 1}, timeout_ms=25_000)
         def compute(path: str) -> str:
             from pathlib import Path
 
@@ -611,11 +656,11 @@ class TestQuotaPlacement:
             # 冻结 B 的对外心跳：A 侧看到的 B 配额与槽位停在空闲快照。
             testkit.delay_heartbeat(rt_b, 60_000)
 
-            hold_handle = hold_gpu.submit_to(
-                rt_b.node_id,
+            hold_handle = hold_gpu.submit(
                 str(hold_started),
                 str(hold_abort),
-                endpoint_addr=rt_b.listen_addresses()["endpoint_addr"],
+                target=rt_b.node_id,
+                target_endpoint=rt_b.listen_addresses()["endpoint_addr"],
             )
             assert wait_until(lambda: hold_started.exists(), timeout_s=10.0), (
                 "hold_gpu did not start on node-b"
@@ -651,7 +696,7 @@ class TestQuotaPlacement:
         hold_end = tmp_path / "hold_end"
         compute_started = tmp_path / "compute_started"
 
-        @task(quota="gpu", timeout_ms=20_000)
+        @task(needs={"gpu": 1}, timeout_ms=20_000)
         def hold_gpu(started: str, ended: str) -> None:
             import time as _time
             from pathlib import Path
@@ -660,7 +705,7 @@ class TestQuotaPlacement:
             _time.sleep(1.5)
             Path(ended).write_text(str(_time.monotonic()), encoding="utf-8")
 
-        @task(quota="gpu", timeout_ms=20_000)
+        @task(needs={"gpu": 1}, timeout_ms=20_000)
         def compute(started: str) -> str:
             import time as _time
             from pathlib import Path
@@ -671,11 +716,11 @@ class TestQuotaPlacement:
         with actant.use_runtime(rt_a):
             # A 未声明 gpu：路由只能转发；冻结 B 心跳使转发目标稳定为 B。
             testkit.delay_heartbeat(rt_b, 60_000)
-            hold_handle = hold_gpu.submit_to(
-                rt_b.node_id,
+            hold_handle = hold_gpu.submit(
                 str(hold_started),
                 str(hold_end),
-                endpoint_addr=rt_b.listen_addresses()["endpoint_addr"],
+                target=rt_b.node_id,
+                target_endpoint=rt_b.listen_addresses()["endpoint_addr"],
             )
             assert wait_until(lambda: hold_started.exists(), timeout_s=10.0), (
                 "hold_gpu did not start on node-b"

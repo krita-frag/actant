@@ -9,7 +9,7 @@ blob 内容约定：worker 结果帧字节原样（``[1B 成功标志][cloudpick
 ## Intrusively-linked 数据流
 
 - 结果侧：父进程 ``_on_task_result`` 发现结果帧超阈值 → store →
-  ``AsyncResult`` 内部持 ``Ref``；``result()`` 透明解析。
+  ``Future`` 内部持 ``Ref``；``result()`` 透明解析。
 - 参数侧：``_collect_dep_ids`` 对大结果保留 ``Ref`` 不取值；
   提交方 ``_submit`` 把 ``Ref`` 解析为 ``_RefArg``（帧内联字节）传给 worker；
   worker 在 ``_execute_with_retries`` 前解哨兵。其余参数由外层 envelope 直接
@@ -18,12 +18,12 @@ blob 内容约定：worker 结果帧字节原样（``[1B 成功标志][cloudpick
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, cast
 
+from actant._internal.base import REF_INLINE_THRESHOLD
 from actant._internal.runtime import _require_runtime, get_current_runtime
-from actant._internal.runtime_base import REF_INLINE_THRESHOLD
-from actant._internal.tasks.helpers import _decode_result_value
+from actant._internal.tasks.frame import decode_result_value as _decode_result_value
 from actant._internal.tasks.walk import walk_args
 from actant.capabilities import VALUE_STORE, ValueStoreReq
 from actant.exceptions import InvalidStateError
@@ -46,15 +46,45 @@ class _RefArg:
         self.payload = payload
 
 
-def _resolve_ref_arg(value: Any) -> Any:
-    """worker 侧解哨兵：``_RefArg`` → 真实参数值（递归容器）。
+class _DeferredInput:
+    """声明式图的数据依赖占位：``index`` 指向派发帧里的上游结果。
 
-    载荷是任务结果帧（``[1B 成功标志][cloudpickle(payload_obj)]``），直接
-    跳过标志解码。
+    与 :class:`_RefArg` 的区别是**谁去取字节**：``_RefArg`` 由提交方父进程
+    取好再内联；本占位只记下标，字节由内核在派发时从前驱结果里搬进帧前缀
+    （``[0x03][n][len,data]...``）。提交时不需要上游已存在——这正是声明式图
+    能一次建图、数据后到的原因。
+
+    模块级类：cloudpickle 按引用序列化，envelope 里只占一个下标。
+    """
+
+    __slots__ = ("index",)
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+
+    def __repr__(self) -> str:  # pragma: no cover - 仅调试
+        return f"_DeferredInput({self.index})"
+
+
+def _resolve_ref_arg(value: Any, inputs: Sequence[bytes] = ()) -> Any:
+    """worker 侧解哨兵（递归容器）：``_RefArg`` / ``_DeferredInput`` → 真实值。
+
+    两者载荷同为任务结果帧（``[1B 成功标志][cloudpickle(payload_obj)]``），
+    直接跳过标志解码。``inputs`` 来自派发帧前缀，下标越界说明提交侧
+    ``DagNode::inputs`` 与载荷占位不一致，显式报错而不是喂一个错值。
     """
     def _resolve(value: Any) -> Any:
         if isinstance(value, _RefArg):
             return _decode_result_value(value.payload)
+        if isinstance(value, _DeferredInput):
+            try:
+                raw = inputs[value.index]
+            except IndexError:  # pragma: no cover - 由内核对齐，防御损坏帧
+                raise IndexError(
+                    f"deferred input {value.index} out of range "
+                    f"({len(inputs)} inputs carried by dispatch frame)"
+                ) from None
+            return _decode_result_value(raw)
         return value
 
     return walk_args(value, _resolve)
@@ -97,7 +127,7 @@ class Ref:
     """内容寻址值引用句柄（公开 API）。
 
     持有 ``BlobRef`` wire 编码（blake3 hash + 来源节点），可跨节点按需拉取。
-    由 ``AsyncResult.ref()``（大结果时）产生，可直接作为下游 ``submit`` 参数
+    由 ``Future.ref()``（大结果时）产生，可直接作为下游 ``submit`` 参数
     （提交方自动解析为帧内联字节）；解析经 ``ValueStore`` capability 分发，
     用户覆盖存储后端时同样生效。
 
@@ -145,7 +175,7 @@ class Ref:
         core = get_current_runtime()
         if core is None or core._rust_core is None:
             raise InvalidStateError("Ref.hash/node requires an active Runtime")
-        return cast(tuple[str, str], core._rust_core.value_ref_parts(self._ref_bytes))
+        return core._rust_core.value_ref_parts(self._ref_bytes)
 
     def __repr__(self) -> str:
         try:

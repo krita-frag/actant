@@ -9,7 +9,7 @@ import pytest
 import actant
 from actant import Runtime
 from actant._internal.runtime import get_current_runtime, use_runtime
-from actant._internal.tasks.async_result import AsyncResult
+from actant._internal.tasks.result import Future
 from actant.actant import _NetworkConfig
 from actant.capabilities import TaskEvent
 from actant.effects import ask
@@ -260,7 +260,7 @@ class TestRuntimeStartRollback:
 
         assert not rt._started, "启动失败不能留下 _started=True"
         assert rt._rust_core is None
-        assert rt._event_batcher is None
+        assert rt._event_grouper is None
         assert rt._terminal is None
         assert get_current_runtime() is None
 
@@ -343,13 +343,13 @@ class TestRuntimeProduction:
         assert network.require_signed_records is False, "调用方传入的配置被就地改写"
         assert rt._config.network.require_signed_records is True
 
-    def test_production_rejects_full_endpoint_addr_in_allowlist(self):
-        """白名单必须是 endpoint id；写成完整地址会永远匹配不上，启动即失败。"""
+    def test_production_rejects_whitespace_in_allowlist(self):
+        """白名单元素是节点身份字符串；含空白/空条目属于配置笔误，启动即失败。"""
         data_dir = tempfile.mkdtemp()
         rt = Runtime.production(
             payload_signing_key="cluster-shared-secret",
             data_dir=data_dir,
-            network=_NetworkConfig(allowed_peer_ids=["deadbeef"]),
+            network=_NetworkConfig(allowed_peer_ids=["node a"]),
         )
         try:
             with pytest.raises(ConfigError, match="allowed_peer_ids"):
@@ -358,11 +358,26 @@ class TestRuntimeProduction:
             rt.stop()
             shutil.rmtree(data_dir, ignore_errors=True)
 
-    def test_production_has_no_name_parameter(self):
-        """生产模式 node_id 取持久身份：name 参数已移除，传入即 TypeError。
+    def test_production_accepts_plain_node_names_in_allowlist(self):
+        """任意非空身份字符串都是合法白名单元素——自定义 fabric 的节点名同样可用。"""
+        data_dir = tempfile.mkdtemp()
+        rt = Runtime.production(
+            payload_signing_key="cluster-shared-secret",
+            data_dir=data_dir,
+            network=_NetworkConfig(allowed_peer_ids=["node-a", "node-b"]),
+        )
+        try:
+            rt.start()
+        finally:
+            rt.stop()
+            shutil.rmtree(data_dir, ignore_errors=True)
 
-        守卫防止重新引入 name——显式 name 会让 node_id 背离 endpoint id，
-        破坏生产安全约束（require_signed_records 要求 node_id == endpoint id）。
+    def test_production_has_no_name_parameter(self):
+        """生产模式 node_id 取持久身份：不接受 ``name`` 参数，传入即 TypeError。
+
+        守卫防止重新引入 name——生产模式 node_id 必须取自持久身份
+        （endpoint id），保证跨重启稳定且与传输层身份一致，可登记进
+        allowed_peer_ids。
         """
         with pytest.raises(TypeError, match="name"):
             Runtime.production(
@@ -436,7 +451,7 @@ class TestNetworkPresetSelection:
 
 
 class TestCancelTask:
-    """``Runtime.cancel_task`` 与 ``AsyncResult.cancel`` 共用同一份取消协议。"""
+    """``Runtime.cancel_task`` 与 ``Future.cancel`` 共用同一份取消协议。"""
 
     def test_cancel_task_logs_warning_when_rust_cancel_fails(self, caplog):
         import logging
@@ -447,7 +462,7 @@ class TestCancelTask:
 
         rt = Runtime()
         rt._rust_core = _BoomCore()
-        handle = AsyncResult("t-1")
+        handle = Future("t-1")
         rt._tasks["t-1"] = handle
         with caplog.at_level(logging.WARNING, logger="actant.runtime"):
             assert rt.cancel_task("t-1") is True
@@ -475,7 +490,7 @@ class TestCancelTask:
         rt = Runtime()
         core = _RecordingCore()
         rt._rust_core = core
-        rt._tasks["t-1"] = AsyncResult("t-1", workflow_id="wf-1")
+        rt._tasks["t-1"] = Future("t-1", workflow_id="wf-1")
         assert rt.cancel_task("t-1") is True
         assert core.cancelled == ["t-1"]
         assert core.broadcast == [("t-1", "wf-1")]
@@ -487,46 +502,20 @@ class TestCancelTask:
         assert not rt._is_cancelled("missing")
 
 
-def test_stop_waits_for_auto_resume_thread(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``stop()`` 必须等后台 auto_resume 重放结束再释放 Rust core。
-
-    重放会执行用户 flow 代码并重新派发任务；若 stop() 不 join，线程仍持有
-    Runtime 引用，可能在 core 关停后继续提交任务。
-    """
-    import time
-
-    rt = Runtime()
-
-    def _slow_host_flows(*args: object, **kwargs: object) -> list[object]:
-        time.sleep(0.4)
-        return []
-
-    monkeypatch.setattr(rt, "host_flows", _slow_host_flows)
-    rt.start(auto_resume=True)
-    thread = rt._auto_resume_thread
-    assert thread is not None
-    # 确认线程已进入重放（避免 stop 抢在线程启动前返回造成的假绿）。
-    deadline = time.monotonic() + 2.0
-    while not thread.is_alive() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    rt.stop()
-    assert not thread.is_alive(), (
-        "stop() 返回后 auto_resume 线程仍在跑，可能访问已释放的 Rust core"
-    )
-
-
 class TestResultFrameClassification:
     """结果帧分类必须把**任何**解码异常转成失败终态。
 
     解码失败若逃出结果回调，Rust 结果泵会丢弃该次事件，句柄与编排工作流
-    永久停在 pending。旧实现只捕获 UnpicklingError/ValueError/TypeError，
-    模块缺失抛出的 ModuleNotFoundError 会逃逸。
+    永久停在 pending。只捕获 UnpicklingError/ValueError/TypeError 不足以覆盖
+    模块缺失抛出的 ModuleNotFoundError。
     """
 
     def test_success_frame_is_completed(self) -> None:
         import cloudpickle
 
-        from actant._internal.runtime import _classify_result_frame
+        from actant._internal.tasks.frame import (
+            classify_result_frame as _classify_result_frame,
+        )
         from actant._internal.tasks.helpers import RESULT_FLAG_SUCCESS
 
         kind, value, error_text = _classify_result_frame(
@@ -537,7 +526,9 @@ class TestResultFrameClassification:
 
     def test_success_frame_does_not_decode_payload(self) -> None:
         """成功标志已足够分类；损坏的载荷留给后续按需解码路径报错。"""
-        from actant._internal.runtime import _classify_result_frame
+        from actant._internal.tasks.frame import (
+            classify_result_frame as _classify_result_frame,
+        )
         from actant._internal.tasks.helpers import RESULT_FLAG_SUCCESS
 
         raw = RESULT_FLAG_SUCCESS + b"\x80\x04cmodule_does_not_exist\nClass\n."
@@ -545,62 +536,139 @@ class TestResultFrameClassification:
 
     def test_result_ref_frame_is_completed_without_fetch(self) -> None:
         """引用帧恒为已完成：分类阶段不拉取 blob（控制面只传引用）。"""
-        from actant._internal.runtime import _classify_result_frame
-        from actant._internal.tasks.helpers import _make_result_ref
+        from actant._internal.tasks.frame import (
+            classify_result_frame as _classify_result_frame,
+        )
+        from actant._internal.tasks.frame import make_result_ref
 
-        ref_frame = _make_result_ref(b"blobref-bytes")
+        ref_frame = make_result_ref(b"blobref-bytes")
         assert _classify_result_frame("t-1", ref_frame) == ("completed", None, "")
 
     def test_result_ref_frame_roundtrip(self) -> None:
         """引用帧 = 引用标志 + BlobRef wire 字节，可无损取回。"""
-        from actant._internal.tasks.helpers import (
+        from actant._internal.tasks.frame import (
             RESULT_FLAG_REF,
-            _is_result_ref,
-            _make_result_ref,
+            is_result_ref,
+            make_result_ref,
         )
 
         ref_bytes = b"blobref-bytes"
-        frame = _make_result_ref(ref_bytes)
+        frame = make_result_ref(ref_bytes)
         assert frame[:1] == RESULT_FLAG_REF
-        assert _is_result_ref(frame)
+        assert is_result_ref(frame)
         assert frame[1:] == ref_bytes
-        assert not _is_result_ref(b"blobref-bytes")
+        assert not is_result_ref(b"blobref-bytes")
 
     def test_cancelled_frame_is_cancelled(self) -> None:
         import cloudpickle
 
-        from actant._internal.runtime import _classify_result_frame
-        from actant._internal.tasks.helpers import RESULT_FLAG_FAILURE
+        from actant._internal.tasks.frame import (
+            classify_result_frame as _classify_result_frame,
+        )
+        from actant._internal.tasks.frame import (
+            make_failure_frame,
+        )
         from actant.exceptions import TaskCancelledError
 
-        kind, value, _ = _classify_result_frame(
-            "t-1", RESULT_FLAG_FAILURE + cloudpickle.dumps(TaskCancelledError("stop"))
+        frame = make_failure_frame(
+            "TaskCancelledError: stop", cloudpickle.dumps(TaskCancelledError("stop"))
         )
+        kind, value, _ = _classify_result_frame("t-1", frame)
         assert kind == "cancelled"
         assert value is None
 
     def test_business_failure_frame_preserves_exception(self) -> None:
         import cloudpickle
 
-        from actant._internal.runtime import _classify_result_frame
-        from actant._internal.tasks.helpers import RESULT_FLAG_FAILURE
+        from actant._internal.tasks.frame import (
+            classify_result_frame as _classify_result_frame,
+        )
+        from actant._internal.tasks.frame import (
+            make_failure_frame,
+        )
 
         exc = ValueError("boom")
-        kind, value, error_text = _classify_result_frame(
-            "t-1", RESULT_FLAG_FAILURE + cloudpickle.dumps(exc)
-        )
+        frame = make_failure_frame("ValueError: boom", cloudpickle.dumps(exc))
+        kind, value, error_text = _classify_result_frame("t-1", frame)
         assert kind == "failed"
         assert isinstance(value, ValueError)
         assert error_text == "ValueError: boom"
 
     def test_decode_failure_outside_legacy_catch_set_becomes_failed(self) -> None:
-        from actant._internal.runtime import _classify_result_frame
-        from actant._internal.tasks.helpers import RESULT_FLAG_FAILURE
+        from actant._internal.tasks.frame import (
+            classify_result_frame as _classify_result_frame,
+        )
+        from actant._internal.tasks.frame import (
+            make_failure_frame,
+        )
 
         # 引用不存在的模块：cloudpickle.loads 抛 ModuleNotFoundError，
-        # 不在旧实现的捕获集合内。
-        raw = RESULT_FLAG_FAILURE + b"\x80\x04cmodule_does_not_exist\nClass\n."
+        # 必须同样归类为失败终态。
+        raw = make_failure_frame(
+            "ImportError: module_does_not_exist",
+            b"\x80\x04cmodule_does_not_exist\nClass\n.",
+        )
         kind, value, error_text = _classify_result_frame("t-1", raw)
         assert kind == "failed"
         assert "undecodable result for task 't-1'" in error_text
         assert value == error_text
+
+
+class TestPendingNodesMerge:
+    """`pending_nodes` 的合并逻辑：上游明细原样透出，延后原因按 task_id 并入。
+
+    引擎侧只给"未开始节点 + 未满足上游"，延后原因在 Worker 侧，两处都不含
+    任务结果；这层合并的形状（字段名、None 语义）是调用方真正消费的契约。
+    """
+
+    class _Core:
+        def __init__(self, rows: list[dict[str, object]] | None) -> None:
+            self.rows = rows
+
+        def _pending_nodes(self, workflow_id: str) -> list[dict[str, object]] | None:
+            return self.rows
+
+        def deferred_tasks(self) -> list[dict[str, object]]:
+            return [
+                {
+                    "task_id": "b",
+                    "reason": "no node satisfies required placement",
+                    "waited_ms": 250,
+                }
+            ]
+
+    def _runtime(self, monkeypatch, rows: list[dict[str, object]] | None):
+        rt = Runtime.__new__(Runtime)
+        core = self._Core(rows)
+        monkeypatch.setattr(rt, "_require_core", lambda: core)
+        return rt
+
+    def test_merges_defer_reason_by_task_id(self, monkeypatch) -> None:
+        rows = [
+            {
+                "task_id": "a",
+                "name": "first",
+                "waiting_on": [{"task_id": "root", "state": "failed"}],
+            },
+            {"task_id": "b", "name": "second", "waiting_on": []},
+        ]
+        assert self._runtime(monkeypatch, rows).pending_nodes("wf") == [
+            {
+                "task_id": "a",
+                "name": "first",
+                "waiting_on": [{"task_id": "root", "state": "failed"}],
+                "reason": None,
+                "waited_ms": None,
+            },
+            {
+                "task_id": "b",
+                "name": "second",
+                "waiting_on": [],
+                "reason": "no node satisfies required placement",
+                "waited_ms": 250,
+            },
+        ]
+
+    def test_unknown_workflow_is_none_and_empty_stays_empty(self, monkeypatch) -> None:
+        assert self._runtime(monkeypatch, None).pending_nodes("wf") is None
+        assert self._runtime(monkeypatch, []).pending_nodes("wf") == []

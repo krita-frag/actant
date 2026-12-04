@@ -43,7 +43,6 @@ fn make_runtime(node_id: &str) -> (Runtime, Arc<MockTransport>) {
         result_feed,
         result_rx,
         dispatcher,
-        None,
     );
     (rt, transport)
 }
@@ -207,4 +206,165 @@ fn task_dispatcher_accessor_returns_handle() {
     let rt = make_runtime_only("node-G");
     // 仅验证访问器返回的句柄可调用 shutdown 而不 panic。
     rt.task_dispatcher().shutdown();
+}
+
+// ───────────────────────── submit_job 接线测试 ─────────────────────────
+
+/// 记录入队任务的调度器桩：`dequeue_batch` 恒为空，任务留在记录里供断言。
+///
+/// 仅编译进测试产物；`with_scheduler` 注入后经 `RuntimeBuilder` 真实接管，
+/// 确保 `submit_job` 走的是生产装配的 Worker 调度入口。
+#[derive(Default)]
+struct RecordingScheduler {
+    enqueued: parking_lot::Mutex<Vec<crate::common::TaskDefinition>>,
+}
+
+#[async_trait::async_trait]
+impl crate::runtime::workflow::Scheduler for RecordingScheduler {
+    async fn enqueue(
+        &self,
+        task: crate::common::TaskDefinition,
+    ) -> std::result::Result<(), crate::common::ActantError> {
+        self.enqueued.lock().push(task);
+        Ok(())
+    }
+
+    async fn enqueue_batch(
+        &self,
+        tasks: Vec<crate::common::TaskDefinition>,
+    ) -> std::result::Result<(), crate::runtime::workflow::EnqueueFailure> {
+        self.enqueued.lock().extend(tasks);
+        Ok(())
+    }
+
+    async fn dequeue_batch(
+        &self,
+        _limit: usize,
+    ) -> std::result::Result<Vec<crate::common::TaskDefinition>, crate::common::ActantError> {
+        Ok(Vec::new())
+    }
+
+    async fn remove_workflow_tasks(&self, _workflow_id: &crate::common::WorkflowId) -> usize {
+        0
+    }
+}
+
+#[tokio::test]
+async fn submit_job_enqueues_with_local_origin_through_builder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node_id = NodeId::from("node-submit-job".to_string());
+    let mut mock = MockTransport::new("node-submit-job");
+    mock.local_peer_id = node_id.as_str().to_string();
+    let scheduler = Arc::new(RecordingScheduler::default());
+
+    let runtime =
+        crate::runtime::builder::RuntimeBuilder::new(node_id.clone(), ActantConfig::default())
+            .with_data_dir(dir.path().to_string_lossy().into_owned())
+            .with_transport(Arc::new(mock))
+            .with_scheduler(scheduler.clone())
+            .with_task_dispatcher(hermetic_dispatcher())
+            .build()
+            .await
+            .expect("build with injected scheduler");
+
+    let mut task = crate::test_support::contract_task("job-1", 0);
+    task.id = crate::common::TaskId::from("job-1");
+    // 调用方给出的陈旧源信息必须被本地节点覆盖，否则结果会投递到错误节点。
+    task.origin_node = Some(NodeId::from("stale-origin".to_string()));
+    task.origin_endpoint_addr = None;
+    task.payload = b"opaque-job-payload".to_vec();
+
+    let task_id = runtime
+        .submit_job(task)
+        .await
+        .expect("submit_job should enqueue");
+    assert_eq!(task_id.as_str(), "job-1");
+
+    {
+        let enqueued = scheduler.enqueued.lock();
+        assert_eq!(enqueued.len(), 1, "exactly one task must be enqueued");
+        let job = &enqueued[0];
+        assert_eq!(job.id.as_str(), "job-1");
+        assert_eq!(
+            job.origin_node.as_ref().map(NodeId::as_str),
+            Some(node_id.as_str()),
+            "origin_node must be the local node"
+        );
+        assert_eq!(
+            job.origin_endpoint_addr.as_deref(),
+            Some(node_id.as_str()),
+            "missing origin_endpoint_addr must be filled from the local transport"
+        );
+        assert_eq!(job.payload, b"opaque-job-payload");
+    }
+
+    // 调用方显式给出的 endpoint 必须原样保留，不能被本地地址覆盖。
+    let mut explicit = crate::test_support::contract_task("job-2", 0);
+    explicit.id = crate::common::TaskId::from("job-2");
+    explicit.origin_endpoint_addr = Some("custom-endpoint".to_string());
+    runtime
+        .submit_job(explicit)
+        .await
+        .expect("submit_job should enqueue explicit endpoint");
+
+    {
+        let enqueued = scheduler.enqueued.lock();
+        assert_eq!(enqueued.len(), 2, "both jobs must be enqueued");
+        assert_eq!(
+            enqueued[1].origin_endpoint_addr.as_deref(),
+            Some("custom-endpoint"),
+            "caller-provided origin_endpoint_addr must be preserved"
+        );
+    }
+
+    runtime.shutdown().await.expect("shutdown ok");
+}
+
+#[tokio::test]
+async fn submit_job_without_worker_returns_invalid_state() {
+    let rt = make_runtime_only("node-no-worker");
+    let task = crate::test_support::contract_task("job-2", 0);
+    let err = rt
+        .submit_job(task)
+        .await
+        .expect_err("no worker must reject");
+    assert!(
+        matches!(err, ActantError::InvalidState(_)),
+        "expected InvalidState, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn submit_job_rejects_workflow_task() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node_id = NodeId::from("node-submit-wf".to_string());
+    let mut mock = MockTransport::new("node-submit-wf");
+    mock.local_peer_id = node_id.as_str().to_string();
+    let scheduler = Arc::new(RecordingScheduler::default());
+
+    let runtime = crate::runtime::builder::RuntimeBuilder::new(node_id, ActantConfig::default())
+        .with_data_dir(dir.path().to_string_lossy().into_owned())
+        .with_transport(Arc::new(mock))
+        .with_scheduler(scheduler.clone())
+        .with_task_dispatcher(hermetic_dispatcher())
+        .build()
+        .await
+        .expect("build with injected scheduler");
+
+    let mut task = crate::test_support::contract_task("wf-task", 0);
+    task.workflow_id = Some(crate::common::WorkflowId::from("wf-1".to_string()));
+    let err = runtime
+        .submit_job(task)
+        .await
+        .expect_err("workflow task must be rejected");
+    assert!(
+        matches!(err, ActantError::Task(_)),
+        "expected Task error, got: {err:?}"
+    );
+    assert!(
+        scheduler.enqueued.lock().is_empty(),
+        "rejected task must not reach the scheduler"
+    );
+
+    runtime.shutdown().await.expect("shutdown ok");
 }

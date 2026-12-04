@@ -5,7 +5,7 @@ import pytest
 
 import actant
 from actant import Runtime
-from actant.tasks import AsyncResult
+from actant.tasks import Future
 
 
 def test_runtime_registers_builtin_capabilities() -> None:
@@ -25,21 +25,31 @@ def test_layer_chain_and_handlers() -> None:
     assert rt.handlers("MyRouter") == [h]
 
 
-def test_layer_remove() -> None:
+def test_layer_chain_appends_in_order() -> None:
+    """同一 capability 多次 chain 按注册顺序累积，Layer 与 Runtime 视图一致。"""
     rt = Runtime()
-    def h(x: object) -> object:
+    layer = rt.layer("MyRouter", kind="ask")
+
+    def h1(x: object) -> object:
         return x
-    rt.layer("MyRouter", kind="ask").chain(h)
-    assert rt.layer("MyRouter").remove(h) is True
-    assert rt.layer("MyRouter").remove(h) is False
+
+    def h2(x: object) -> object:
+        return x
+
+    layer.chain(h1)
+    rt.chain("MyRouter", h2)
+    assert rt.handlers("MyRouter") == [h1, h2]
+    assert layer.handlers() == rt.handlers("MyRouter")
 
 
-def test_layer_clear() -> None:
+def test_layer_handlers_return_copy() -> None:
+    """Layer.handlers 返回副本：外部修改不得影响 Runtime 内部注册表。"""
     rt = Runtime()
-    rt.layer("MyRouter", kind="ask").chain(lambda x: x)
-    rt.chain("MyRouter", lambda x: x)
-    assert rt.layer("MyRouter").clear() == 2
-    assert len(rt.handlers("MyRouter")) == 0
+    layer = rt.layer("MyRouter", kind="ask")
+    layer.chain(lambda x: x)
+    snapshot = layer.handlers()
+    snapshot.clear()
+    assert len(rt.handlers("MyRouter")) == 1
 
 
 def test_custom_capability_requires_kind() -> None:
@@ -69,18 +79,18 @@ def test_capability_meta_unknown() -> None:
 
 def test_register_task() -> None:
     rt = Runtime()
-    handle = AsyncResult("t1")
+    handle = Future("t1")
     rt._register_task("t1", handle)
-    assert rt._list_tasks() == ["t1"]
-    assert rt._get_task("t1") is handle
+    assert rt.list_tasks() == ["t1"]
+    assert rt.get_task("t1") is handle
 
 
 def test_unregister_task() -> None:
     rt = Runtime()
-    handle = AsyncResult("t1")
+    handle = Future("t1")
     rt._register_task("t1", handle)
     assert rt._unregister_task("t1") is True
-    assert rt._list_tasks() == []
+    assert rt.list_tasks() == []
     assert rt._unregister_task("t1") is False
 
 
@@ -99,7 +109,7 @@ def test_cancel_task_unknown() -> None:
 
 def test_cancel_task_completed() -> None:
     rt = Runtime()
-    handle = AsyncResult("t1")
+    handle = Future("t1")
     handle._set_result(1)
     rt._register_task("t1", handle)
     assert rt.cancel_task("t1") is False

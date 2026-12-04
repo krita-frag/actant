@@ -117,7 +117,7 @@ async fn blob_roundtrip_with_direct_protocol_coexistence() {
     // 直连协议：请求-响应完整往返，返回约定的 Error 变体。
     let response = tokio::time::timeout(
         Duration::from_secs(10),
-        alice.send_direct_request(bob_addr.as_str(), DirectRequest::Ping),
+        alice.send_direct_request(bob_addr.as_str(), &DirectRequest::Ping),
     )
     .await
     .expect("direct request must not hang");
@@ -411,4 +411,116 @@ async fn blob_fetch_with_idle_timeout_roundtrip_unaffected() {
     let (computed, total, _) = drain(&mut fetch).await;
     assert_eq!(total, data.len());
     assert_eq!(computed, blake3::hash(&data));
+}
+
+// ─────────────────── 自定义 BlobStream：fabric 无 iroh 也能交付大结果 ───────────────────
+
+/// 把固定字节按块交付的假数据源：块序列在构造期给定，可带一次错误块。
+struct ScriptedStream {
+    chunks: std::collections::VecDeque<Result<Option<Bytes>>>,
+    total: u64,
+    closed: bool,
+    finished: bool,
+}
+
+impl ScriptedStream {
+    fn new(chunks: Vec<Result<Option<Bytes>>>, total: u64) -> Self {
+        Self {
+            chunks: chunks.into(),
+            total,
+            closed: false,
+            finished: false,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStream for ScriptedStream {
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>> {
+        if self.finished {
+            return Ok(None);
+        }
+        match self.chunks.pop_front() {
+            Some(Ok(Some(bytes))) => Ok(Some(bytes)),
+            Some(Ok(None)) | None => {
+                self.finished = true;
+                Ok(None)
+            }
+            Some(Err(e)) => {
+                self.finished = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn total_size(&self) -> u64 {
+        self.total
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+    }
+}
+
+/// `BlobFetch::from_stream` 交付全部块后返回 `None`，`total_size` 透传。
+///
+/// 这条断言锁住的是「`Transport::blob_fetch` 不再只能由 iroh 实现」：任何
+/// fabric 交出自己的数据源即可承载大结果。
+#[tokio::test]
+async fn blob_fetch_from_stream_delivers_chunks_then_eof() {
+    let mut fetch = BlobFetch::from_stream(Box::new(ScriptedStream::new(
+        vec![
+            Ok(Some(Bytes::from_static(b"aaa"))),
+            Ok(Some(Bytes::from_static(b"bb"))),
+            Ok(None),
+        ],
+        5,
+    )));
+    assert_eq!(fetch.total_size(), 5);
+
+    let mut out = Vec::new();
+    while let Some(chunk) = fetch.next_chunk().await {
+        out.extend_from_slice(&chunk.expect("chunk must be ok"));
+    }
+    assert_eq!(out, b"aaabb");
+    // 结束后再次调用仍是 None（不 panic、不复活）。
+    assert!(fetch.next_chunk().await.is_none());
+}
+
+/// 错误块之后必须收敛为结束态：上层 `while let Some(..)` 循环不会在错误上死转。
+#[tokio::test]
+async fn blob_fetch_from_stream_error_terminates_stream() {
+    let mut fetch = BlobFetch::from_stream(Box::new(ScriptedStream::new(
+        vec![
+            Ok(Some(Bytes::from_static(b"x"))),
+            Err(ActantError::Network("fake stream failure".into())),
+        ],
+        1,
+    )));
+    assert!(fetch.next_chunk().await.expect("first chunk").is_ok());
+    let err = fetch
+        .next_chunk()
+        .await
+        .expect("error chunk must be surfaced")
+        .expect_err("second chunk is an error");
+    assert!(err.to_string().contains("fake stream failure"), "{err}");
+    assert!(
+        fetch.next_chunk().await.is_none(),
+        "stream must be finished after an error chunk"
+    );
+}
+
+/// `close` 幂等且会通知数据源；drop 也走同一条路径。
+#[tokio::test]
+async fn blob_fetch_close_is_idempotent() {
+    let mut fetch = BlobFetch::from_stream(Box::new(ScriptedStream::new(
+        vec![Ok(Some(Bytes::from_static(b"y")))],
+        1,
+    )));
+    fetch.close();
+    fetch.close();
+    assert!(
+        fetch.next_chunk().await.is_none(),
+        "closed fetch must not deliver chunks"
+    );
 }

@@ -16,6 +16,11 @@
 | 协议版本 | wire 常量 + `CHANGELOG.md` | [框架契约](../architecture/framework-contract.md) | 分散在注释里 |
 | 变更历史 | `CHANGELOG.md` | 发布说明 | 每个页面各写一份 |
 
+**被认可的分层例外**：`actant/cli.py` 的 `inspect` / `tui` / `bundle` 子命令
+在函数体内惰性导入 `act_ext_service` / `act_ext_tui`（缺包时报错引导安装）。
+这是唯一被认可的核心包 → 扩展方向依赖，靠 `test_extension_boundary.py` 的
+AST 门禁限制在 CLI 入口；不要在核心包其它位置仿效。
+
 ## 注释与文档的分工
 
 源码注释只写**离开这行代码就会误解**的内容，其余一律进文档，注释留指针：
@@ -55,7 +60,7 @@
 
 ## Rust 文档覆盖现状
 
-`missing_docs` 尚未作为 CI 门禁启用：公开项缺口随代码演进变化（下方统计命令实时输出为准，2026-11-20 实测约 566 处），一次性补齐会产生无法评审的改动。分阶段计划：
+`missing_docs` 尚未作为 CI 门禁启用：公开项缺口随代码演进变化（以下方统计命令的实时输出为准），一次性补齐会产生无法评审的改动。分阶段计划：
 
 1. 先补 `actant-common`（`common/model.rs`、`common/wire.rs`、`common/config.rs` 占多数），补齐后在 `crates/actant-common/src/lib.rs` 加 `#![warn(missing_docs)]`。
 2. 再按模块推进 `actant-core`（`runtime/capability`、`runtime/workflow`、`metrics` 优先），全部清零后启用 crate 级 lint。

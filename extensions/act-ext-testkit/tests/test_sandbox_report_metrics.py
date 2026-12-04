@@ -124,3 +124,24 @@ def test_performance_sampler_lifecycle_errors() -> None:
     sampler.stop()
     with pytest.raises(ValueError):
         sampler.record_latency_ms(-1.0)
+
+
+def test_sandbox_exit_with_keep_still_runs_callbacks(tmp_path: Path) -> None:
+    """`keep=True` 只豁免根目录清理，绝不能豁免已登记的回调。
+
+    若 `__exit__` 在 keep 分支直接标记已清理并跳过回调，活着的子进程组
+    （由 track_cleanup 的停进程回调负责）会泄漏到测试会话之外。
+    """
+    root = tmp_path / "kept-exit"
+    root.mkdir()
+    (root / "marker").write_text("x")
+    box = Sandbox("kept-exit", root=root, keep=True)
+    calls: list[str] = []
+    box.track_cleanup(lambda: calls.append("stop-children"))
+    with box:
+        pass
+    assert calls == ["stop-children"], "keep 分支仍须执行已登记回调"
+    assert root.exists(), "keep 分支保留根目录"
+    # 退出后的显式 cleanup 不再重复执行回调（已清理）。
+    box.cleanup()
+    assert calls == ["stop-children"]

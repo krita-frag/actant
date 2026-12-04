@@ -6,12 +6,11 @@
 //! 类型职责表、子模块结构与定位约束见 `docs/architecture/overview.md`。
 
 pub mod mailbox;
-pub mod runtime;
 pub mod system;
+pub mod traits;
 
-pub use mailbox::MailboxRegistry;
-pub use runtime::{Actor, ActorContext};
 pub use system::ActorSystem;
+pub use traits::{Actor, ActorContext};
 
 #[cfg(test)]
 #[path = "../../../../../tests/rust/unit/runtime/actor.rs"]

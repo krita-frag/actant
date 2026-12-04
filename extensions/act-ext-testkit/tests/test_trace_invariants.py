@@ -8,8 +8,7 @@ from act_ext_testkit import (
     TraceRecorder,
     Violation,
     assert_all_terminal,
-    assert_lifecycle_valid,
-    assert_no_duplicate_execution,
+    assert_invariants,
     assert_trace_order,
     check_trace,
 )
@@ -20,9 +19,9 @@ def test_valid_lifecycle_has_no_violations() -> None:
     trace.record("worker", "started", task_id="t1", attempt=1)
     trace.record("worker", "completed", task_id="t1", attempt=1)
     assert check_trace(trace) == []
-    assert_lifecycle_valid(trace)
+    assert_invariants(trace)
     assert_all_terminal(trace)
-    assert_no_duplicate_execution(trace)
+    assert_invariants(trace)
     assert_trace_order(trace)
     assert trace.terminal_state("t1") == "completed"
 
@@ -35,7 +34,7 @@ def test_duplicate_terminal_is_reported() -> None:
     violations = check_trace(trace)
     assert any(v.code == "terminal_duplicate" for v in violations)
     with pytest.raises(InvariantViolation):
-        assert_lifecycle_valid(trace)
+        assert_invariants(trace)
 
 
 def test_terminal_without_start_is_reported() -> None:
@@ -50,7 +49,7 @@ def test_partial_trace_allows_terminal_without_start() -> None:
     trace = TraceRecorder(partial=True)
     trace.record("a", "completed", task_id="t1")
     assert check_trace(trace) == []
-    assert_lifecycle_valid(trace)
+    assert_invariants(trace)
     assert_trace_order(trace)
     assert any(
         v.code == "terminal_without_start"
@@ -65,7 +64,7 @@ def test_duplicate_execution_without_retry_is_reported() -> None:
     trace.record("worker", "completed", task_id="t1")
     assert any(v.code == "duplicate_execution" for v in check_trace(trace))
     with pytest.raises(InvariantViolation):
-        assert_no_duplicate_execution(trace)
+        assert_invariants(trace)
 
 
 def test_retry_explains_multiple_starts() -> None:
@@ -75,7 +74,7 @@ def test_retry_explains_multiple_starts() -> None:
     trace.record("worker", "started", task_id="t1", attempt=1)
     trace.record("worker", "completed", task_id="t1", attempt=1)
     assert check_trace(trace) == []
-    assert_no_duplicate_execution(trace)
+    assert_invariants(trace)
 
 
 def test_bad_retry_order_is_reported() -> None:

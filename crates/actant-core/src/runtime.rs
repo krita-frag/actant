@@ -13,19 +13,22 @@
 //! - [`blobs`] 提供内容寻址 blob 存取与流式传输原语。
 //! - [`workflow`] 在上述基础上实现 DAG 编排、Worker 执行、调度与 failover。
 //! - [`dispatcher`] 是 Worker 调用本地任务 handler 的最后一跳。
+//! - [`pool`] 按任务放置声明把执行分发路由到多个本地执行池。
 //! - [`events`] 提供任务结果 correctness 通道（`TaskResultFeed`）与观测 tap（`EventTap`）。
 
 pub mod actor;
-pub mod batch;
 pub mod blobs;
 pub mod builder;
 pub mod capability;
 pub mod context;
 pub mod dispatcher;
 pub mod events;
+pub mod layout;
 pub mod network;
+pub mod pool;
 pub mod quota;
 pub mod state;
+pub mod submission;
 pub mod workflow;
 
 pub use context::Runtime;

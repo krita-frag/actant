@@ -33,6 +33,7 @@ def _definition(
     version: int = 3,
     timeout_ms: int = 1_000,
     failure_strategy: str | None = "continue",
+    where_expr: list[Any] | None = None,
 ) -> FlowDefinition:
     return FlowDefinition(
         name=name,
@@ -40,6 +41,7 @@ def _definition(
         version=version,
         timeout_ms=timeout_ms,
         failure_strategy=failure_strategy,
+        where_expr=where_expr,
     )
 
 
@@ -61,6 +63,66 @@ def test_hash_ignores_deployment_path_and_line_offset() -> None:
     assert definition_hash(_definition(func=first)) == definition_hash(
         _definition(func=shifted)
     )
+
+
+def test_hash_is_sensitive_to_default_arguments() -> None:
+    """默认参数改变行为但不进 `co_consts`，必须参与指纹。"""
+
+    def sample(value: int = 1) -> int:
+        return value + 1
+
+    before = definition_hash(_definition(func=sample))
+    sample.__defaults__ = (2,)
+    after = definition_hash(_definition(func=sample))
+    assert before != after
+
+
+def test_hash_is_sensitive_to_keyword_defaults() -> None:
+    def sample(*, value: int = 1) -> int:
+        return value + 1
+
+    before = definition_hash(_definition(func=sample))
+    sample.__kwdefaults__ = {"value": 2}
+    after = definition_hash(_definition(func=sample))
+    assert before != after
+
+
+def test_hash_is_sensitive_to_where_expr() -> None:
+    first = _definition(where_expr=["=", ["label", "pool"], "a"])
+    second = _definition(where_expr=["=", ["label", "pool"], "b"])
+    assert definition_hash(first) != definition_hash(second)
+    assert definition_hash(first) == definition_hash(
+        _definition(where_expr=["=", ["label", "pool"], "a"])
+    )
+
+
+def test_hash_is_sensitive_to_closure_values() -> None:
+    """闭包 cell 的实际值影响行为，必须参与指纹（且同值稳定）。"""
+
+    def make(value: int) -> Callable[[], int]:
+        def sample() -> int:
+            return value
+
+        return sample
+
+    assert definition_hash(_definition(func=make(1))) == definition_hash(
+        _definition(func=make(1))
+    )
+    assert definition_hash(_definition(func=make(1))) != definition_hash(
+        _definition(func=make(2))
+    )
+
+
+def test_hash_is_sensitive_to_bytes_defaults() -> None:
+    """bytes 默认值按内容哈希参与指纹，而不是退化成类型占位。"""
+
+    def sample(value: bytes = b"a") -> bytes:
+        return value
+
+    before = definition_hash(_definition(func=sample))
+    sample.__defaults__ = (b"b",)
+    after = definition_hash(_definition(func=sample))
+    assert before != after
 
 
 def test_ref_roundtrip_and_validation() -> None:

@@ -1,11 +1,6 @@
-"""flow 节点大结果回归：结果 >4MiB 不再让工作流永久挂起。
+"""flow 节点大结果回归：结果 >4MiB 仍能正确返回且不挂起。
 
-历史缺陷：flow 节点结果经 ``report_task_result`` 编码进 actor 消息，而 actor
-侧 ``decode`` 上限是 4 MiB。超过即被确定性拒绝（``workflow actor rejected
-task result; no verdict will follow``），orchestrator 永不推进，``flow`` 调用
-与句柄一起永久等待。
-
-修复口径：控制面（actor 消息 / journal / exec 快照）只承载结果引用帧
+控制面（actor 消息 / journal / exec 快照 / wire）只承载结果引用帧
 ``[0x02][BlobRef]``，结果正文留在 blob store；消费侧按引用拉取。本测试直接
 驱动生产路径（``@flow`` + ``@task``），断言大结果正确返回且不挂起。
 """

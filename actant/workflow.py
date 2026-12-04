@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from actant._internal.dag import DagNodeSpec, DependsOn
 from actant._internal.flow import (
     # 扩展层（act-service）仍需要类型与构造入口；不进 __all__、文档与稳定性
     # 分级，因此不构成公开契约。显式同名别名避免被当作未使用导入。
@@ -19,6 +20,7 @@ from actant._internal.flow import (
 )
 from actant._internal.flow import (
     AsyncFlowContext,
+    DefinitionProvider,
     FlowDefinition,
     FlowHandle,
     continue_as_new,
@@ -38,6 +40,9 @@ from actant._internal.flow import ctx as flow_ctx
 
 __all__ = [
     "AsyncFlowContext",
+    "DagNodeSpec",
+    "DefinitionProvider",
+    "DependsOn",
     "FlowDefinition",
     "FlowHandle",
     "continue_as_new",

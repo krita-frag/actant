@@ -1,6 +1,6 @@
 """Dogfooding：用 act-ext-testkit 测试 actant 自身的 P2P 行为。
 
-覆盖 M1 放置契约 + M2 故障注入，证明 testkit 能真实驱动核心（而非 mock）。
+覆盖放置契约与故障注入，证明 testkit 能真实驱动核心（而非 mock）。
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ def test_tagged_task_runs_only_on_matching_node(three_nodes: TestCluster) -> Non
         },
     )
 
-    @task(tags=["engine=a"], timeout_ms=30_000)
+    @task(where={"engine": "a"}, timeout_ms=30_000)
     def render() -> str:
         return "engine-a-result"
 
@@ -85,13 +85,13 @@ def test_no_matching_node_fails_after_starvation_timeout() -> None:
     c.add_node("worker", labels={"engine": "b"})
     c.start(connect_timeout_s=20)
     try:
-        @task(tags=["engine=a"], timeout_ms=30_000)
+        @task(where={"engine": "a"}, timeout_ms=30_000)
         def render() -> str:
             return "should-not-run"
 
         with actant.use_runtime(c.node("submit")):
             handle = render.submit()
-            with pytest.raises(Exception, match="no node satisfies required labels"):
+            with pytest.raises(Exception, match="no node satisfies required placement"):
                 handle.result(timeout=30)
     finally:
         c.stop()

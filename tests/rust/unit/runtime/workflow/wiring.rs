@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::common::{GossipConfig, WorkflowId};
-use crate::runtime::workflow::runtime::{NetworkEventRouter, NetworkEventRouterConfig};
+use crate::runtime::workflow::worker::{NetworkEventRouter, NetworkEventRouterConfig};
 use crate::runtime::workflow::{DagGossip, DagGossipActor};
 use crate::test_support::MockTransport;
 use std::time::Duration;
@@ -87,8 +87,6 @@ async fn make_wiring(node_id_str: &str) -> TestWiring {
 
     let router = NetworkEventRouter::new(NetworkEventRouterConfig {
         signing_key: Vec::new(),
-        network: transport,
-        tap: crate::runtime::events::EventTap::new(),
         result_feed: crate::runtime::events::TaskResultFeed::new().0,
         scheduler: Arc::new(crate::test_support::MockScheduler::new()),
         actor_system: Some(actor_system),
@@ -149,16 +147,15 @@ async fn inbound_claim_records_lease() {
     let wiring = make_wiring("node-wire-E").await;
 
     // 远端节点 node-wire-F 广播它接管了 wf-wire-2（空签名 = 无签名集群的降级形态）。
-    let claim = crate::common::WireMessage::SignedOrchestratorClaim(
-        crate::common::SignedOrchestratorClaim {
+    let claim =
+        crate::common::WireMessage::MacOrchestratorClaim(crate::common::MacOrchestratorClaim {
             claim: crate::common::OrchestratorClaim {
                 node_id: NodeId::from("node-wire-F".to_string()),
                 workflow_id: WorkflowId::from("wf-wire-2"),
                 timestamp_ms: crate::common::epoch_millis(),
             },
             signature: vec![],
-        },
-    );
+        });
     let envelope = crate::common::WireEnvelope::wrap(claim).expect("wire envelope wrap");
     let payload = crate::runtime::workflow::messaging::encode(&envelope).expect("encode");
     wiring
@@ -174,17 +171,5 @@ async fn inbound_claim_records_lease() {
             .iter()
             .any(|(w, n, _, _)| w == "wf-wire-2" && n == "node-wire-F"),
         "remote claim should be recorded: {leases:?}"
-    );
-}
-
-/// wire topic 路由覆盖检查：控制面消息的 wire 分类入口保持存在
-/// （`TopicRoute` 由 wire 层保留，分发在 router 分支内直连完成）。
-#[test]
-fn wire_control_plane_topics_exist() {
-    // 防回归哨兵：这些 topic 名若被改动，发送方与 NetworkEventRouter 分支会失配。
-    let _ = (
-        crate::common::Topic::heartbeat().as_str().to_string(),
-        crate::common::Topic::failover().as_str().to_string(),
-        crate::common::Topic::heads().as_str().to_string(),
     );
 }

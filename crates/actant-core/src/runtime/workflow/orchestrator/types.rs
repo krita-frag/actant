@@ -12,7 +12,7 @@ use super::queries::WorkflowStateSummary;
 use dashmap::{DashMap, DashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::common::{TaskId, WorkflowId};
+use crate::common::{Result, TaskId, WorkflowId};
 use crate::runtime::workflow::{Dag, Phase, Terminal, WaitPoint, WorkflowExecution};
 
 // 事件契约定义在 `actant-common::journal`；这里重导出，使 orchestrator 内部
@@ -48,7 +48,7 @@ pub enum AddNodeOutcome {
 /// 确定性上下文值的已记录条目。
 ///
 /// `kind` 与 `value` 成对保存：重放请求同 `key` 但不同 `kind` 时据此判定
-/// 提交序列漂移（见 [`super::context`]）。
+/// 提交序列漂移（见 `super::context`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextEntry {
     pub kind: String,
@@ -58,6 +58,9 @@ pub struct ContextEntry {
 /// Per-workflow state container stored in a DashMap for fine-grained locking.
 /// Each workflow's dag, execution, and pending counts are bundled together
 /// so that operations on a single workflow never block other workflows.
+///
+/// 值以 [`SlotHandle`]（`Arc<RwLock<_>>`）承载：快照序列化只需持有目标工作流
+/// 的读锁，不再占用 DashMap 分片读锁，因此不会阻塞同分片其它工作流。
 pub struct WorkflowSlot {
     pub dag: Dag,
     pub execution: WorkflowExecution,
@@ -70,6 +73,44 @@ pub struct WorkflowSlot {
     ///   等操作会返回 `ActantError::InvalidState`，防止在数据到达前误操作。
     /// - `SlotState::Ready`: 已从本地存储或远程同步加载完成，可正常操作。
     pub state: SlotState,
+}
+
+/// 工作流 slot 的共享句柄。
+///
+/// 所有读取/写入都必须经 [`OrchestratorState::lock_slot_read`] /
+/// [`OrchestratorState::lock_slot_write`]：这两个入口在持有 DashMap 分片锁时
+/// 克隆句柄并取得 per-slot 锁，保证「查表 + 加锁」原子，slot 被并发替换/删除
+/// 时旧句柄不会在替换之后继续被新读者取得。
+pub type SlotHandle = Arc<parking_lot::RwLock<WorkflowSlot>>;
+
+impl WorkflowSlot {
+    /// 完成 `task_id` 后递减其后继的 pending 计数，返回新就绪的后继 id。
+    ///
+    /// 在线完成路径（`Orchestrator::complete_task` 的临界区内递减）与崩溃
+    /// 重放路径（`persistence::apply_replayed_event`）共用同一实现，避免两处
+    /// 口径漂移。
+    pub(crate) fn decrement_pending_for_successors(
+        &mut self,
+        task_id: &TaskId,
+    ) -> Result<Vec<TaskId>> {
+        let mut ready_ids = Vec::new();
+        for succ_id in self.dag.successor_ids(task_id) {
+            let count = self.pending.get_mut(&succ_id).ok_or_else(|| {
+                crate::common::ActantError::Internal(format!(
+                    "pending count not found for task {}",
+                    succ_id.as_str()
+                ))
+            })?;
+            if *count == 0 {
+                continue;
+            }
+            *count -= 1;
+            if *count == 0 {
+                ready_ids.push(succ_id);
+            }
+        }
+        Ok(ready_ids)
+    }
 }
 
 /// 工作流 slot 的生命周期阶段。
@@ -267,13 +308,13 @@ pub(crate) struct ActiveInventorySnapshot {
 /// 递增代际；读取命中缓存只做 `Arc::clone`，只有代际变化后的首次读取才
 /// 扫描 slots。心跳每秒读取，稳态成本因此与活跃工作流数无关。
 pub(crate) struct ActiveInventory {
-    slots: Arc<DashMap<WorkflowId, WorkflowSlot>>,
+    slots: Arc<DashMap<WorkflowId, SlotHandle>>,
     generation: AtomicU64,
     cached: parking_lot::RwLock<Option<(u64, Arc<ActiveInventorySnapshot>)>>,
 }
 
 impl ActiveInventory {
-    pub(crate) fn new(slots: Arc<DashMap<WorkflowId, WorkflowSlot>>) -> Self {
+    pub(crate) fn new(slots: Arc<DashMap<WorkflowId, SlotHandle>>) -> Self {
         Self {
             slots,
             generation: AtomicU64::new(0),
@@ -306,7 +347,7 @@ impl ActiveInventory {
         let ids: Vec<WorkflowId> = self
             .slots
             .iter()
-            .filter(|entry| !entry.execution.is_terminal())
+            .filter(|entry| !entry.value().read().execution.is_terminal())
             .map(|entry| entry.key().clone())
             .collect();
         let set = ids.iter().cloned().collect();
@@ -321,7 +362,7 @@ impl ActiveInventory {
 }
 
 pub struct OrchestratorState {
-    pub(crate) slots: Arc<DashMap<WorkflowId, WorkflowSlot>>,
+    pub(crate) slots: Arc<DashMap<WorkflowId, SlotHandle>>,
     /// 活跃工作流清单的代际缓存（心跳与租约每秒读取，见 [`ActiveInventory`]）。
     pub(crate) active_inventory: Arc<ActiveInventory>,
     /// flush 互斥：定期落盘循环与 `flush_dirty`（actor on_stop）共用。
@@ -351,7 +392,7 @@ pub struct OrchestratorState {
     /// exec/pending 写进同一事务，成功后按任务 ID 清除。结果分槽使执行快照
     /// 不携带结果字节，dirty flush 不再重复编码历史结果。
     pub(crate) dirty_results: DashMap<WorkflowId, DashSet<TaskId>>,
-    pub(crate) event_seqs: DashMap<WorkflowId, crate::runtime::state::event_log::EventId>,
+    pub(crate) event_seqs: DashMap<WorkflowId, crate::runtime::state::log::EventId>,
     /// 终态工作流的淘汰顺序（最旧在前）。运行期由 `complete_terminal` 追加，
     /// 重启时由 `recover` 从已加载的终态快照重建（见 `seed_completed_order`）。
     completed_order: parking_lot::Mutex<CompletedOrder>,
@@ -369,7 +410,7 @@ impl Default for OrchestratorState {
 
 impl OrchestratorState {
     pub fn new() -> Self {
-        let slots: Arc<DashMap<WorkflowId, WorkflowSlot>> = Arc::new(DashMap::new());
+        let slots: Arc<DashMap<WorkflowId, SlotHandle>> = Arc::new(DashMap::new());
         let active_inventory = Arc::new(ActiveInventory::new(Arc::clone(&slots)));
         Self {
             slots,
@@ -395,7 +436,7 @@ impl OrchestratorState {
         execution: WorkflowExecution,
         pending: HashMap<TaskId, usize>,
     ) {
-        self.slots.insert(
+        self.insert_slot(
             workflow_id,
             WorkflowSlot {
                 dag,
@@ -404,6 +445,27 @@ impl OrchestratorState {
                 state: SlotState::Ready,
             },
         );
+    }
+
+    /// 插入/替换 slot。
+    ///
+    /// 替换已存在的 slot 时，先在**持有分片写锁**的情况下取得旧 slot 的写锁：
+    /// 这样既等待在途读者/写者完成，又保证替换之后不会有新读者拿到旧句柄。
+    /// 锁顺序固定为「DashMap 分片锁 → per-slot 锁」，与读取路径一致。
+    fn insert_slot(&self, workflow_id: WorkflowId, slot: WorkflowSlot) {
+        use dashmap::mapref::entry::Entry;
+
+        let handle = Arc::new(parking_lot::RwLock::new(slot));
+        match self.slots.entry(workflow_id) {
+            Entry::Occupied(mut entry) => {
+                let old = entry.get().clone();
+                let _old_guard = old.write_arc();
+                entry.insert(handle);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(handle);
+            }
+        }
         self.active_inventory.bump();
     }
 
@@ -415,7 +477,7 @@ impl OrchestratorState {
     /// 真实数据覆盖并通过 `insert_workflow` 将状态设为 `Ready`。
     pub(crate) fn insert_placeholder(&self, workflow_id: WorkflowId) {
         let execution = WorkflowExecution::new(workflow_id.clone(), vec![]);
-        self.slots.insert(
+        self.insert_slot(
             workflow_id,
             WorkflowSlot {
                 dag: Dag::new(),
@@ -424,18 +486,57 @@ impl OrchestratorState {
                 state: SlotState::Loading,
             },
         );
-        self.active_inventory.bump();
     }
 
     /// 返回 slot 是否已就绪（[`SlotState::Ready`]）。
     pub(crate) fn is_ready(&self, workflow_id: &WorkflowId) -> bool {
-        self.slots
-            .get(workflow_id)
+        self.lock_slot_read(workflow_id)
             .is_some_and(|slot| slot.state == SlotState::Ready)
     }
 
+    /// 在持有 DashMap 分片读锁时取得 per-slot 读锁并返回**自持有**的守卫。
+    ///
+    /// 「查表 + 加锁」必须在同一个分片读锁内完成：否则 slot 在两步之间被
+    /// 替换/删除时，读者会拿到旧句柄并继续修改它，更新丢失。返回的守卫自带
+    /// `Arc`，分片锁在函数返回前释放，因此快照序列化只阻塞目标工作流。
+    pub(crate) fn lock_slot_read(
+        &self,
+        workflow_id: &WorkflowId,
+    ) -> Option<impl std::ops::Deref<Target = WorkflowSlot>> {
+        let entry = self.slots.get(workflow_id)?;
+        let handle = entry.value().clone();
+        let guard = handle.read_arc();
+        drop(entry);
+        Some(guard)
+    }
+
+    /// [`Self::lock_slot_read`] 的可变版本。
+    pub(crate) fn lock_slot_write(
+        &self,
+        workflow_id: &WorkflowId,
+    ) -> Option<impl std::ops::DerefMut<Target = WorkflowSlot>> {
+        let entry = self.slots.get(workflow_id)?;
+        let handle = entry.value().clone();
+        let guard = handle.write_arc();
+        drop(entry);
+        Some(guard)
+    }
+
+    /// 删除 slot：先等旧 slot 的在途读者/写者完成，再从分片写锁内移除。
+    ///
+    /// 与 [`Self::insert_slot`] 相同的锁顺序（分片锁 → per-slot 锁），保证
+    /// 删除之后不会有新读者拿到旧句柄。
     pub(crate) fn remove_workflow(&self, workflow_id: &WorkflowId) {
-        self.slots.remove(workflow_id);
+        use dashmap::mapref::entry::Entry;
+
+        match self.slots.entry(workflow_id.clone()) {
+            Entry::Occupied(entry) => {
+                let handle = entry.get().clone();
+                let _guard = handle.write_arc();
+                entry.remove();
+            }
+            Entry::Vacant(_) => {}
+        }
         self.active_inventory.bump();
         self.dirty_tracker.remove(workflow_id);
         self.dirty_results.remove(workflow_id);
@@ -461,19 +562,36 @@ impl OrchestratorState {
     /// flush 在序列化快照**之前**读取水位写入 store：保证任何已计入水位
     /// 的状态变更必然已包含在快照中；反向窗口（变更在水位居捕获后、序列化
     /// 前发生）由重放幂等守卫兜底——该事件重放时被终态守卫拒绝。
+    ///
+    /// 水位**只前进不回退**：同一 workflow 的 Actor 与时间 watcher 可能并发
+    /// 追加，两个线程“append 返回 → 记录水位”的顺序不保证与 EventId 顺序
+    /// 一致；旧事件后记录时不得覆盖更大的水位，否则 flush/裁剪会重复回放
+    /// 已吸收事件。
     pub(crate) fn record_event_seq(
         &self,
         workflow_id: &WorkflowId,
-        id: crate::runtime::state::event_log::EventId,
+        id: crate::runtime::state::log::EventId,
     ) {
-        self.event_seqs.insert(workflow_id.clone(), id);
+        use dashmap::mapref::entry::Entry;
+
+        match self.event_seqs.entry(workflow_id.clone()) {
+            Entry::Occupied(mut entry) => {
+                let current = *entry.get();
+                if id > current {
+                    entry.insert(id);
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(id);
+            }
+        }
     }
 
     /// 返回工作流当前事件水位（flush 时随快照落盘）。
     pub(crate) fn event_seq(
         &self,
         workflow_id: &WorkflowId,
-    ) -> Option<crate::runtime::state::event_log::EventId> {
+    ) -> Option<crate::runtime::state::log::EventId> {
         self.event_seqs.get(workflow_id).map(|e| *e)
     }
 
@@ -694,7 +812,10 @@ impl OrchestratorState {
     pub(crate) fn expired_workflow_ids(&self) -> Vec<WorkflowId> {
         self.slots
             .iter()
-            .filter(|entry| !entry.execution.is_terminal() && entry.execution.is_expired())
+            .filter(|entry| {
+                let slot = entry.value().read();
+                !slot.execution.is_terminal() && slot.execution.is_expired()
+            })
             .map(|entry| entry.key().clone())
             .collect()
     }

@@ -1,7 +1,7 @@
 """工作流编排：``@flow`` 装饰器（重放模型）。
 
 ``@flow`` 把普通函数变成可持久化、可重放的工作流：函数体内调用 ``task.submit()``
-组合任务，``AsyncResult`` 作为下游参数时自动解析依赖。节点由 Rust Orchestrator
+组合任务，``Future`` 作为下游参数时自动解析依赖。节点由 Rust Orchestrator
 先持久化再派发；崩溃后按「快照 + 事件重放」续跑，已完成节点不重跑。
 
 设计细节见 ``docs/guide/flows.md``：返回值与终态、提交与重放、重试归属、
@@ -25,7 +25,7 @@
 
     @actant.flow
     def pipeline(src):
-        raw = extract.submit(src)        # AsyncResult
+        raw = extract.submit(src)        # Future
         upper = transform.submit(raw)    # 自动等待 extract 完成后取结果传入
         load.submit(upper)               # 自动等待 transform
         return upper.result()
@@ -40,7 +40,7 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
+import atexit
 import logging
 import os
 import random
@@ -49,51 +49,63 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+import weakref
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future as _ExecutorFuture
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, Token, copy_context
 from dataclasses import dataclass, field
 from functools import partial, wraps
 from types import SimpleNamespace
-from typing import Any, NoReturn, ParamSpec, TypeVar, cast
+from typing import Any, NoReturn, ParamSpec, Protocol, TypeVar, cast, overload
 
 import cloudpickle
 
-from actant._internal.async_dispatch import run_coro_as_sync
+from actant._internal.base import (
+    _CONTINUED_TO_CONTEXT_KEY as _CONTINUED_TO_KEY,
+)
+from actant._internal.base import (
+    TASK_STATE_CANCELLED,
+    TASK_STATE_COMPLETED,
+    TASK_STATE_FAILED,
+    WORKFLOW_STATE_CANCELLED,
+    WORKFLOW_STATE_COMPLETED,
+    WORKFLOW_STATE_FAILED,
+)
+from actant._internal.dispatch import is_async_fn, run_coro_as_sync
+from actant._internal.persistence import _decode_successor_id
+from actant._internal.placement import PlacementDecl, compile_placement
+from actant._internal.pool import Pool, resolve_pool_name
 from actant._internal.runtime import (
+    Runtime,
     _cancel_workflow_tasks,
     _require_runtime,
     _set_current_runtime,
     get_current_runtime,
     use_runtime,
 )
-from actant._internal.runtime_base import (
-    _CONTINUED_TO_CONTEXT_KEY as _CONTINUED_TO_KEY,
-)
-from actant._internal.runtime_base import (
-    WORKFLOW_STATE_CANCELLED,
-    WORKFLOW_STATE_COMPLETED,
-    WORKFLOW_STATE_FAILED,
-)
-from actant._internal.state import RunState
 from actant._internal.tasks.helpers import CallbackErrorPolicy, _emit_capability_event
+from actant._internal.tasks.result import _raise_if_blocking_in_loop
 from actant._internal.tasks.walk import walk_args_async
+from actant._internal.view import RunState
 from actant.capabilities import WORKFLOW_LIFECYCLE, WorkflowEvent
-from actant.driver import EventLoopDriver, FlowDriver, shutdown_driver
+from actant.driver import EventLoopDriver, FlowDriver
 from actant.exceptions import (
     ActantTimeoutError,
     FlowReplayError,
+    InternalError,
     InvalidStateError,
     NotFoundError,
     WorkflowCancelledError,
     WorkflowFailedError,
 )
-from actant.tasks import AsyncResult
+from actant.tasks import Future
 
 _logger = logging.getLogger("actant.flow")
 
 P = ParamSpec("P")
 R = TypeVar("R")
+R_co = TypeVar("R_co", covariant=True)
 
 # DAG 合法失败策略（镜像 Rust FailureStrategy::parse 接受的规范字符串）。
 _VALID_FAILURE_STRATEGIES = ("fail_fast", "continue")
@@ -114,8 +126,13 @@ def _validate_flow_options(*, version: int, failure_strategy: str | None) -> Non
 # 无推送通道可用（TerminalWaiterRegistry 未暴露 PyO3 桥），轮询复用
 # get_workflow_state_summary 既有查询面。长 flow 占多数，采用指数退避：
 # 首轮 50ms，逐轮翻倍，上限 500ms（终态只影响最后一段延迟）。
-_FLOW_TERMINAL_POLL_INTERVAL_S = 0.05
-_FLOW_TERMINAL_POLL_MAX_S = 0.5
+#: 终态推送等待的兜底 park 上限（秒）。正常路径终态释放即刻唤醒；
+#: 该上限只兜底「唤醒丢失」场景（引擎关停、伪造信号），并非轮询周期。
+_FLOW_TERMINAL_PARK_CAP_S = 0.5
+#: 终态推送使用的等待键。``@`` 前缀是引擎合成等待点的保留命名空间
+#: （wait_signal 已禁止 ``@`` 名），外部 signal_wait_point 误用该键只会
+#: 让等待者多读一次摘要，正确性不受影响。
+_FLOW_TERMINAL_WAIT_KEY = "@terminal"
 
 # host loop 在一轮扫描没有可驱动工作流时的休眠间隔（秒），避免忙等。
 _HOST_IDLE_POLL_INTERVAL_S = 0.5
@@ -126,6 +143,8 @@ _FLOW_RESULT_ASYNC_THRESHOLD = 8 * 1024 * 1024
 _FLOW_RESULT_SAVE_EXECUTOR = ThreadPoolExecutor(
     max_workers=2, thread_name_prefix="actant-flow-result"
 )
+# 解释器退出时回收后台落盘线程；不等待在飞任务，避免大结果落盘阻塞退出。
+atexit.register(_FLOW_RESULT_SAVE_EXECUTOR.shutdown, wait=False)
 
 #: 挂起等待点的条件种类（Rust 侧 `WaitCondition::Suspend`）。
 _SUSPEND_KIND = "suspend"
@@ -188,6 +207,14 @@ class FlowDefinition:
     failure_strategy: str | None = None
     #: 函数体是否为 ``async def``。``host_flows`` 据此选择协程化重放闭包。
     is_async: bool = False
+    #: flow 默认放置条件（编译后的引擎 s-表达式）。flow 内任务未显式声明
+    #: ``where`` 时整值继承；``None`` 表示无默认。
+    where_expr: list[Any] | None = None
+    #: flow 默认放置等待上限（毫秒），与 ``where`` 同规则继承。
+    placement_wait_ms: int | None = None
+    #: flow 默认执行池名。flow 内任务未显式声明 ``pool`` 时继承；``None``
+    #: 表示不动用池选择，路由到节点的 ``default`` 池。
+    pool: str | None = None
 
 
 class FlowRegistry:
@@ -212,6 +239,18 @@ class FlowRegistry:
     def names(self) -> list[str]:
         with self._lock:
             return sorted(self._definitions)
+
+
+class DefinitionProvider(Protocol):
+    """flow 定义查询面：`:func:`@flow` 的登记表与宿主查询之间的唯一契约。
+
+    默认实现是进程级 :data:`FLOW_REGISTRY`；多租户 / 插件宿主可注入自己的
+    实现，使提交方、service resolver 与 ``host_flows`` 共用同一作用域。
+    """
+
+    def get(self, name: str) -> FlowDefinition | None: ...
+
+    def names(self) -> list[str]: ...
 
 
 #: 进程级 flow 登记表。host loop 与 ``@flow`` 共享同一事实源。
@@ -248,12 +287,22 @@ class _FlowState:
         announce: bool = True,
         invocation_args: bytes = b"",
         existing: bool = False,
+        where_expr: list[Any] | None = None,
+        placement_wait_ms: int | None = None,
+        pool: str | None = None,
     ) -> None:
         self.workflow_id = workflow_id
         self.flow_name = flow_name
         self.failure_strategy = failure_strategy
         self.timeout_ms = timeout_ms
         self.version = version
+        # flow 默认放置（@flow(where=...) 编译产物）：flow 内任务未显式声明
+        # 时整值继承（任务 _submit 级联读取）。
+        self.where_expr = where_expr
+        #: flow 默认放置等待上限（毫秒），与 `where` / `needs` 同规则继承。
+        self.placement_wait_ms = placement_wait_ms
+        #: flow 默认执行池名，flow 内任务未显式声明时继承。
+        self.pool = pool
         self.invocation_args = invocation_args
         self.decisions: dict[str, bool] = {}
         self.existing = existing
@@ -300,7 +349,7 @@ class FlowHandle:
     flow 定义的进程中驱动。句柄本身可跨进程重建（只需 ``workflow_id``）。
     """
 
-    def __init__(self, runtime: Any, workflow_id: str, flow_name: str) -> None:
+    def __init__(self, runtime: Runtime, workflow_id: str, flow_name: str) -> None:
         self._runtime = runtime
         self.workflow_id = workflow_id
         self.flow_name = flow_name
@@ -310,27 +359,18 @@ class FlowHandle:
 
     def state(self) -> dict[str, Any] | None:
         """工作流执行状态快照（``None`` 表示工作流不存在）。"""
-        return cast(
-            "dict[str, Any] | None",
-            self._runtime.get_workflow_state(self.workflow_id),
-        )
+        return self._runtime.get_workflow_state(self.workflow_id)
 
     def run_state(self) -> RunState | None:
         """工作流运行状态的统一只读视图（``None`` 表示工作流不存在）。
 
         见 :meth:`Runtime.get_workflow_run_state`；只读状态摘要，不克隆任务结果。
         """
-        return cast(
-            "RunState | None",
-            self._runtime.get_workflow_run_state(self.workflow_id),
-        )
+        return self._runtime.get_workflow_run_state(self.workflow_id)
 
     def journal(self) -> list[dict[str, Any]]:
         """该工作流的稳定 journal（见 :meth:`Runtime.get_workflow_journal`）。"""
-        return cast(
-            "list[dict[str, Any]]",
-            self._runtime.get_workflow_journal(self.workflow_id),
-        )
+        return self._runtime.get_workflow_journal(self.workflow_id)
 
     def result(self, *, timeout_ms: int = 0) -> Any:
         """等待工作流进入终态并返回持久化结果。
@@ -342,11 +382,17 @@ class FlowHandle:
             timeout_ms: 本地等待上界（0=不限）。超时只停止等待，不取消工作流。
 
         Raises:
+            BlockingInEventLoopError: 在运行中的 event loop 线程上调用——
+                本方法会阻塞等待；async 代码请用 ``asyncio.to_thread(handle.result)``
+                在 worker 线程执行，或改用 flow 内部的等待点。
             NotFoundError: 工作流不存在或返回值未落盘。
             ActantTimeoutError: 本地等待超时，或工作流因 deadline 到期失败。
             WorkflowCancelledError: 工作流被取消。
             WorkflowFailedError: 工作流以其他原因失败。
         """
+        # 与 gather / Future.result 同一口径：终态等待是 park 阻塞循环，
+        # 在 loop 线程上会冻结整个循环，入口即报错而非等待后超时。
+        _raise_if_blocking_in_loop()
         terminal = _wait_terminal(self._runtime, self.workflow_id, timeout_ms=timeout_ms)
         state_name = terminal.get("state")
         if state_name == WORKFLOW_STATE_COMPLETED:
@@ -358,10 +404,10 @@ class FlowHandle:
             )
         if _deadline_failure(terminal):
             raise _workflow_timeout_error(self.workflow_id)
-        task_name, task_error = _first_failed_task(self._runtime, self.workflow_id)
+        task_label, task_error = _first_failed_task(self._runtime, self.workflow_id)
         raise WorkflowFailedError(
             f"flow {self.workflow_id!r} failed: {terminal.get('error') or 'workflow failed'}",
-            task_name=task_name,
+            task_name=task_label,
             task_error=task_error,
         )
 
@@ -369,9 +415,10 @@ class FlowHandle:
 def _first_failed_task(runtime: Any, workflow_id: str) -> tuple[str | None, str | None]:
     """从工作流完整状态快照提取首个 Failed 任务的 ``(task_id, error)``。
 
-    ``get_workflow_state`` 的 ``tasks`` 以 task_id 为键且不含显示名，故
-    ``task_name`` 以 task_id 充当最接近的可用标签；查询失败或快照中无失败
-    任务时返回 ``(None, None)``——异常属性的缺失不应改变失败语义本身。
+    ``get_workflow_state`` 的 ``tasks`` 以 task_id 为键且不含显示名，因此调用方
+    只能把 task_id 当作 ``WorkflowFailedError.task_name`` 的标签；结构化失败
+    路径仍可能提供真实任务名。查询失败或快照中无失败任务时返回
+    ``(None, None)``——异常属性的缺失不应改变失败语义本身。
     """
     try:
         state = cast("dict[str, Any] | None", runtime.get_workflow_state(workflow_id))
@@ -399,8 +446,8 @@ def current_workflow_id() -> str | None:
 def _current_flow_state() -> _FlowState | None:
     """返回当前 flow 上下文状态（若在 flow 中，否则 ``None``）。
 
-    由 ``Task.submit`` / ``submit_batch`` 调用：非 ``None`` 表示本次提交
-    走 orchestrator 驱动的编排路径；``None`` 保持独立 ``@task``
+    由 ``Task.submit`` / 批量入口（``map`` / ``map``）调用：非 ``None``
+    表示本次提交走 orchestrator 驱动的编排路径；``None`` 保持独立 ``@task``
     直调的任务队列语义不变。
     """
     return _flow_state.get()
@@ -409,7 +456,7 @@ def _current_flow_state() -> _FlowState | None:
 def _cancel_flow_tasks(workflow_id: str) -> None:
     """取消指定 workflow 下的所有本地任务（flow 失败/超时时调用）。
 
-    圈定任务集的判定与 ``AsyncResult.cancel(propagate=True)`` 共用
+    圈定任务集的判定与 ``Future.cancel(propagate=True)`` 共用
     ``Runtime._cancel_workflow_tasks``：两者都是「按 workflow 取本地任务并逐个
     提交取消请求」，差别只在失败路径没有发起方句柄可跳过。
     """
@@ -751,7 +798,8 @@ def wait_signal(name: str, *, timeout_ms: int = 0) -> bytes | None:
     唯一会丢的窗口是"缓冲写入后、尚未落盘就崩溃"。
 
     Args:
-        name: 信号名（同时作为等待点键，工作流内唯一）。
+        name: 信号名（同时作为等待点键，工作流内唯一）。不能以 ``@`` 开头：
+            ``@timer-{n}`` / ``@suspend-{n}`` 是引擎合成等待点的保留命名空间。
         timeout_ms: ``>0`` 时为**有界**等待；``0`` 表示不设调用方上界，
             仅受 flow 自身 ``timeout_ms`` 约束。
 
@@ -762,10 +810,19 @@ def wait_signal(name: str, *, timeout_ms: int = 0) -> bytes | None:
         超时时返回 ``None``。
 
     Raises:
-        InvalidStateError: 不在 flow 内 / 无 Runtime。
+        InvalidStateError: 不在 flow 内 / 无 Runtime；``name`` 以 ``@`` 开头
+            （``@timer-{n}`` / ``@suspend-{n}`` 是引擎合成等待点的保留命名
+            空间，业务信号撞名会互相命中）。
         ActantTimeoutError: 未显式指定上界，而 flow 自身 deadline 已到期。
             未请求的提前返回会破坏确定性契约，故报错而非静默返回。
     """
+    if name.startswith("@"):
+        # 名字本身的非法性先于上下文检查：保留前缀与是否在 flow 内无关，
+        # 也让该分支无需 flow 状态即可单测。
+        raise InvalidStateError(
+            f"wait_signal: 信号名 {name!r} 不能以 '@' 开头——该前缀是引擎合成"
+            "等待点（timer/suspend）的保留命名空间"
+        )
     runtime, state = _wait_context()
     _register_signal_wait(runtime, state, name)
     if timeout_ms > 0:
@@ -942,7 +999,17 @@ def continue_as_new(*args: Any, **kwargs: Any) -> NoReturn:
         _CONTINUED_TO_KIND,
         new_id.encode(),
     )
-    new_id = bytes(recorded_to).decode()
+    decoded = _decode_successor_id(recorded_to)
+    if decoded is None:
+        raise FlowReplayError(
+            f"flow {state.workflow_id!r}: corrupt @continued_to record; "
+            f"expected UTF-8 bytes, got {type(recorded_to).__name__}"
+        )
+    new_id = decoded
+    # 后继指针淘汰存活副本：orchestrator 的 context 表随 retention 淘汰整体
+    # 删除，链式结果读取（get_workflow_result 沿链行走）会因此断裂。与
+    # flow-result 同层落一份——链上任意一代被淘汰后指针仍可查。
+    runtime._record_flow_successor(state.workflow_id, recorded_to)
     # 同一元组只序列化一次：submit 与 carry-over 复用同一字节串。
     carry = cloudpickle.dumps((args, kwargs))
     runtime._submit_workflow(
@@ -973,6 +1040,7 @@ def start_flow(
     version: int | None = None,
     timeout_ms: int | None = None,
     failure_strategy: str | None = None,
+    provider: DefinitionProvider | None = None,
     **kwargs: Any,
 ) -> FlowHandle:
     """登记一次 flow 调用并返回句柄，**不在调用方执行函数体**。
@@ -1011,13 +1079,18 @@ def start_flow(
     runtime = runtime if runtime is not None else get_current_runtime()
     if runtime is None:
         runtime = _require_runtime(f"start_flow({name!r})")
-    definition = FLOW_REGISTRY.get(name)
+    provider = (
+        provider
+        if provider is not None
+        else getattr(runtime, "_definition_provider", None) or FLOW_REGISTRY
+    )
+    definition = provider.get(name)
     if definition is None:
         if version is None:
             raise NotFoundError(
                 f"start_flow({name!r}): no flow definition registered in this "
                 f"process and no explicit version given; known flows: "
-                f"{FLOW_REGISTRY.names()}"
+                f"{provider.names()}"
             )
         if failure_strategy is not None and failure_strategy not in _VALID_FAILURE_STRATEGIES:
             raise ValueError(
@@ -1027,11 +1100,17 @@ def start_flow(
         flow_version = version
         flow_timeout = 0 if timeout_ms is None else timeout_ms
         flow_strategy = failure_strategy
+        flow_where_expr = None
+        flow_placement_wait_ms = None
+        flow_pool = None
     else:
         _check_definition_match(name, definition, version, timeout_ms, failure_strategy)
         flow_version = definition.version
         flow_timeout = definition.timeout_ms
         flow_strategy = definition.failure_strategy
+        flow_where_expr = definition.where_expr
+        flow_placement_wait_ms = definition.placement_wait_ms
+        flow_pool = getattr(definition, "pool", None)
     workflow_id = f"{name}-{uuid.uuid4().hex[:16]}"
     state = _FlowState(
         workflow_id,
@@ -1040,6 +1119,9 @@ def start_flow(
         timeout_ms=flow_timeout,
         version=flow_version,
         invocation_args=cloudpickle.dumps((args, kwargs)),
+        where_expr=flow_where_expr,
+        placement_wait_ms=flow_placement_wait_ms,
+        pool=flow_pool,
     )
     # detached 路径必须**先落盘再返回**：调用方可能在 host 启动前退出。
     _ensure_workflow_created(runtime, state)
@@ -1087,6 +1169,14 @@ def _flow_continuation_ids(runtime: Any, active: list[str]) -> set[str]:
     for candidate in active:
         try:
             successor = runtime._get_workflow_context_value(candidate, _CONTINUED_TO_KEY)
+        except NotFoundError:
+            # list_workflows 与逐个读取之间的淘汰竞态：不是异常信号，降为 debug
+            # 且不带栈，避免大批量淘汰时日志放大。
+            _logger.debug(
+                "host_flows: workflow %s disappeared before continued_to lookup",
+                candidate,
+            )
+            continue
         except Exception:
             # 单条工作流的上下文读取失败不得中断整轮扫描：否则 host 每轮都会
             # 在同一位置失败，后续工作流永久得不到驱动。
@@ -1097,7 +1187,28 @@ def _flow_continuation_ids(runtime: Any, active: list[str]) -> set[str]:
             )
             continue
         if successor is not None:
-            successor_of[candidate] = bytes(successor).decode()
+            if not isinstance(successor, (bytes, bytearray)):
+                # 损坏/异构写入方可能给出任意类型；`bytes(int)` 会伪造 NUL id，
+                # 必须先拒绝，而不是静默强转。
+                _logger.warning(
+                    "host_flows: workflow %s continued_to value has type %s; "
+                    "treating as root",
+                    candidate,
+                    type(successor).__name__,
+                )
+                continue
+            try:
+                successor_of[candidate] = bytes(successor).decode()
+            except ValueError:
+                # 与上一条读取失败同策略：损坏的 continuation 值只跳过自身。
+                # 若在此抛出，整轮 host 会在同一位置反复失败，其他工作流饥饿。
+                _logger.warning(
+                    "host_flows: workflow %s continued_to value is not valid UTF-8; "
+                    "treating as root",
+                    candidate,
+                    exc_info=True,
+                )
+                continue
     covered: set[str] = set()
     for candidate in active:
         successor = successor_of.get(candidate)
@@ -1110,14 +1221,15 @@ def _flow_continuation_ids(runtime: Any, active: list[str]) -> set[str]:
 #: 同一进程内每个 ``data_dir`` 只允许一个 host loop，避免两个线程重复驱动
 #: 同一工作流。不同 ``data_dir`` 的 host 互不阻塞——进程级单锁会让互不相关的
 #: Runtime 串行。跨进程的排他性由 ``data_dir`` 的独占打开保证；跨节点 ownership
-#: 由 FailoverManager 的租约承担（见 P2 的 role 拓扑）。
-_HOST_LOCKS: dict[str, threading.Lock] = {}
+#: 由 FailoverManager 的租约承担（受节点 role 拓扑约束）。
+_HOST_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = (
+    weakref.WeakValueDictionary()
+)
 _HOST_LOCKS_GUARD = threading.Lock()
 
 #: host loop 锁的获取等待上界（秒）。正常竞争毫秒级内分出胜负；超时说明
-#: 同 ``data_dir`` 的上一个 host loop 仍未退出——典型场景是
-#: ``start(auto_resume=True)`` 的后台重放线程 park 在工作流等待上，
-#: ``stop()`` 放弃 join 后它仍持有本锁。
+#: 同 ``data_dir`` 的上一个 host loop 仍未退出——典型场景是调用方在
+#: 工作流等待点 park 时持有锁，且未按契约收尾驱动。
 _HOST_LOCK_ACQUIRE_TIMEOUT_S = 5.0
 
 
@@ -1125,8 +1237,9 @@ def _host_lock(runtime: Any) -> threading.Lock:
     """返回 ``runtime`` 所属 ``data_dir`` 的 host loop 锁。
 
     ``Runtime`` 构造时已把 ``data_dir`` 解析为绝对路径（未指定时是唯一临时
-    目录），故同一目录的多个 Runtime 共享同一把锁。锁按目录缓存，条目数等于
-    进程内出现过的 ``data_dir`` 数。
+    目录），故同一目录的多个 Runtime 共享同一把锁。锁按目录弱引用缓存：host
+    运行期间持有强引用，结束后条目可被回收，不随进程内出现过的 data_dir
+    数量无界增长。
     """
     data_dir = str(getattr(runtime, "_data_dir", "") or "")
     key = os.path.realpath(data_dir) if data_dir else f"runtime-{id(runtime)}"
@@ -1145,6 +1258,7 @@ def host_flows(
     timeout_ms: int = 0,
     driver: FlowDriver | None = None,
     stop_check: Callable[[], bool] | None = None,
+    provider: DefinitionProvider | None = None,
 ) -> list[str]:
     """驱动本 ``data_dir`` 中尚未完成、且带 invocation 的 flow。
 
@@ -1152,19 +1266,22 @@ def host_flows(
     ``data_dir`` 与 flow 定义的进程调用本函数即可重放并完成任务。
 
     定义与入参都来自 journal：``Submitted.invocation`` 给出 flow 名与
-    ``cloudpickle`` 入参，进程内 :data:`FLOW_REGISTRY` 给出函数体与执行参数。
-    缺失定义或 invocation 时记录 warning 并跳过（不静默——否则"重启后什么都
-    没发生"是最难排查的失败形态）。
+    ``cloudpickle`` 入参，``provider``（默认本 Runtime 的
+    ``definition_provider``，即进程级 :data:`FLOW_REGISTRY`）给出函数体与
+    执行参数。缺失定义或 invocation 时记录 warning 并跳过（不静默——否则
+    "重启后什么都没发生"是最难排查的失败形态）。
 
     Args:
         runtime: 目标 Runtime；``None`` 时取当前上下文。
         once: ``True`` 扫描一轮后返回；``False`` 持续轮询新工作流（host 服务
             形态），直到 ``stop_check`` 返回 ``True`` 才退出。
 
-            **注意**：``once=True`` 仍会等待本轮已发起的重放结束。处于等待点
-            （signal/timer/suspend）的 flow 会一直占用到条件满足或工作流终态；
-            默认自动驱动不会中途取消它们。需要可中断的 host 时使用
-            ``once=False`` + ``stop_check``，并在调用方管理驱动生命周期。
+            **注意**：不传 ``driver`` 时（内建驱动），``once=True`` 会等待本轮
+            已发起的重放结束再返回；处于等待点的 flow 会一直占用到条件满足或
+            工作流终态。显式传入 ``driver`` 时只负责派发并按契约返回——host
+            锁只覆盖扫描阶段，调用方必须保证同一 ``data_dir`` 同时只有一个
+            host，并自行 :meth:`FlowDriver.join` / :meth:`FlowDriver.close`；
+            需要可中断的常驻 host 时使用 ``once=False`` + ``stop_check``。
         stop_check: 每轮扫描后查询的停止判据（如 ``stop_event.is_set``）；
             ``None`` 表示持续运行。仅在 ``once=False`` 时有意义。
         timeout_ms: 重放体的工作流级 deadline（仅在需要新建外壳时生效）。
@@ -1175,8 +1292,9 @@ def host_flows(
             自动驱动由本函数收尾；显式驱动由调用方负责 ``join()`` / ``close()``。
 
     Returns:
-        实际发起重放的 ``workflow_id`` 列表（去重）。``once=False`` 时是本次
-        调用期间驱动过的全部 id。
+        ``once=True`` 时为本轮实际发起重放的 ``workflow_id`` 列表；``once=False``
+        时为**最近一轮**驱动的列表（每轮清空，避免常驻 host 的返回集合随历史
+        工作流无界增长）。
 
     Raises:
         InvalidStateError: 无可用 Runtime，或同进程已有 host loop 在运行。
@@ -1189,6 +1307,11 @@ def host_flows(
             "host_flows: runtime role is 'worker'; flow hosting is disabled on worker-only nodes"
         )
         return []
+    provider = (
+        provider
+        if provider is not None
+        else getattr(runtime, "_definition_provider", None) or FLOW_REGISTRY
+    )
     host_lock = _host_lock(runtime)
     if not host_lock.acquire(timeout=_HOST_LOCK_ACQUIRE_TIMEOUT_S):
         raise InvalidStateError(
@@ -1213,12 +1336,16 @@ def host_flows(
             while True:
                 if once:
                     # 单轮模式严格传播：调用方（CLI 外层 / 测试）自行决定重试策略。
+                    # 显式 driver 时只负责派发并按契约返回；host 锁只覆盖扫描
+                    # 阶段，调用方必须保证同一 data_dir 同时只有一个 host
+                    # （长驻 host 用 once=False）。内建 driver 的收尾见下方 finally。
                     _host_once(
                         runtime,
                         driven,
                         timeout_ms=timeout_ms,
                         driver=active_driver,
                         cache=scan_cache,
+                        provider=provider,
                     )
                     return driven
                 try:
@@ -1228,6 +1355,7 @@ def host_flows(
                         timeout_ms=timeout_ms,
                         driver=active_driver,
                         cache=scan_cache,
+                        provider=provider,
                     )
                 except Exception:
                     # 驱动级失能（如 EventLoopDriver 的 loop 线程死亡，
@@ -1242,12 +1370,21 @@ def host_flows(
                     progressed = False
                 if stop_check is not None and stop_check():
                     return driven
+                # 常驻 host 不需要跨轮历史：返回集合每轮清空，否则会随驱动过的
+                # 工作流数量无界增长；本轮是否驱动由 `progressed` 单独判定。
+                driven.clear()
                 if not progressed:
                     # 没有可驱动的工作流：休眠后继续等待新提交，避免忙等。
                     time.sleep(_HOST_IDLE_POLL_INTERVAL_S)
         finally:
             if auto_driver:
-                shutdown_driver(active_driver)
+                try:
+                    active_driver.close()
+                except InvalidStateError as exc:
+                    # Runtime 先于 host 停止时，在飞重放会在引擎调用处失败
+                    # （如封口需要 core）。这是关停次序而非工作流失败，不能让
+                    # 它冒泡成 host 线程的未捕获异常，也不应掩盖 try 块的真实错误。
+                    _logger.debug("host_flows: driver closed after runtime stopped: %s", exc)
     finally:
         host_lock.release()
 
@@ -1292,8 +1429,10 @@ def _host_once(
     timeout_ms: int,
     driver: FlowDriver,
     cache: _HostScanCache | None = None,
+    provider: DefinitionProvider | None = None,
 ) -> bool:
     """扫描一轮并驱动；返回本轮是否驱动了至少一个工作流。"""
+    provider = provider if provider is not None else FLOW_REGISTRY
     active = runtime.list_workflows()
     if cache is not None:
         active_set = frozenset(active)
@@ -1386,7 +1525,7 @@ def _host_once(
                 )
                 continue
         name = entry.name
-        definition = FLOW_REGISTRY.get(name)
+        definition = provider.get(name)
         if definition is None:
             _logger.warning(
                 "host_flows: no flow definition registered for %r (workflow %s); skipping",
@@ -1410,6 +1549,9 @@ def _host_once(
             version=definition.version,
             flow_name=name,
             announce=False,
+            where_expr=definition.where_expr,
+            placement_wait_ms=definition.placement_wait_ms,
+            pool=getattr(definition, "pool", None),
         )
         # 驱动阶段的异常按驱动契约向调用方传播；只有工作流级超时被视为
         # 「跳过该工作流」。
@@ -1436,10 +1578,54 @@ def _host_once(
         if not scheduled:
             # 该工作流已在执行中（异步驱动的重复扫描），不重复计入本轮。
             continue
-        if workflow_id not in driven:
-            driven.append(workflow_id)
+        # `active` 本身已去重，同一轮内不会重复；不再做 `in driven` 线性查找。
+        driven.append(workflow_id)
         progressed = True
     return progressed
+
+
+class FlowFunction(Protocol[R_co]):
+    """``@flow`` 装饰后的对象：函数体入口 + 分离式 ``.start``。"""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> R_co: ...
+
+    def start(self, *args: Any, **kwargs: Any) -> FlowHandle: ...
+
+
+class _FlowDecorator(Protocol):
+    """参数化 ``@flow(...)`` 的返回装饰器：保留被装饰函数的返回类型。"""
+
+    def __call__(self, func: Callable[P, R_co]) -> FlowFunction[R_co]: ...
+
+
+@overload
+def flow(
+    func: Callable[P, R],
+    /,
+    *,
+    name: str | None = None,
+    timeout_ms: int = 0,
+    failure_strategy: str | None = None,
+    version: int = 0,
+    where: PlacementDecl = None,
+    placement_wait_ms: int | None = None,
+    pool: Pool | str | None = None,
+    registry: FlowRegistry | None = None,
+) -> FlowFunction[R]: ...
+
+
+@overload
+def flow(
+    *,
+    name: str | None = None,
+    timeout_ms: int = 0,
+    failure_strategy: str | None = None,
+    version: int = 0,
+    where: PlacementDecl = None,
+    placement_wait_ms: int | None = None,
+    pool: Pool | str | None = None,
+    registry: FlowRegistry | None = None,
+) -> _FlowDecorator: ...
 
 
 def flow(
@@ -1449,6 +1635,10 @@ def flow(
     timeout_ms: int = 0,
     failure_strategy: str | None = None,
     version: int = 0,
+    where: PlacementDecl = None,
+    placement_wait_ms: int | None = None,
+    pool: Pool | str | None = None,
+    registry: FlowRegistry | None = None,
 ) -> Any:
     """装饰器：将函数标记为工作流，提供生命周期事件、超时与上下文校验。
 
@@ -1472,6 +1662,9 @@ def flow(
     4. Flow 级超时（``timeout_ms``）：作为**工作流级 deadline** 传给
        Orchestrator，到期由超时 watcher 强还原并抛
        ``ActantTimeoutError``。
+    5. 返回的包装器带 ``.start(*args, **kwargs)``：等价于
+       ``start_flow(名, ...)`` 的分离式提交——只落工作流外壳与 invocation，
+       不在本进程执行函数体，由 :func:`host_flows` 在任意进程驱动。
 
     Args:
         func: 被装饰的编排函数（无参装饰器时由 ``flow`` 自动填充）。
@@ -1501,6 +1694,8 @@ def flow(
             :class:`FlowReplayError`；历史版本更低（升级代码）允许续跑，
             分支决策由 :func:`patched` 的历史记录决定。修改 flow 体时**递增**
             本值并在新分支处使用 :func:`patched`，即可保证在途工作流不被破坏。
+        pool: flow 默认执行池（``Pool`` 或池名）。flow 内任务未显式声明
+            ``pool`` 时整值继承；省略时路由到节点的 ``default`` 池。
 
     Raises:
         InvalidStateError: 无活跃 Runtime。
@@ -1512,17 +1707,18 @@ def flow(
 
     def _make(f: Callable[P, R]) -> Any:
         _validate_flow_options(version=version, failure_strategy=failure_strategy)
+        if placement_wait_ms is not None and placement_wait_ms < 0:
+            raise ValueError(
+                f"placement_wait_ms must be non-negative, got {placement_wait_ms!r}"
+            )
+        # flow 默认放置在装饰期编译（非法即报错），随定义登记供重放恢复。
+        where_expr = compile_placement(where)
+        flow_pool = resolve_pool_name(pool)
         flow_name = name or f.__qualname__
-        # workflow_id = f"{flow_name}-{uuid}"，最终进入 journal topic 拼接与
-        # event_log 的前缀扫描：':' 会让前缀互相包含（Rust 侧
-        # validate_workflow_id 拒绝）。装饰期提前报错并指向 flow 名根因，
-        # 而不是提交时以拼好的 workflow_id 报 ConfigError。
-        if ":" in flow_name:
-            raise ValueError(f"flow: name must not contain ':', got {flow_name!r}")
-        is_async = inspect.iscoroutinefunction(f)
+        is_async = is_async_fn(f)
         # 导入时登记定义：host loop 只凭 journal 中的 flow 名即可找回函数体。
         # 调用参数不在登记里——它们随 invocation 持久化，与进程无关。
-        FLOW_REGISTRY.register(
+        (registry if registry is not None else FLOW_REGISTRY).register(
             FlowDefinition(
                 name=flow_name,
                 func=f,
@@ -1530,58 +1726,60 @@ def flow(
                 timeout_ms=timeout_ms,
                 failure_strategy=failure_strategy,
                 is_async=is_async,
+                where_expr=where_expr,
+                placement_wait_ms=placement_wait_ms,
+                pool=flow_pool,
             )
         )
+
+        def _replay(*args: Any, **kwargs: Any) -> Any:
+            runtime = _require_flow_runtime(flow_name)
+            return _replay_flow(
+                f,
+                f"{flow_name}-{uuid.uuid4().hex[:16]}",
+                args,
+                dict(kwargs),
+                is_async=is_async,
+                runtime=runtime,
+                timeout_ms=timeout_ms,
+                failure_strategy=failure_strategy,
+                version=version,
+                flow_name=flow_name,
+                announce=True,
+                where_expr=where_expr,
+                placement_wait_ms=placement_wait_ms,
+                pool=flow_pool,
+            )
 
         wrapper: Any
         if is_async:
 
             @wraps(f)
             async def _async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
-                runtime = _require_flow_runtime(flow_name)
-                return await _replay_flow(
-                    f,
-                    f"{flow_name}-{uuid.uuid4().hex[:16]}",
-                    args,
-                    dict(kwargs),
-                    is_async=True,
-                    runtime=runtime,
-                    timeout_ms=timeout_ms,
-                    failure_strategy=failure_strategy,
-                    version=version,
-                    flow_name=flow_name,
-                    announce=True,
-                )
+                return await _replay(*args, **kwargs)
 
             wrapper = _async_wrapper
         else:
 
             @wraps(f)
             def _sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
-                runtime = _require_flow_runtime(flow_name)
                 # 直接调用 = 嵌入式执行：创建（惰性）工作流 + 在本进程立即驱动。
                 # 分离式执行请用 `start_flow` / `host_flows`。
-                return run_coro_as_sync(
-                    _replay_flow(
-                        f,
-                        f"{flow_name}-{uuid.uuid4().hex[:16]}",
-                        args,
-                        dict(kwargs),
-                        is_async=False,
-                        runtime=runtime,
-                        timeout_ms=timeout_ms,
-                        failure_strategy=failure_strategy,
-                        version=version,
-                        flow_name=flow_name,
-                        announce=True,
-                    )
-                )
+                return run_coro_as_sync(_replay(*args, **kwargs))
 
             wrapper = _sync_wrapper
 
         # 标记：host loop 与工具可从包装器反查 flow 名/版本。
         setattr(wrapper, "__actant_flow_name__", flow_name)  # noqa: B010
         setattr(wrapper, "__actant_flow_version__", version)  # noqa: B010
+
+        # 分离式提交入口：与直接调用共享同一函数对象，调用方不必用字符串
+        # flow 名引用定义（重命名后字符串调用不会报错）。入参同样随 invocation
+        # 持久化，函数体由 :func:`host_flows` 在任意进程执行。
+        def _start(*args: Any, **kwargs: Any) -> FlowHandle:
+            return start_flow(flow_name, *args, **kwargs)
+
+        setattr(wrapper, "start", _start)  # noqa: B010
         return wrapper
 
     if func is None:
@@ -1635,22 +1833,6 @@ def _workflow_deadline_expired(runtime: Any, state: _FlowState) -> bool:
     return _deadline_failure(wf_state)
 
 
-def _run_body(
-    func: Callable[..., R],
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    state: _FlowState,
-) -> R:
-    """在 flow 上下文中执行同步函数体。
-
-    函数体运行在 flow 体执行器线程；超时的唯一决策者是 orchestrator 的超时
-    watcher（工作流级 deadline），它取消运行中任务后，本次阻塞在任务等待上的
-    调用自然被唤醒。
-    """
-    with _FlowStateScope(state):
-        return func(*args, **kwargs)
-
-
 def _settle_flow_failure(runtime: Any, state: _FlowState, exc: BaseException) -> None:
     """flow 函数体失败/超时的收尾：工作流终态化 + 级联取消 + 失败事件。
 
@@ -1660,7 +1842,7 @@ def _settle_flow_failure(runtime: Any, state: _FlowState, exc: BaseException) ->
       「工作流被取消」并丢失错误串。
     - 本地句柄级联取消（best-effort，与既有语义一致）；
     - 广播 ``failed`` / ``cancelled`` 事件。错误源是函数体异常本身（任务失败
-      经 ``AsyncResult.result()`` 重抛的同源异常）。
+      经 ``Future.result()`` 重抛的同源异常）。
     """
     workflow_id = state.workflow_id
     is_cancelled = isinstance(exc, asyncio.CancelledError)
@@ -1693,7 +1875,7 @@ def _wait_terminal(
     *,
     timeout_ms: int = 0,
 ) -> dict[str, Any]:
-    """轮询工作流直到终态，返回终态快照；**不广播**任何生命周期事件。
+    """等待工作流到达终态（推送唤醒），返回终态快照；**不广播**任何生命周期事件。
 
     与 :func:`_wait_terminal_and_emit` 的分工：本函数是纯读取路径，供
     :meth:`FlowHandle.result` 在提交进程之外使用——终态事件已由驱动方或原始
@@ -1703,7 +1885,6 @@ def _wait_terminal(
     取消工作流（取消属于驱动方职责）。
     """
     deadline = 0.0 if timeout_ms <= 0 else time.monotonic() + timeout_ms / 1000.0
-    attempt = 0
     while True:
         kind, summary = _read_terminal(runtime, workflow_id)
         if kind == "missing":
@@ -1711,9 +1892,11 @@ def _wait_terminal(
             # 同一时刻 ``FlowHandle.result()`` 抛 NotFoundError 而这里返回成功。
             raise NotFoundError(f"flow {workflow_id!r} not found")
         if kind != "pending":
-            assert summary is not None  # 非 pending / missing 必带快照
+            if summary is None:  # 非 pending / missing 必带快照
+                raise InternalError(
+                    f"flow {workflow_id!r}: terminal state {kind!r} without snapshot"
+                )
             return summary
-        delay = _poll_delay(attempt)
         if deadline:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1721,11 +1904,13 @@ def _wait_terminal(
                     f"flow {workflow_id!r} did not reach a terminal state "
                     f"within {timeout_ms}ms"
                 )
-            # 退避不得越过本地截止时刻：否则短 timeout 会被最多 500ms 的
-            # 轮询间隔拖长，超时精度退化为轮询粒度。
-            delay = min(delay, remaining)
-        time.sleep(delay)
-        attempt += 1
+        # 推送等待：终态释放会唤醒该工作流的全部等待点 waiter（毫秒级），
+        # park 上限只兜底唤醒丢失。不 sleeping 轮询——每个嵌入 flow 调用
+        # 不再消耗常驻的 50→500ms 轮询循环。
+        park_ms = int(_FLOW_TERMINAL_PARK_CAP_S * 1000)
+        if deadline:
+            park_ms = min(park_ms, max(1, int((deadline - time.monotonic()) * 1000)))
+        runtime._wait_wait_point(workflow_id, _FLOW_TERMINAL_WAIT_KEY, timeout_ms=park_ms)
 
 
 def _read_terminal(runtime: Any, workflow_id: str) -> tuple[str, dict[str, Any] | None]:
@@ -1738,12 +1923,6 @@ def _read_terminal(runtime: Any, workflow_id: str) -> tuple[str, dict[str, Any] 
         "dict[str, Any] | None", runtime.get_workflow_state_summary(workflow_id)
     )
     return _terminal_kind(summary), summary
-
-
-def _poll_delay(attempt: int) -> float:
-    """终态轮询退避：50ms 起逐轮翻倍，上限 500ms。"""
-    delay: float = _FLOW_TERMINAL_POLL_INTERVAL_S * float(2 ** min(attempt, 4))
-    return min(delay, _FLOW_TERMINAL_POLL_MAX_S)
 
 
 def _terminal_kind(state: dict[str, Any] | None) -> str:
@@ -1807,6 +1986,9 @@ def _begin_flow_generation(
     run_args: tuple[Any, ...],
     run_kwargs: dict[str, Any],
     announce: bool,
+    where_expr: list[Any] | None = None,
+    placement_wait_ms: int | None = None,
+    pool: str | None = None,
 ) -> _FlowState:
     """构造一代重放的 ``_FlowState``（sync/async 重放主循环共用）。
 
@@ -1825,6 +2007,9 @@ def _begin_flow_generation(
         invocation_args=cloudpickle.dumps((run_args, run_kwargs)),
         announce=announce,
         existing=not announce,
+        where_expr=where_expr,
+        placement_wait_ms=placement_wait_ms,
+        pool=pool,
     )
 
 
@@ -1894,7 +2079,7 @@ def _start_flow_result_save(
     runtime: Any,
     workflow_id: str,
     result: Any,
-) -> Future[None] | None:
+) -> _ExecutorFuture[None] | None:
     """大返回值启动后台落盘；小返回值返回 ``None`` 走同步路径。"""
     if not _should_persist_flow_result_async(result):
         return None
@@ -1973,18 +2158,37 @@ class AsyncFlowContext:
             )
         return payload
 
-    async def submit(self, target: Any, /, *args: Any, **kwargs: Any) -> Any:
+    async def submit(
+        self,
+        task: Any,
+        /,
+        *args: Any,
+        where: PlacementDecl = None,
+        needs: Mapping[str, int] | None = None,
+        placement_wait_ms: int | None = None,
+        pool: Pool | str | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """提交任务并等待其完成，返回任务结果。
 
         语义等价于同步 flow 里的 ``task.submit(...).result()``：节点先持久化
-        再派发，重放命中时直接返回记录结果。参数中的 :class:`AsyncResult`
+        再派发，重放命中时直接返回记录结果。参数中的 :class:`Future`
         通过 ``await`` 等待（而不是阻塞线程）；等待完成后仍把上游 ``task_id``
         作为 DAG 依赖传给 orchestrator，失败传播与重放命中语义不变。
 
         Args:
-            target: ``@task`` 装饰后的任务对象。
-            *args: 任务位置参数（可含 ``AsyncResult``）。
-            **kwargs: 任务关键字参数（可含 ``AsyncResult``）。
+            task: ``@task`` 装饰后的任务对象。
+            *args: 任务位置参数（可含 ``Future``）。
+            where: 本次调用的放置条件，**整值替换**任务默认。不传（``None``）
+                时依次回落到任务默认与 ``@flow(where=...)``；显式 ``where={}``
+                表示"无条件"。与同步 :meth:`Task.submit` 的同名参数语义一致，
+                级联在 ``_flow_submit`` 内统一解析。
+            needs: 本次调用的资源申请，整值替换任务默认。
+            placement_wait_ms: 本次调用的放置等待上限（毫秒），整值替换任务
+                默认；``None`` 继承任务与 ``@flow`` 默认，``0`` 表示不设上限。
+            pool: 本次调用的执行池，整值替换任务默认；``None`` 依次回落到任务与
+                ``@flow(pool=...)`` 默认。
+            **kwargs: 任务关键字参数（可含 ``Future``）。
 
         Returns:
             任务返回值。大结果（``Ref``）已透明拉取反序列化。
@@ -1994,11 +2198,57 @@ class AsyncFlowContext:
         if state is None:
             raise InvalidStateError("ctx.submit 只能在 async def flow 函数体内调用")
         resolved_args, resolved_kwargs, deps = await _resolve_args_async(args, kwargs)
-        handle = cast(
-            AsyncResult,
-            target._flow_submit(runtime, state, resolved_args, resolved_kwargs, deps),
+        # 节点提交包含 cloudpickle 序列化与 actor 往返，都是阻塞调用：放在
+        # 事件循环线程上会拖住同一 loop 上的其他 flow。executor 线程内由
+        # _submit_flow_task 恢复 Runtime 上下文。
+        handle = await asyncio.to_thread(
+            _submit_flow_task,
+            runtime,
+            state,
+            task,
+            resolved_args,
+            resolved_kwargs,
+            deps,
+            where,
+            needs,
+            placement_wait_ms,
+            pool,
         )
         return await handle
+
+
+def _submit_flow_task(
+    runtime: Any,
+    state: _FlowState,
+    task: Any,
+    resolved_args: tuple[Any, ...],
+    resolved_kwargs: dict[str, Any],
+    deps: list[str],
+    where: PlacementDecl,
+    needs: Mapping[str, int] | None,
+    placement_wait_ms: int | None,
+    pool: Pool | str | None = None,
+) -> Future:
+    """在 executor 线程提交一个 flow 节点（序列化 + actor 往返）。
+
+    阻塞工作不得占用共享事件循环；线程内用 ``use_runtime`` 恢复 Runtime
+    上下文，使提交路径上的 effect / ValueStore 解析与 loop 线程一致。
+    """
+    with use_runtime(runtime):
+        return cast(
+            Future,
+            task._flow_submit(
+                runtime,
+                state,
+                resolved_args,
+                resolved_kwargs,
+                deps,
+                where,
+                needs,
+                placement_wait_ms,
+                pool,
+            ),
+        )
 
 
 async def _park_payload_async(
@@ -2019,16 +2269,20 @@ async def _resolve_value_async(
     seen: set[str],
     deps: list[str],
 ) -> Any:
-    """递归 ``await`` 参数树中的 ``AsyncResult``，并收集 DAG 依赖 id。"""
+    """递归 ``await`` 参数树中的 ``Future``，并收集 DAG 依赖 id。
+
+    大结果（``Ref``）不在本阶段拉取：这里只等待终态并保留引用，真正的 blob
+    拉取与反序列化发生在随后的 ``_submit_flow_task``（executor 线程）中，
+    避免在事件循环线程上做跨节点 IO。
+    """
     async def _resolve(item: Any) -> Any:
-        if not isinstance(item, AsyncResult):
+        if not isinstance(item, Future):
             return item
         if item.task_id not in seen:
             seen.add(item.task_id)
             deps.append(item.task_id)
-        await item
-        ref = item.ref()
-        return ref if ref is not None else item.result(timeout=0)
+        await item._wait_settled_async()
+        return item._value_or_ref()
 
     return await walk_args_async(value, _resolve)
 
@@ -2040,8 +2294,12 @@ async def _resolve_args_async(
     """异步解析提交参数，返回 ``(args, kwargs, deps)``。"""
     seen: set[str] = set()
     deps: list[str] = []
-    resolved_args = tuple([await _resolve_value_async(v, seen, deps) for v in args])
-    resolved_kwargs = {k: await _resolve_value_async(v, seen, deps) for k, v in kwargs.items()}
+    resolved_args = tuple(
+        [await _resolve_value_async(v, seen, deps) for v in args]
+    )
+    resolved_kwargs = {
+        k: await _resolve_value_async(v, seen, deps) for k, v in kwargs.items()
+    }
     return resolved_args, resolved_kwargs, deps
 
 
@@ -2078,32 +2336,73 @@ async def _run_sync_body(
     ctx = copy_context()
 
     def _call() -> R:
-        with use_runtime(runtime):
-            return _run_body(func, args, kwargs, state)
+        # 同步函数体运行在 flow 体执行器线程；超时的唯一决策者是
+        # orchestrator 的超时 watcher（工作流级 deadline），它取消运行中
+        # 任务后，本次阻塞在任务等待上的调用自然被唤醒。
+        with use_runtime(runtime), _FlowStateScope(state):
+            return func(*args, **kwargs)
 
     return await asyncio.get_running_loop().run_in_executor(None, ctx.run, _call)
+
+
+async def _save_flow_result(runtime: Any, workflow_id: str, result: Any) -> None:
+    """落盘 flow 返回值；失败只记 warning，不反向影响已成功的编排。"""
+    save_future = _start_flow_result_save(runtime, workflow_id, result)
+    if save_future is None:
+        runtime._persist_flow_result(workflow_id, result)
+        return
+    try:
+        await asyncio.wrap_future(save_future)
+    except Exception:
+        _logger.warning(
+            "flow %s: background result persistence failed",
+            workflow_id,
+            exc_info=True,
+        )
+
+
+def _should_persist_flow_result(runtime: Any, workflow_id: str) -> bool:
+    """函数体成功返回后，工作流是否仍可能以 Completed 收尾。
+
+    已因 fail-fast / continue 策略落为 Failed/Cancelled 的工作流没有返回值，
+    不得写结果记录。查询失败时放行（写记录是查询能力，不参与终态判定）。
+    """
+    try:
+        summary = runtime.get_workflow_state_summary(workflow_id)
+    except Exception:
+        return True
+    if summary is None:
+        return True
+    return summary.get("state") not in (WORKFLOW_STATE_FAILED, WORKFLOW_STATE_CANCELLED)
+
+
+def _forget_flow_result(runtime: Any, workflow_id: str) -> None:
+    """删除早期写入、但工作流最终未成功时的返回值记录。"""
+    try:
+        runtime.forget("workflow_result", workflow_id)
+    except Exception:
+        _logger.warning(
+            "flow %s: failed to remove stale result after non-completed terminal",
+            workflow_id,
+            exc_info=True,
+        )
 
 
 async def _wait_terminal_and_emit(
     runtime: Any,
     workflow_id: str,
-    *,
-    on_completed: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any] | None:
     """等待工作流到达终态，广播生命周期事件，并返回该终态快照。
 
-    终态分类复用 :func:`_terminal_kind`；轮询间隔内 ``await`` 让出 loop，使
-    其他 parked flow 继续推进。轮询读摘要（不搬任务结果字节）。``on_completed``
-    只在 ``completed`` 时、广播 completed 前 await：事件处理器读到 ``completed``
-    时应能立即查询到返回值，否则存在确定性窗口；失败/取消的工作流没有返回值，
-    不得触发落盘。``missing`` 在此按 ``completed`` 处理（函数体已成功返回，
-    且工作流淘汰只针对 completed），见 :func:`_terminal_kind`。
+    终态分类复用 :func:`_terminal_kind`。等待经等待点推送通道（终态释放会
+    唤醒该工作流的全部 waiter），``await`` 期间让出 loop 使其他 parked flow
+    继续推进。摘要读取不搬任务结果字节。``missing``
+    在此按 ``completed`` 处理（函数体已成功返回，且工作流淘汰只针对
+    completed），见 :func:`_terminal_kind`。
 
-    Python 侧不设等待上界：工作流带 deadline 时，到期由 orchestrator 超时
-    watcher 把工作流置为终态，本循环因此必然退出；不带 deadline 的工作流本就
-    允许任意时长运行。
+    返回值落盘由调用方在封口前完成（:func:`_save_flow_result`），因此
+    本函数只负责等待与广播，不再持有落盘回调。
     """
-    attempt = 0
     while True:
         kind, summary = _read_terminal(runtime, workflow_id)
         if kind == "missing":
@@ -2119,12 +2418,15 @@ async def _wait_terminal_and_emit(
             )
             kind = "completed"
         if kind != "pending":
-            if kind == "completed" and on_completed is not None:
-                await on_completed()
             _emit_terminal(workflow_id, summary, kind)
             return summary
-        await asyncio.sleep(_poll_delay(attempt))
-        attempt += 1
+        # 推送等待（见 _wait_terminal）：终态释放唤醒全部 waiter，event loop
+        # 在 await 期间让出，其他 parked flow 继续推进。
+        await runtime._wait_wait_point_async(
+            workflow_id,
+            _FLOW_TERMINAL_WAIT_KEY,
+            timeout_ms=int(_FLOW_TERMINAL_PARK_CAP_S * 1000),
+        )
 
 
 async def _replay_flow(
@@ -2140,6 +2442,9 @@ async def _replay_flow(
     version: int = 0,
     flow_name: str = "",
     announce: bool = False,
+    where_expr: list[Any] | None = None,
+    placement_wait_ms: int | None = None,
+    pool: str | None = None,
 ) -> Any:
     """续跑入口：以既有 ``workflow_id`` 重放 flow 函数体（sync / async 共用）。
 
@@ -2170,6 +2475,9 @@ async def _replay_flow(
             run_args=run_args,
             run_kwargs=run_kwargs,
             announce=announce,
+            where_expr=where_expr,
+            placement_wait_ms=placement_wait_ms,
+            pool=pool,
         )
         try:
             if is_async:
@@ -2189,30 +2497,14 @@ async def _replay_flow(
             if settled is exc:
                 raise
             raise settled from exc
+        # 返回值先于封口落盘：Completed 一旦可见，返回值必然已可读。若工作流
+        # 最终因并发失败落为 Failed/Cancelled，下面会把这条记录删掉。
+        if _should_persist_flow_result(runtime, workflow_id):
+            await _save_flow_result(runtime, workflow_id, result)
         _seal_flow_generation(runtime, workflow_id, state)
-
-        async def _persist_result(
-            workflow_id: str = workflow_id,
-            result: Any = result,
-        ) -> None:
-            save_future = _start_flow_result_save(runtime, workflow_id, result)
-            if save_future is None:
-                runtime._persist_flow_result(workflow_id, result)
-                return
-            try:
-                await asyncio.wrap_future(save_future)
-            except Exception:
-                _logger.warning(
-                    "flow %s: background result persistence failed",
-                    workflow_id,
-                    exc_info=True,
-                )
-
-        terminal = await _wait_terminal_and_emit(
-            runtime,
-            workflow_id,
-            on_completed=_persist_result,
-        )
+        terminal = await _wait_terminal_and_emit(runtime, workflow_id)
+        if terminal is not None and _terminal_kind(terminal) != "completed":
+            _forget_flow_result(runtime, workflow_id)
         _check_generation_deadline(terminal, workflow_id)
         return result
 
@@ -2227,27 +2519,32 @@ def _replay_node_outcome(runtime: Any, handle: Any, outcome: dict[str, Any]) -> 
     """
     state_name = outcome.get("state")
     task_id = handle.task_id
-    if state_name == "Completed":
+    if state_name == TASK_STATE_COMPLETED:
         runtime._on_task_result(
             SimpleNamespace(
                 task_id=task_id,
-                state="Completed",
+                state=TASK_STATE_COMPLETED,
                 result=outcome.get("result"),
                 error=None,
             )
         )
-    elif state_name == "Failed":
+    elif state_name == TASK_STATE_FAILED:
         runtime._on_task_result(
             SimpleNamespace(
                 task_id=task_id,
-                state="Failed",
+                state=TASK_STATE_FAILED,
                 result=None,
                 error=outcome.get("error") or "task failed (recorded in workflow history)",
             )
         )
-    elif state_name == "Cancelled":
+    elif state_name == TASK_STATE_CANCELLED:
         runtime._on_task_result(
-            SimpleNamespace(task_id=task_id, state="Cancelled", result=None, error=None)
+            SimpleNamespace(
+                task_id=task_id,
+                state=TASK_STATE_CANCELLED,
+                result=None,
+                error=None,
+            )
         )
     # Pending / Running：保持等待，orchestrator 派发结果经事件回灌解析。
 
@@ -2285,6 +2582,7 @@ def _safe_emit(
 
 __all__ = [
     "FLOW_REGISTRY",
+    "DefinitionProvider",
     "FlowDefinition",
     "FlowHandle",
     "continue_as_new",

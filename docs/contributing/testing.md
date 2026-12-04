@@ -96,11 +96,11 @@ uv run pytest tests/python/unit/test_docs_contract.py -q     # 公共 API docstr
 uv run mkdocs build --strict                                 # 死链与构建错误
 ```
 
-改动 Rust 热路径（路由、调度、任务分发、传输、事件日志、上下文）后跑
-`tests/python/unit/test_hot_path_guard.py`：它静态扫描这些文件，禁止运行期
-capability 动态分派（注册表 / 编解码 / Actor 往返形态）与 GIL 附加。新增热路径
-文件要同步登记该测试的
-`_HOT_PATH_FILES`。
+改动 Rust runtime 源码（路由、调度、任务分发、传输、事件日志、上下文等）后跑
+`tests/python/unit/test_hot_path_guard.py`：它静态扫描
+`crates/actant-core/src/runtime/**/*.rs`，禁止运行期 capability 动态分派
+（注册表 / 编解码 / Actor 往返形态）与 GIL 附加；唯一豁免是实现本体
+`runtime/capability.rs`，新增文件自动纳入，不需要手工登记。
 
 改动 `actant/actant.pyi`、配置类字段或 CLI 后，先重新生成参考页：
 

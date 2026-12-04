@@ -26,7 +26,8 @@ mod waitpoint;
 
 /// Python 暴露面的序列化形态，由 PyO3 边界层构造。
 pub use execution::FailureOutcome;
-pub use queries::{DagSnapshot, WorkflowStateSummary};
+pub(crate) use persistence::JOURNAL_BATCH;
+pub use queries::{DagSnapshot, PendingNode, WorkflowStateSummary};
 pub use state::Orchestrator;
 
 #[cfg(test)]

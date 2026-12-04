@@ -28,6 +28,12 @@ pub mod constants {
     /// 跨节点任务取消广播话题。
     pub const TOPIC_CANCEL: &str = "actant:cancel";
 
+    /// 每工作流的 journal 话题前缀：最终话题为 `workflow:{id}`。
+    ///
+    /// 单点定义，供 topic 拼接与 `workflow_id` 长度预算共用——两处各写一份
+    /// 字面量时，前缀一改就会让预算校验与实际 topic 脱节。
+    pub const WORKFLOW_TOPIC_PREFIX: &str = "workflow:";
+
     // --- LMDB 持久化存储键前缀 ---
 
     pub mod store_keys {
@@ -35,10 +41,11 @@ pub mod constants {
         pub const EXEC: &str = "orch:exec:";
         pub const PENDING: &str = "orch:pending:";
         pub const RESULT: &str = "orch:result:";
-        /// 每任务结果分槽：`orch:task_result:{workflow_id}:{task_id}`。
+        /// 每任务结果分槽：`orch:task_result:{workflow_id 字节数}:{workflow_id}:{task_id}`。
         ///
         /// 结果不进入执行快照（rkyv 侧跳过），分槽落盘使 dirty flush 只写
-        /// 新增结果、快照体积与结果大小无关。
+        /// 新增结果、快照体积与结果大小无关。id 带长度前缀，使前缀扫描不会
+        /// 跨工作流命中（`a` 与 `a:b` 互不包含）。
         pub const TASK_RESULT: &str = "orch:task_result:";
         /// 等待点快照：与 exec/pending 同批落盘的重放加速缓存，
         /// 事实源仍是 `workflow:{id}` topic 的等待点事件。
@@ -60,6 +67,14 @@ pub mod constants {
 
     /// 话题字符串最大长度。超过此长度的话题将被拒绝，防止畸形 gossip 消息导致内存无限增长。
     pub const MAX_TOPIC_LEN: usize = 256;
+
+    /// `workflow_id` 的最大字节数。
+    ///
+    /// 工作流 id 进入 `workflow:{id}` journal 话题，超长会让 `Topic::from` 把
+    /// 话题降级为 `TOPIC_INVALID`：本地 journal 仍能写，但跨节点的状态同步
+    /// 与取消广播会被路由器当作未知话题丢弃——故障只在多节点场景显现，且没有
+    /// 指向 id 的线索。因此在提交时按话题预算提前拒绝。
+    pub const MAX_WORKFLOW_ID_LEN: usize = MAX_TOPIC_LEN - WORKFLOW_TOPIC_PREFIX.len();
 
     /// 超长/畸形话题的哨兵值；`Topic::classify` 对未知前缀返回
     /// [`TopicRoute::Unknown`]，由路由器丢弃。
@@ -368,8 +383,9 @@ pub use constants::{
         RESULT as STORE_KEY_RESULT, SIGNAL_BUF as STORE_KEY_SIGNAL_BUF,
         TASK_RESULT as STORE_KEY_TASK_RESULT, WAIT as STORE_KEY_WAIT,
     },
-    TOPIC_CANCEL, TOPIC_FAILOVER, TOPIC_HEADS, TOPIC_HEARTBEAT, TOPIC_WORKFLOW_STATE_REQ,
-    TOPIC_WORKFLOW_STATE_RESP, WIRE_PROTOCOL_VERSION,
+    MAX_WORKFLOW_ID_LEN, TOPIC_CANCEL, TOPIC_FAILOVER, TOPIC_HEADS, TOPIC_HEARTBEAT,
+    TOPIC_WORKFLOW_STATE_REQ, TOPIC_WORKFLOW_STATE_RESP, WIRE_PROTOCOL_VERSION,
+    WORKFLOW_TOPIC_PREFIX,
 };
 
 /// Gossip 话题标识符。
@@ -491,7 +507,7 @@ pub struct WireEnvelope {
     pub message: WireMessage,
     /// 跨节点 trace 上下文（W3C `traceparent` 字符串）。
     ///
-    /// 发送方在 [`WireEnvelope::wrap`] 时由调用方经
+    /// 发送方在 [`encode_envelope`] 时由调用方经
     /// [`scope_inbound_trace`] 设置的入站上下文派生 child trace
     /// （无入站上下文则生成 root），按 W3C Trace Context 格式序列化为
     /// 字符串；接收方在 [`WireEnvelope::decode`] 后解析该字符串，创建
@@ -500,13 +516,13 @@ pub struct WireEnvelope {
     /// 与 MAC 协同：MAC 覆盖本字段，确保 traceparent 不可被中间人篡改
     /// （否则攻击者可注入伪造 trace-id 干扰排查）。
     ///
-    /// `None` 表示无 trace 上下文（如单元测试或调用方未启用 tracing），
-    /// 接收方据此创建独立 root span。
+    /// 协议路径（`encode_envelope`）恒写入 `Some`；`None` 仅见于
+    /// 手工构造的信封，接收方据此创建独立 root span。
     #[serde(default)]
     pub traceparent: Option<String>,
     /// Wire message BLAKE3 keyed MAC（节点身份认证 + 共享密钥签名）。
     ///
-    /// 由 [`WireEnvelope::wrap`] 在序列化 message 后计算并填入；
+    /// 由 [`encode_envelope`] 在序列化 message 后计算并填入；
     /// [`WireEnvelope::decode`] 恒定时间校验，签名不匹配则丢弃消息。
     ///
     /// - 集群共享密钥非空（已注册，见 [`register_wire_signing_key`]）：
@@ -518,9 +534,10 @@ pub struct WireEnvelope {
     ///   强制非空密钥的部署不存在此形态）。
     ///
     /// **边界**：MAC 只覆盖 gossip 面。直连协议（`DirectRequest` / `DirectResponse`：
-    /// 任务分发、结果投递、Ping 探测）不经 envelope——其对端身份由 iroh TLS
-    /// 端点认证 + `allowed_peer_ids` 白名单保障，无共享密钥 MAC；开放模式
-    /// （白名单为空）下任意可达对端可投递直连帧。
+    /// 任务分发、结果投递、Ping 探测）不经 envelope——其对端认证由传输层
+    /// （iroh TLS 端点认证 / 自定义 fabric 的 ACL）+ `allowed_peer_ids` 白名单
+    /// 保障，无共享密钥 MAC；开放模式（白名单为空）下任意可达对端可投递
+    /// 直连帧。
     ///
     /// MAC 覆盖范围：`version` + `message` + `traceparent` 三字段序列化后的字节，
     /// 不包含本字段自身（避免循环）。这样 MAC 与 wire 协议版本耦合，版本不匹配
@@ -538,9 +555,9 @@ pub struct WireEnvelope {
 ///
 /// ## 同进程多 Runtime 不同密钥的行为
 ///
-/// 调用链说明：`WireEnvelope::wrap` / `decode` 的全部生产调用点位于
+/// 调用链说明：`encode_envelope` / `decode` 的全部生产调用点位于
 /// `crates/actant-core/src/runtime/workflow/`（failover / gossip /
-/// network_router），密钥无法
+/// router），密钥无法
 /// 作为参数穿透到这些冻结中的调用点，故密钥保留进程级注册表并按 node 隔离：
 ///
 /// - **发送侧**：`wrap` 从消息的来源节点字段（heartbeat/claim/heads 的
@@ -579,7 +596,7 @@ static WIRE_SIGNING_KEYS: parking_lot::RwLock<WireSigningKeys> =
 // 当前 task 的入站 trace 上下文。
 //
 // 由 [`scope_inbound_trace`] / [`scope_inbound_trace_sync`] 在消息处理入口
-// 设置。当 wrap() 在该 scope 内被调用（消息转发场景），会读取此值并调用
+// 设置。当发送侧编码（encode_envelope）在该 scope 内被调用（消息转发场景），会读取此值并调用
 // `TraceContext::child` 生成延续 trace-id 的新 span-id。
 //
 // 用 task-local 而非 thread-local：tokio 多线程 runtime 的 work stealing
@@ -592,7 +609,7 @@ tokio::task_local! {
 
 /// 在 `fut` 执行期间把入站 trace 上下文挂到当前 task（task-local）。
 ///
-/// `ctx = None` 表示无入站上下文：scope 内的 wrap() 生成 root traceparent。
+/// `ctx = None` 表示无入站上下文：scope 内的发送侧编码生成 root traceparent。
 /// 用于消息处理入口（如 gossip 事件分发）把发送方 traceparent 解析结果
 /// 注入本 task，实现"接收 → 处理 → 转发"链路的 trace-id 延续。
 pub async fn scope_inbound_trace<F: std::future::Future>(
@@ -602,8 +619,12 @@ pub async fn scope_inbound_trace<F: std::future::Future>(
     INBOUND_TRACE.scope(ctx, fut).await
 }
 
-/// [`scope_inbound_trace`] 的同步版本，用于同步代码块内的 wrap() 测试与
-/// 纯同步生产路径。scope 可嵌套，退出按 LIFO 恢复。
+/// [`scope_inbound_trace`] 的同步版本，仅供测试在同步代码块内调用 `WireEnvelope::wrap()`。
+///
+/// 生产分发入口（router）全部是 async future，走
+/// [`scope_inbound_trace`]；仓库内不存在同步生产路径，故本函数收口为
+/// `cfg(test)`。scope 可嵌套，退出按 LIFO 恢复。
+#[cfg(test)]
 pub fn scope_inbound_trace_sync<R>(ctx: Option<TraceContext>, f: impl FnOnce() -> R) -> R {
     INBOUND_TRACE.sync_scope(ctx, f)
 }
@@ -611,7 +632,9 @@ pub fn scope_inbound_trace_sync<R>(ctx: Option<TraceContext>, f: impl FnOnce() -
 /// 查询某节点是否仍有已注册的 wire 签名密钥。
 ///
 /// 诊断与测试辅助：`Runtime` 生命周期（显式 shutdown / Drop）需要断言
-/// “进程级密钥未泄漏”。不属于稳定公共 API（`#[doc(hidden)]`）。
+/// “进程级密钥未泄漏”。仅测试构建编译（本 crate 单测或 `test-support`
+/// feature，后者由 actant-core 的 dev-dependencies 在测试构建时统一启用）。
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn wire_signing_key_registered(node: &NodeId) -> bool {
     WIRE_SIGNING_KEYS
@@ -623,7 +646,7 @@ pub fn wire_signing_key_registered(node: &NodeId) -> bool {
 
 /// 注册指定节点的 wire message 签名密钥（`RuntimeBuilder::build` 每次构建调用）。
 ///
-/// 同进程多 Runtime 的密钥隔离语义见 [`WireSigningKeys`] 文档。重复注册同一
+/// 同进程多 Runtime 的密钥隔离语义见 `WireSigningKeys` 文档。重复注册同一
 /// node 覆盖前值；传入空 `Vec` 表示该节点禁用签名（移除该节点条目）。
 /// `primary` 若来自该节点：还有其它已注册节点时回落到最近注册者，全部注销时
 /// 清除——既保证存活 Runtime 的无来源节点消息仍可签名，又使后续禁用签名的
@@ -677,7 +700,7 @@ fn signing_key_for(msg: &WireMessage) -> Option<std::sync::Arc<Vec<u8>>> {
 fn message_origin_node(msg: &WireMessage) -> Option<&NodeId> {
     match msg {
         WireMessage::NodeHeartbeat(m) => Some(&m.node_id),
-        WireMessage::SignedOrchestratorClaim(m) => Some(&m.claim.node_id),
+        WireMessage::MacOrchestratorClaim(m) => Some(&m.claim.node_id),
         WireMessage::HeadsExchange(m) => Some(&m.node_id),
         WireMessage::WorkflowStateRequest(m) => Some(&m.requesting_node),
         WireMessage::WorkflowStateResponse(_) | WireMessage::CancelBroadcast(_) => None,
@@ -709,10 +732,6 @@ fn mac_input_segments<'a>(
     ]
 }
 
-/// 计算一条 envelope（`mac: None`）的 wire MAC。
-///
-/// 序列化失败时返回错误而非降级为未签名：签名集群的接收端会丢弃无 MAC
-/// 消息，发送方必须能感知该失败。
 /// 发送侧 W3C traceparent 派生：当前线程的入站 trace 上下文（由
 /// `wire.recv` span 设置）存在则派生 child（延续 trace-id、新 span-id），
 /// 使"接收 → 处理 → 转发"链路在 OTLP span 树中保持关联；否则生成 root
@@ -729,6 +748,11 @@ fn outbound_traceparent() -> String {
     ctx.to_header()
 }
 
+/// 计算 envelope（`mac: None`）的 wire MAC——[`WireEnvelope::wrap`] 的签名
+/// 步骤。仅测试构建编译：生产编码路径 [`encode_envelope`] 对整段缓冲一次
+/// 计算，不再走分段组装。序列化失败时返回错误而非降级为未签名：签名集群
+/// 的接收端会丢弃无 MAC 消息，发送方必须能感知该失败。
+#[cfg(any(test, feature = "test-support"))]
 fn compute_wire_mac(
     key: &[u8],
     unsigned: &WireEnvelope,
@@ -746,6 +770,12 @@ fn compute_wire_mac(
 
 impl WireEnvelope {
     /// 用当前协议版本封装 [`WireMessage`]，并注入跨节点 trace 上下文与 wire MAC。
+    ///
+    /// **测试参考实现**：生产编码统一走 [`encode_envelope`]（单次编码、
+    /// 字节等价，由 `encode_envelope_matches_wrap_layout` 测试互锁）。
+    /// 本方法保留两步语义（先构造 unsigned 信封再按字段分段签名）作为
+    /// MAC 覆盖范围的活文档，仅测试构建编译（本 crate 单测或
+    /// `test-support` feature）。
     ///
     /// trace 上下文以 W3C `traceparent` 字符串形式注入，派生规则见
     /// [`outbound_traceparent`]：入站 scope 存在则生成 child，否则 root
@@ -765,6 +795,7 @@ impl WireEnvelope {
     /// 配置了签名密钥但无法序列化被签名内容时返回
     /// [`crate::common::ActantError::Serialization`]。不降级为未签名消息：
     /// 接收端在存在密钥时要求 MAC，静默降级只会让消息被丢弃且发送方无感知。
+    #[cfg(any(test, feature = "test-support"))]
     pub fn wrap(msg: WireMessage) -> crate::common::Result<Self> {
         let traceparent = outbound_traceparent();
         tracing::Span::current().record("wire.traceparent", &traceparent);
@@ -797,7 +828,7 @@ impl WireEnvelope {
     /// 丢弃趋势经 warn 日志观测）。
     ///
     /// MAC 验证依次尝试注册表中全部去重密钥（同进程多 Runtime 各自集群的
-    /// 消息均可验证，见 [`WireSigningKeys`]）；注册表为空 = 跳过验证
+    /// 消息均可验证，见 `WireSigningKeys`）；注册表为空 = 跳过验证
     /// （未配置集群共享密钥的开发模式）。
     ///
     /// 返回的元组包含消息本体与可选的跨节点 trace 上下文字符串（W3C `traceparent`）；
@@ -899,7 +930,7 @@ impl WireEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireMessage {
     NodeHeartbeat(NodeHeartbeat),
-    SignedOrchestratorClaim(SignedOrchestratorClaim),
+    MacOrchestratorClaim(MacOrchestratorClaim),
     HeadsExchange(HeadsExchange),
     WorkflowStateRequest(WorkflowStateRequest),
     WorkflowStateResponse(WorkflowStateResponse),
@@ -940,7 +971,7 @@ pub struct NodeHeartbeat {
     /// 节点宿主平台信息。`None` = 节点未上报（调用方未填充）。
     #[serde(default)]
     pub platform: Option<PlatformInfo>,
-    /// 用户自定义标签。发送侧校验 [`node_labels_within_limit`]，
+    /// 用户自定义标签。发送侧校验 [`crate::common::node_labels_within_limit`]，
     /// 超限整体置空。
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
@@ -950,10 +981,11 @@ pub struct NodeHeartbeat {
     /// 减少无效转发（最终一致）。
     #[serde(default)]
     pub available_quotas: BTreeMap<String, u32>,
-    /// 节点记录签名（身份与信任）：发送方 iroh endpoint 私钥对本结构
-    /// （`signature = None` 序列化）的 ed25519 签名。验证公钥来自
-    /// `endpoint_addr`（endpoint id 即公钥），无需密钥分发。
-    /// `None` = 未签名（`require_signed_records = false` 时接受）。
+    /// 节点记录 MAC（身份与信任）：配置了集群共享密钥时，发送方以
+    /// `payload_signing_key` 对本结构（`signature = None` 序列化）计算
+    /// BLAKE3 keyed MAC（KDF 域与 payload / wire MAC 隔离，见
+    /// `member_record_mac`）。信任模型与数据面一致：持有共享密钥即成员。
+    /// `None` = 未签名（`require_signed_records = true` 时拒绝）。
     #[serde(default)]
     pub signature: Option<Vec<u8>>,
     /// 节点拓扑角色。路由策略据此排除不执行任务的 orchestrator 节点。
@@ -973,21 +1005,17 @@ pub struct OrchestratorClaim {
     pub timestamp_ms: u64,
 }
 
-/// 带签名的 orchestrator claim。
+/// 带 MAC 的 orchestrator claim。
 ///
-/// 签名覆盖 `(node_id, workflow_id, timestamp_ms)`，由 `node_id` 对应的
-/// endpoint 私钥签发，接收方用 `node_id` 作为公钥验证，阻止冒用他人身份。
+/// MAC 覆盖 `(node_id, workflow_id, timestamp_ms)`，密钥为集群共享密钥
+/// `payload_signing_key`（BLAKE3 keyed MAC，KDF 域与 payload / wire MAC
+/// 隔离，见 `member_record_mac`）。验证通过即证明发送者持有成员密钥，
+/// 阻止冒用他人身份。空签名 = 未签名，`require_signed_records = true`
+/// 时拒绝。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedOrchestratorClaim {
+pub struct MacOrchestratorClaim {
     pub claim: OrchestratorClaim,
     pub signature: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum WireTaskOutcome {
-    Completed(Vec<u8>),
-    Failed(String),
-    Cancelled,
 }
 
 /// 跨节点任务取消广播消息。
@@ -1030,6 +1058,10 @@ pub struct WorkflowHead {
     /// 已成功完成的任务数。
     pub succeeded_count: usize,
     pub total_count: usize,
+    /// 任务集指纹（节点 id 排序后的 FNV-1a）：计数相同但任务集不同
+    /// （两台宿主部署不同代码且未 bump version）时，仅比计数会结构性
+    /// 漏同步——指纹不等即触发全量状态拉取。
+    pub task_set_hash: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1042,18 +1074,18 @@ pub struct HeadsExchange {
 #[path = "../../../../tests/rust/unit/common/wire.rs"]
 mod tests;
 
-/// 封装并序列化一条 wire 消息：`WireEnvelope::wrap` 语义的单次编码实现。
+/// 封装并序列化一条 wire 消息：全仓唯一的发送侧编码入口。
 ///
 /// 全仓广播路径（failover 心跳 / gossip heads / cancel 广播）共用的单点，
 /// 把「trace 注入 → MAC 计算 → postcard 编码 → 错误映射为
-/// [`ActantError::Serialization`]」收口在一处，调用方不再各自维护该序列。
+/// [`crate::common::ActantError::Serialization`]」收口在一处，调用方不再各自维护该序列。
 ///
 /// 单次编码：postcard 结构体序列化为各字段编码的顺序拼接（红线测试
 /// `mac_input_segments_match_unsigned_envelope_serialization` 锁定该等价），
 /// 因此先按字段序拼出 unsigned 缓冲、对整段缓冲算 MAC，再把末字节的
 /// `mac: None` 编码（单字节 0x00）替换为 `Some` 编码（0x01 + 32 字节 MAC）
 /// ——`message` 全程只编码一次，控制面高频消息（心跳可携带大活跃清单）
-/// 不再重复序列化。与 [`WireEnvelope::wrap`] 路径的字节等价由
+/// 不再重复序列化。与测试参考实现 `WireEnvelope::wrap` 的字节等价由
 /// `encode_envelope_matches_wrap_layout` 测试互锁。
 ///
 /// # Errors

@@ -120,10 +120,6 @@ fn assert_zero_rejected(mutate: impl FnOnce(&mut ActantConfig), field: &str) {
 /// 合法配置（见 Worker 派发闸）。
 #[test]
 fn validate_rejects_zero_capacities_and_intervals() {
-    assert_zero_rejected(
-        |c| c.worker.num_worker_processes = 0,
-        "worker.num_worker_processes",
-    );
     assert_zero_rejected(|c| c.actor.mailbox_capacity = 0, "actor.mailbox_capacity");
     assert_zero_rejected(
         |c| c.network.event_channel_capacity = 0,
@@ -149,6 +145,74 @@ fn validate_rejects_zero_capacities_and_intervals() {
         |c| c.gossip.heads_broadcast_interval_ms = 0,
         "gossip.heads_broadcast_interval_ms",
     );
+}
+
+/// 执行池布局校验由 `WorkerConfig::validate_pools` 承担，
+/// `ActantConfig::validate` 在启动前统一调用，不再只藏在 builder 里。
+#[test]
+fn validate_accepts_empty_pools_and_rejects_invalid_layout() {
+    let with_pools = |pools: Vec<WorkerPoolSpec>| ActantConfig {
+        worker: WorkerConfig {
+            worker_pools: pools,
+            ..WorkerConfig::default()
+        },
+        ..ActantConfig::default()
+    };
+    let spec = |name: &str, workers: usize| WorkerPoolSpec {
+        name: name.to_string(),
+        workers,
+        worker_program: "python3".to_string(),
+        worker_args: Vec::new(),
+        worker_env: Default::default(),
+    };
+
+    // 空池合法：submit-only 或由 builder 合成 default 池。
+    assert!(with_pools(Vec::new()).validate().is_ok());
+
+    let long_name = "k".repeat(crate::common::placement::PLACEMENT_MAX_STR + 1);
+    let invalid = [
+        vec![spec("gpu0", 1)],                         // 缺 default
+        vec![spec("default", 0)],                      // 零 worker
+        vec![spec("default", 1), spec("default", 1)],  // 重复名
+        vec![spec("default", 1), spec(" gpu0", 1)],    // 首尾空白
+        vec![spec("default", 1), spec(&long_name, 1)], // 超长
+    ];
+    for pools in invalid {
+        assert!(
+            with_pools(pools).validate().is_err(),
+            "invalid worker pool layout must be rejected by config.validate"
+        );
+    }
+}
+
+/// `default_task_timeout_ms = 0` 是合法配置：0 = 无硬超时，dispatcher 对
+/// `timeout.is_zero()` 显式走 pending 永不到期分支。validate 曾错误地拒绝 0，
+/// 把「无超时」变成无法表达的配置。
+#[test]
+fn validate_accepts_zero_default_task_timeout() {
+    let cfg = ActantConfig {
+        worker: WorkerConfig {
+            default_task_timeout_ms: 0,
+            ..WorkerConfig::default()
+        },
+        ..ActantConfig::default()
+    };
+    assert!(
+        cfg.validate().is_ok(),
+        "default_task_timeout_ms = 0 must mean 'no hard timeout', not a config error"
+    );
+}
+
+/// 事件历史留存的默认值必须是非零上限：0 = 永不裁剪会让 journal（含终态
+/// 结果字节）随每个工作流无限增长，长期运行的节点默认就该有界。
+#[test]
+fn event_log_retention_defaults_to_a_finite_cap() {
+    let cfg = WorkflowConfig::default();
+    assert_eq!(cfg.event_log_max_events_per_workflow, 10000);
+    // 部分反序列化路径（serde default 函数）必须与 Default 同值：
+    // 只有显式给出 0 才表示不裁剪。
+    let partial: WorkflowConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(partial.event_log_max_events_per_workflow, 10000);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

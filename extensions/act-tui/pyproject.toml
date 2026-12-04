@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "act-ext-tui"
-version = "0.1.0"
+version = "0.2.0"
 description = "Actant 终端控制台：vim 风格的 act-service 协议 v1 客户端（Textual TUI）"
 requires-python = ">=3.10"
 # act-ext-service 目前只随本仓库源码分发（进程边界协议不随核心包发布），
 # 独立安装前需先安装该包。
-dependencies = ["act-ext-service>=0.2.0", "textual>=1.0,<2.0"]
+dependencies = ["act-ext-service>=0.3.0", "textual>=1.0,<2.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

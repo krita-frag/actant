@@ -18,6 +18,9 @@ pub mod runtime;
 
 /// 框架测试支撑：内存假件（MockTransport / MockScheduler 等）。
 /// 仅在 `test-support` feature（或 crate 内测试）下编译。
+///
+/// 源文件必须留在 `src/` 下：发布包只带 `src/`，放在 `tests/` 里会让
+/// 「第三方启用 `test-support` 后可直接调用契约测试」这条承诺在发布形态下
+/// 编译失败。
 #[cfg(any(test, feature = "test-support"))]
-#[path = "../../../tests/rust/test_support.rs"]
 pub mod test_support;

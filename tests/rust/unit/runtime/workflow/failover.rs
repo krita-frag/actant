@@ -87,7 +87,8 @@ fn route_candidates_caches_per_version_and_tracks_peer_changes() {
 /// 判别力：`is_eligible` 以 `now - last_heartbeat_ms <= failure_timeout` 判活，
 /// 若保活心跳复用旧快照，`last_heartbeat_ms` 冻结在首次注册时刻——空闲期
 /// （无容量/成员变更）超过 ttl 后活 peer 被路由永久判死，新提交只能 defer
-/// 到饥饿失败。修复前该用例红：第二次保活心跳返回同一份 Arc 且时间戳不更新。
+/// 到饥饿失败。判别依据：第二次保活心跳若返回同一份 Arc 且时间戳不更新，
+/// 本用例失败。
 #[test]
 fn heartbeat_keepalive_refreshes_route_candidate_freshness() {
     let fm = make_fm("node-A");
@@ -141,6 +142,7 @@ fn peers_returns_fresh_peers_with_metadata() {
 
     let peers = fm.peers();
     assert_eq!(peers.len(), 1, "fresh peer must be visible");
+    assert_eq!(fm.peer_count(), 1, "peer_count must match the peer view");
     let peer = &peers[0];
     assert_eq!(peer.node_id.as_str(), "node-B");
     assert_eq!(peer.available_slots, 4);
@@ -154,6 +156,7 @@ fn peers_excludes_stale_and_unseen_peers() {
     let fm = make_fm("node-A");
     // 从未收到心跳的 peer 不可见
     assert!(fm.peers().is_empty());
+    assert_eq!(fm.peer_count(), 0);
 
     // last_heartbeat_ms 记录的是接收方本地时钟（handle_heartbeat 忽略发送方
     // timestamp_ms），故直接把内部记录回拨到 failure_timeout 之外模拟过期。
@@ -164,10 +167,12 @@ fn peers_excludes_stale_and_unseen_peers() {
         .unwrap()
         .last_heartbeat_ms = stale;
     assert!(fm.peers().is_empty(), "stale peer must be excluded");
+    assert_eq!(fm.peer_count(), 0);
 
     // 新鲜心跳恢复可见性
     fm.handle_heartbeat(&hb("node-stale", crate::common::epoch_millis()));
     assert_eq!(fm.peers().len(), 1);
+    assert_eq!(fm.peer_count(), 1);
 }
 
 #[test]
@@ -222,10 +227,10 @@ fn with_node_metadata_drops_oversized_labels() {
 
 // ───────────────────────── 身份与信任：心跳签名与成员校验 ─────────────────────────
 
-/// 以指定身份密钥构造开启 require_signed_records 的 manager。
-fn make_fm_with_identity(
+/// 以指定信任配置构造 manager（共享密钥 + require_signed_records + allowlist）。
+fn make_fm_with_trust(
     node_id: &str,
-    key: Option<iroh::SecretKey>,
+    key: Option<Vec<u8>>,
     require_signed: bool,
     allowlist: Vec<String>,
 ) -> FailoverManager {
@@ -241,32 +246,34 @@ fn make_fm_with_identity(
         FailoverConfig::default(),
         None,
     )
-    .with_identity(key, require_signed, allowlist)
+    .with_trust(key, require_signed, allowlist)
 }
 
-fn endpoint_addr_of(key: &iroh::SecretKey) -> String {
-    let addr = iroh::EndpointAddr::new(key.public());
-    let bytes = postcard::to_allocvec(&addr).expect("encode endpoint addr");
-    data_encoding::HEXLOWER.encode(&bytes)
-}
-
-fn signed_hb(key: &iroh::SecretKey, ts_ms: u64) -> NodeHeartbeat {
-    let endpoint_addr = endpoint_addr_of(key);
-    let mut hb = hb(key.public().to_string().as_str(), ts_ms);
-    hb.endpoint_addr = Some(endpoint_addr);
-    let unsigned = NodeHeartbeat {
-        inventory_version: 1,
+/// 与生产发送侧同一套 MAC：对 `signature = None` 的心跳序列化字节计算。
+fn mac_hb(key: &[u8], node_id: &str, ts_ms: u64) -> NodeHeartbeat {
+    let mut hb = hb(node_id, ts_ms);
+    let payload = postcard::to_allocvec(&NodeHeartbeat {
         signature: None,
         ..hb.clone()
-    };
-    let payload = postcard::to_allocvec(&unsigned).unwrap();
-    hb.signature = Some(key.sign(&payload).to_bytes().to_vec());
+    })
+    .unwrap();
+    hb.signature = Some(
+        crate::common::member_record_mac(key, &payload)
+            .expect("test keys are non-empty")
+            .to_vec(),
+    );
     hb
+}
+
+fn mac_claim(key: &[u8], claim: &OrchestratorClaim) -> Vec<u8> {
+    crate::common::member_record_mac(key, &FailoverManager::claim_signing_payload(claim))
+        .expect("test keys are non-empty")
+        .to_vec()
 }
 
 #[test]
 fn unsigned_heartbeat_rejected_when_required() {
-    let fm = make_fm_with_identity("node-A", None, true, Vec::new());
+    let fm = make_fm_with_trust("node-A", None, true, Vec::new());
     fm.handle_heartbeat(&hb("node-B", crate::common::epoch_millis()));
     assert!(
         fm.get_peer_infos().is_empty(),
@@ -275,29 +282,27 @@ fn unsigned_heartbeat_rejected_when_required() {
 }
 
 #[test]
-fn valid_signature_accepted() {
-    let key = iroh::SecretKey::generate();
-    let fm = make_fm_with_identity("node-A", None, true, Vec::new());
-    fm.handle_heartbeat(&signed_hb(&key, crate::common::epoch_millis()));
+fn valid_mac_accepted() {
+    let key = b"cluster-shared-secret".to_vec();
+    let fm = make_fm_with_trust("node-A", Some(key.clone()), true, Vec::new());
+    fm.handle_heartbeat(&mac_hb(&key, "node-B", crate::common::epoch_millis()));
     assert_eq!(
         fm.get_peer_infos().len(),
         1,
-        "correctly signed heartbeat must be accepted"
+        "correctly MACed heartbeat must be accepted"
     );
 }
 
 #[test]
-fn forged_signature_rejected() {
-    // 攻击者用自己的密钥签名，却声称是 node-B 的 endpoint 身份。
-    let attacker = iroh::SecretKey::generate();
-    let victim = iroh::SecretKey::generate();
-    let mut hb = signed_hb(&attacker, crate::common::epoch_millis());
-    hb.endpoint_addr = Some(endpoint_addr_of(&victim));
-    let fm = make_fm_with_identity("node-A", None, true, Vec::new());
-    fm.handle_heartbeat(&hb);
+fn forged_mac_rejected() {
+    // 非成员（持有不同密钥）伪造的心跳必须被拒。
+    let member = b"cluster-shared-secret".to_vec();
+    let attacker = b"attacker-key".to_vec();
+    let fm = make_fm_with_trust("node-A", Some(member), true, Vec::new());
+    fm.handle_heartbeat(&mac_hb(&attacker, "node-B", crate::common::epoch_millis()));
     assert!(
         fm.get_peer_infos().is_empty(),
-        "signature made by a different key must be rejected"
+        "MAC made with a foreign key must be rejected"
     );
 }
 
@@ -305,17 +310,17 @@ fn forged_signature_rejected() {
 fn stale_signed_heartbeat_rejected_replay_defense() {
     // 合法签名但发送方时间戳早于 failure_timeout：重放的旧心跳必须被拒，
     // 否则死亡节点可被无限重放维持在 peer 视图中。
-    let key = iroh::SecretKey::generate();
-    let fm = make_fm_with_identity("node-A", None, true, Vec::new());
+    let key = b"cluster-shared-secret".to_vec();
+    let fm = make_fm_with_trust("node-A", Some(key.clone()), true, Vec::new());
     let stale_ts = crate::common::epoch_millis().saturating_sub(10_000_000);
-    fm.handle_heartbeat(&signed_hb(&key, stale_ts));
+    fm.handle_heartbeat(&mac_hb(&key, "node-B", stale_ts));
     assert!(
         fm.get_peer_infos().is_empty(),
         "replayed stale signed heartbeat must be rejected"
     );
 
     // 新鲜时间戳的同一密钥签名照常接受。
-    fm.handle_heartbeat(&signed_hb(&key, crate::common::epoch_millis()));
+    fm.handle_heartbeat(&mac_hb(&key, "node-B", crate::common::epoch_millis()));
     assert_eq!(fm.get_peer_infos().len(), 1);
 }
 
@@ -323,10 +328,10 @@ fn stale_signed_heartbeat_rejected_replay_defense() {
 fn future_signed_heartbeat_rejected_replay_defense() {
     // 合法签名但时间戳远在未来：若不拒绝，同一份签名心跳可被无限重放，
     // 每次都刷新本地 `last_heartbeat_ms`，把死亡节点永久留在 peer 视图中。
-    let key = iroh::SecretKey::generate();
-    let fm = make_fm_with_identity("node-A", None, true, Vec::new());
+    let key = b"cluster-shared-secret".to_vec();
+    let fm = make_fm_with_trust("node-A", Some(key.clone()), true, Vec::new());
     let future_ts = crate::common::epoch_millis().saturating_add(10_000_000);
-    fm.handle_heartbeat(&signed_hb(&key, future_ts));
+    fm.handle_heartbeat(&mac_hb(&key, "node-B", future_ts));
     assert!(
         fm.get_peer_infos().is_empty(),
         "future-dated signed heartbeat must be rejected (replay bypass)"
@@ -351,53 +356,52 @@ fn oversized_inbound_labels_dropped() {
 
 #[test]
 fn unsigned_heartbeat_accepted_when_not_required() {
-    // 向后兼容：require_signed_records=false（默认）时缺签心跳照常入表。
-    let fm = make_fm_with_identity("node-A", None, false, Vec::new());
+    // 开放模式：require_signed_records=false（默认）时缺 MAC 心跳照常入表。
+    let fm = make_fm_with_trust("node-A", None, false, Vec::new());
     fm.handle_heartbeat(&hb("node-B", crate::common::epoch_millis()));
     assert_eq!(fm.get_peer_infos().len(), 1);
 }
 
 #[test]
 fn heartbeat_outside_allowlist_rejected() {
-    // allowlist 存 endpoint id（与 Runtime.production() 的登记方式一致）。
-    let member = iroh::SecretKey::generate();
-    let fm = make_fm_with_identity("node-A", None, false, vec![member.public().to_string()]);
-    // 心跳无 endpoint_addr → 无法证明成员资格，拒绝。
+    // allowlist 存节点 id；failover 层按 node_id 比对（传输层另有自己的
+    // peer id 白名单，与本表独立）。
+    let fm = make_fm_with_trust("node-A", None, false, vec!["node-D".to_string()]);
+    // node_id 不在 allowlist → 拒绝。
     fm.handle_heartbeat(&hb("node-B", crate::common::epoch_millis()));
     assert!(fm.get_peer_infos().is_empty());
-    // endpoint id 不在 allowlist → 拒绝。
-    let outsider = iroh::SecretKey::generate();
-    let mut foreign = hb("node-C", crate::common::epoch_millis());
-    foreign.endpoint_addr = Some(endpoint_addr_of(&outsider));
-    fm.handle_heartbeat(&foreign);
-    assert!(fm.get_peer_infos().is_empty());
-
-    // endpoint id 在 allowlist 内 → 接受；地址是完整 EndpointAddr。
-    let mut known = hb("node-D", crate::common::epoch_millis());
-    known.endpoint_addr = Some(endpoint_addr_of(&member));
-    fm.handle_heartbeat(&known);
+    // node_id 在 allowlist 内 → 接受。
+    fm.handle_heartbeat(&hb("node-D", crate::common::epoch_millis()));
     assert_eq!(fm.get_peer_infos().len(), 1);
 }
 
 #[test]
-fn production_identity_accepts_signed_heartbeat_with_full_endpoint_addr() {
-    // 生产组合：allowlist 存 endpoint id + require_signed_records。
-    // 心跳携带完整 EndpointAddr，验签必须从中取 endpoint id 作为公钥。
-    let key = iroh::SecretKey::generate();
-    let fm = make_fm_with_identity("node-A", None, true, vec![key.public().to_string()]);
-    fm.handle_heartbeat(&signed_hb(&key, crate::common::epoch_millis()));
+fn signed_heartbeat_with_allowlist_accepted() {
+    // 生产组合：allowlist 存节点 id + require_signed_records。
+    let key = b"cluster-shared-secret".to_vec();
+    let fm = make_fm_with_trust(
+        "node-A",
+        Some(key.clone()),
+        true,
+        vec!["node-B".to_string()],
+    );
+    fm.handle_heartbeat(&mac_hb(&key, "node-B", crate::common::epoch_millis()));
     assert_eq!(
         fm.get_peer_infos().len(),
         1,
-        "signed member heartbeat must be accepted in production mode"
+        "MACed member heartbeat must be accepted in production mode"
     );
 }
 
 #[test]
 fn own_heartbeat_skips_identity_checks() {
     // 本节点回环心跳（node_id == self）不受签名/allowlist 校验影响。
-    let key = iroh::SecretKey::generate();
-    let fm = make_fm_with_identity("node-A", Some(key), true, vec!["peer-allowed".to_string()]);
+    let fm = make_fm_with_trust(
+        "node-A",
+        Some(b"cluster-shared-secret".to_vec()),
+        true,
+        vec!["node-A".to_string()],
+    );
     fm.handle_heartbeat(&hb("node-A", crate::common::epoch_millis()));
     assert!(
         fm.get_peer_infos().is_empty(),
@@ -874,52 +878,56 @@ async fn claim_from_known_worker_is_rejected() {
 
 #[tokio::test]
 async fn signed_claim_is_accepted_after_verification() {
-    let key = iroh::SecretKey::generate();
-    let fm = make_fm_with_identity("node-A", None, true, vec![key.public().to_string()]);
+    let key = b"cluster-shared-secret".to_vec();
+    let fm = make_fm_with_trust(
+        "node-A",
+        Some(key.clone()),
+        true,
+        vec!["node-B".to_string()],
+    );
     let now = crate::common::epoch_millis();
-    fm.handle_heartbeat(&signed_hb(&key, now));
+    fm.handle_heartbeat(&mac_hb(&key, "node-B", now));
 
     let claim = OrchestratorClaim {
-        node_id: NodeId::new(key.public().to_string()),
+        node_id: NodeId::from("node-B".to_string()),
         workflow_id: WorkflowId("wf-signed".to_string()),
         timestamp_ms: now,
     };
-    let signature = key
-        .sign(&FailoverManager::claim_signing_payload(&claim))
-        .to_bytes()
-        .to_vec();
-    fm.handle_signed_claim(&SignedOrchestratorClaim { claim, signature })
+    let signature = mac_claim(&key, &claim);
+    fm.handle_signed_claim(&MacOrchestratorClaim { claim, signature })
         .await;
 
     assert!(
         fm.active_leases()
             .iter()
-            .any(|(w, n, _, _)| w == "wf-signed" && n == &key.public().to_string()),
+            .any(|(w, n, _, _)| w == "wf-signed" && n == "node-B"),
         "valid signed claim must create a lease"
     );
 }
 
 #[tokio::test]
 async fn signed_claim_with_tampered_payload_is_rejected() {
-    let key = iroh::SecretKey::generate();
-    let fm = make_fm_with_identity("node-A", None, true, vec![key.public().to_string()]);
+    let key = b"cluster-shared-secret".to_vec();
+    let fm = make_fm_with_trust(
+        "node-A",
+        Some(key.clone()),
+        true,
+        vec!["node-B".to_string()],
+    );
     let now = crate::common::epoch_millis();
-    fm.handle_heartbeat(&signed_hb(&key, now));
+    fm.handle_heartbeat(&mac_hb(&key, "node-B", now));
 
     let claim = OrchestratorClaim {
-        node_id: NodeId::new(key.public().to_string()),
+        node_id: NodeId::from("node-B".to_string()),
         workflow_id: WorkflowId("wf-tampered".to_string()),
         timestamp_ms: now,
     };
-    let signature = key
-        .sign(&FailoverManager::claim_signing_payload(&claim))
-        .to_bytes()
-        .to_vec();
+    let signature = mac_claim(&key, &claim);
     let tampered = OrchestratorClaim {
         timestamp_ms: now + 1,
         ..claim
     };
-    fm.handle_signed_claim(&SignedOrchestratorClaim {
+    fm.handle_signed_claim(&MacOrchestratorClaim {
         claim: tampered,
         signature,
     })
@@ -936,15 +944,22 @@ async fn signed_claim_with_tampered_payload_is_rejected() {
 #[test]
 fn peer_info_preserves_all_fields() {
     let fm = make_fm("node-A");
-    let now = crate::common::epoch_millis();
-    let mut heartbeat = hb("node-B", now);
+    let sent_at = crate::common::epoch_millis();
+    let mut heartbeat = hb("node-B", sent_at);
     heartbeat.available_slots = 6;
     heartbeat.max_slots = 12;
     fm.handle_heartbeat(&heartbeat);
+    let received_at = crate::common::epoch_millis();
 
     let infos = fm.get_peer_infos();
     let peer = &infos[&NodeId::from("node-B".to_string())];
-    assert_eq!(peer.last_heartbeat_ms, now);
+    // `last_heartbeat_ms` 记录接收方本地时钟（见 `FailoverManager::handle_heartbeat`），
+    // 不能用发送侧时间戳精确断言，只校验落在本次调用的时间窗内。
+    assert!(
+        (sent_at..=received_at).contains(&peer.last_heartbeat_ms),
+        "last_heartbeat_ms={} not in [{sent_at}, {received_at}]",
+        peer.last_heartbeat_ms
+    );
     assert_eq!(peer.available_slots, 6);
     assert_eq!(peer.max_slots, 12);
     assert_eq!(peer.endpoint_addr.as_deref(), Some("peer-node-B"));
@@ -982,8 +997,7 @@ impl Actor for StubWorkflowActor {
             }),
             "reschedule_incomplete_tasks" => {
                 let tasks = vec![TaskDefinition {
-                    tags: Vec::new(),
-                    quota: None,
+                    placement: Default::default(),
                     pinned_target: false,
                     id: crate::common::TaskId::from("t-rescheduled".to_string()),
                     name: "rescheduled".to_string(),
@@ -1134,7 +1148,7 @@ impl Scheduler for RecordingScheduler {
     async fn enqueue_batch(
         &self,
         _tasks: Vec<crate::common::TaskDefinition>,
-    ) -> crate::common::Result<()> {
+    ) -> std::result::Result<(), crate::runtime::workflow::EnqueueFailure> {
         Ok(())
     }
 
@@ -1660,8 +1674,7 @@ async fn make_fm_short_lease_with_bus_and_transport(
 /// 构造一条直提任务的完整定义，供 `record_outbound` 的租约重投路径使用。
 fn standalone_task(task_id: &str, workflow_id: Option<&str>, task_name: &str) -> TaskDefinition {
     TaskDefinition {
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
         pinned_target: false,
         id: TaskId::from(task_id.to_string()),
         name: task_name.to_string(),
@@ -1711,7 +1724,7 @@ async fn node_lost_settles_inflight_forwarded_tasks() {
         "only node-B's entry may be drained; node-C's task is still in flight"
     );
     match rx.try_recv().expect("TaskFailed must be published") {
-        TaskLifecycleEvent::TaskFailed(c) => {
+        TaskLifecycleEvent::Terminal(c) => {
             assert_eq!(c.task_id().as_str(), "task-lost");
             assert_eq!(c.task_name(), "slow_task");
             assert_eq!(c.workflow_id().as_str(), "wf-x");
@@ -1738,7 +1751,8 @@ async fn node_lost_error_carries_kind_prefix() {
     register_and_age_peer(&fm, "node-B", &[]).await;
     fm.detect_and_claim_failed_nodes().await;
 
-    let TaskLifecycleEvent::TaskFailed(c) = rx.try_recv().expect("TaskFailed must be published")
+    let TaskLifecycleEvent::Terminal(c @ TaskCompletion::Failed { .. }) =
+        rx.try_recv().expect("TaskFailed must be published")
     else {
         panic!("expected TaskFailed");
     };
@@ -1943,7 +1957,8 @@ async fn probe_settles_tasks_of_ghost_target() {
         0,
         "ghost target's in-flight task must be settled"
     );
-    let TaskLifecycleEvent::TaskFailed(c) = rx.try_recv().expect("TaskFailed must be published")
+    let TaskLifecycleEvent::Terminal(c @ TaskCompletion::Failed { .. }) =
+        rx.try_recv().expect("TaskFailed must be published")
     else {
         panic!("expected TaskFailed");
     };
@@ -1977,7 +1992,7 @@ async fn probe_keeps_tasks_of_live_target() {
     );
 }
 
-// ─────────────── 配额视图（M4） ───────────────
+// ─────────────── 配额视图 ───────────────
 
 /// `send_heartbeat` 广播的节点记录必须携带本节点剩余配额。
 #[tokio::test]
@@ -1990,7 +2005,7 @@ async fn heartbeat_broadcasts_remaining_quotas() {
     capacities.insert("gpu".to_string(), 2u32);
     let tracker = Arc::new(QuotaTracker::new(capacities));
     let _guard = tracker
-        .try_acquire(Some("gpu"))
+        .try_acquire_claims(&[("gpu".to_string(), 1u32)].into_iter().collect())
         .expect("declared quota")
         .expect("capacity available");
     fm.set_quota_tracker(tracker);
@@ -2099,30 +2114,22 @@ async fn leases_survive_manager_rebuild_from_store() {
 }
 
 #[test]
-fn signed_heartbeat_with_spoofed_node_id_rejected() {
-    // 攻击者用自己的合法密钥签名，却把 node_id 写成受害节点：签名有效，
-    // 但身份与 node_id 不一致，必须拒绝，否则任务/结果会落到冒名者身上。
-    let attacker = iroh::SecretKey::generate();
-    let victim = iroh::SecretKey::generate();
-    let mut spoof = hb(&victim.public().to_string(), crate::common::epoch_millis());
-    spoof.endpoint_addr = Some(endpoint_addr_of(&attacker));
-    let unsigned = NodeHeartbeat {
-        inventory_version: 1,
-        signature: None,
-        ..spoof.clone()
-    };
-    spoof.signature = Some(
-        attacker
-            .sign(&postcard::to_allocvec(&unsigned).unwrap())
-            .to_bytes()
-            .to_vec(),
-    );
-
-    let fm = make_fm_with_identity("node-A", None, true, Vec::new());
-    fm.handle_heartbeat(&spoof);
-    assert!(
-        fm.get_peer_infos().is_empty(),
-        "heartbeat whose node_id differs from endpoint identity must be rejected"
+fn member_mac_anchors_to_shared_secret_not_node_id() {
+    // 信任锚是集群共享密钥而非 node_id：持有成员密钥的节点可以为任意
+    // node_id 发言（与数据面 wire MAC 的信任边界一致）。逐节点不可抵赖的
+    // 身份绑定是传输层职责（iroh：node_id == endpoint id；自定义 fabric：
+    // mTLS / ACL）。非成员伪造由 `forged_mac_rejected` 钉住。
+    let key = b"cluster-shared-secret".to_vec();
+    let fm = make_fm_with_trust("node-A", Some(key.clone()), true, Vec::new());
+    fm.handle_heartbeat(&mac_hb(
+        &key,
+        "node-never-seen",
+        crate::common::epoch_millis(),
+    ));
+    assert_eq!(
+        fm.get_peer_infos().len(),
+        1,
+        "member MAC must be accepted for any node_id: the key is the trust anchor"
     );
 }
 
@@ -2176,8 +2183,8 @@ async fn arbitrate_lease_overlaps_rebroadcasts_claim_for_alive_peer() {
     let (topic, data) = transport.last_broadcast().expect("broadcast recorded");
     assert_eq!(topic, TOPIC_FAILOVER);
     let (msg, _) = WireEnvelope::decode(&data).expect("valid envelope");
-    let WireMessage::SignedOrchestratorClaim(signed) = msg else {
-        panic!("expected SignedOrchestratorClaim, got {msg:?}");
+    let WireMessage::MacOrchestratorClaim(signed) = msg else {
+        panic!("expected MacOrchestratorClaim, got {msg:?}");
     };
     assert_eq!(signed.claim.workflow_id.0, "wf-overlap");
     assert_eq!(
@@ -2279,7 +2286,7 @@ async fn recover_discards_future_dated_lease_from_store() {
     );
 }
 
-// ───────────────────────── 让位：执行层撤销（K05-02） ─────────────────────────
+// ───────────────────────── 让位：执行层撤销 ─────────────────────────
 
 /// 收到对端 claim 后，本地必须同时撤销**排队中的任务**。
 ///
@@ -2329,7 +2336,7 @@ async fn own_claim_keeps_queued_tasks() {
     );
 }
 
-// ───────────────────────── 派发闸：租约所有权（K05-03） ─────────────────────────
+// ───────────────────────── 派发闸：租约所有权 ─────────────────────────
 
 /// 派发前闸口的判据只有租约归属：无租约放行、自持放行、对端持有拒绝。
 #[tokio::test]
@@ -2407,11 +2414,13 @@ fn heartbeat_inventory_is_applied_by_version() {
 /// 发送侧：代际未变时心跳只带版本号（清单为空），变化后才带全量。
 #[tokio::test]
 async fn heartbeat_sends_inventory_only_when_generation_changes() {
-    use crate::runtime::workflow::orchestrator::types::{ActiveInventory, SlotState, WorkflowSlot};
+    use crate::runtime::workflow::orchestrator::types::{
+        ActiveInventory, SlotHandle, SlotState, WorkflowSlot,
+    };
     use crate::runtime::workflow::WorkflowExecution;
     use dashmap::DashMap;
 
-    let slots: Arc<DashMap<WorkflowId, WorkflowSlot>> = Arc::new(DashMap::new());
+    let slots: Arc<DashMap<WorkflowId, SlotHandle>> = Arc::new(DashMap::new());
     let inventory = Arc::new(ActiveInventory::new(Arc::clone(&slots)));
     let fm = make_fm("node-A").with_active_inventory(Arc::clone(&inventory));
 
@@ -2433,12 +2442,12 @@ async fn heartbeat_sends_inventory_only_when_generation_changes() {
     let wf = WorkflowId::from("wf-inventory-delta");
     slots.insert(
         wf.clone(),
-        WorkflowSlot {
+        Arc::new(parking_lot::RwLock::new(WorkflowSlot {
             dag: crate::runtime::workflow::Dag::new(),
             execution: WorkflowExecution::new(wf.clone(), vec![]),
             pending: HashMap::new(),
             state: SlotState::Ready,
-        },
+        })),
     );
     inventory.bump();
     let (v3, ids3, full3) = fm.local_inventory().await;

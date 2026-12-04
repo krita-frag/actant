@@ -1,7 +1,7 @@
 """DAG 编排流水线：以 ``@flow`` + ``task.submit`` 构建真实可查询的工作流。
 
 本示例演示动态 DAG 语义：flow 函数体以命令式方式调用 ``task.submit()``，
-依赖通过 ``AsyncResult`` 自动解析（下游 submit 阻塞等待上游结果）隐式表达。
+依赖通过 ``Future`` 自动解析（下游 submit 阻塞等待上游结果）隐式表达。
 每次 ``submit`` 立即在工作流中登记节点并建立依赖边（提交粒度重放），
 任务结果回灌驱动状态机推进到终态。
 
@@ -78,7 +78,7 @@ def store(payload: str) -> str:
 
 @flow(name="flow-pipeline")
 def pipeline(src: int, *, fail: bool = False) -> str:
-    """编排函数体：命令式组合任务，依赖经 AsyncResult 自动解析。
+    """编排函数体：命令式组合任务，依赖经 Future 自动解析。
 
     返回值即整个 flow 的返回值（下游 ``store`` 的结果）。
     """
@@ -89,7 +89,7 @@ def pipeline(src: int, *, fail: bool = False) -> str:
     transformed = transform_raw.submit(raw)
     analyzed = analyze_stats.submit(raw)
 
-    # 汇合：partition 同时等待两个上游 AsyncResult，自动阻塞解析。
+    # 汇合：partition 同时等待两个上游 Future，自动阻塞解析。
     routed = partition.submit(transformed, analyzed, fail=fail)
 
     # 失败路径的末尾任务：partition 成功时才执行。

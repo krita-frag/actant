@@ -1,8 +1,7 @@
 # Python 层性能基准测试
 
 Actant Python API 性能基准：独立脚本形态（run_bench.py 与三个可独立运行的
-观测脚本），覆盖任务调度与 flow 端到端路径。pytest-benchmark 风格的
-bench_*.py 轨道已删除（不在 CI 执行范围，属双轨死设施）。
+观测脚本），覆盖任务调度与 flow 端到端路径。
 
 ## 运行方式
 

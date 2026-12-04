@@ -14,11 +14,13 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, Label, Static
 
 from act_ext_tui.app import VimKeysMixin
-from act_ext_tui.model import decode_signal_payload, parse_submit_args
+from act_ext_tui.model import cluster_node_rows, decode_signal_payload, parse_submit_args
 
 __all__ = [
     "CancelConfirmModal",
+    "DrainConfirmModal",
     "HelpModal",
+    "NodeDetailModal",
     "SignalModal",
     "SubmitModal",
     "WaitPointsModal",
@@ -26,13 +28,14 @@ __all__ = [
 
 _HELP_ROWS: list[tuple[str, str]] = [
     ("j / k / g / G / Ctrl-d / Ctrl-u", "移动 / 置顶底 / 翻页"),
-    ("⏎", "进入详情"),
+    ("⏎", "进入详情 · 节点屏：节点详情"),
     ("q / escape", "退出 / 返回上一屏"),
     ("/", "过滤列表 · 详情页搜索 journal（escape 恢复全量）"),
-    ("S", "循环排序键：severity → flow → id → duration → updated"),
-    ("A", "切换 include_archived"),
+    ("s", "循环排序键：severity → flow → id → duration → updated"),
+    ("a", "切换 include_archived"),
+    ("N", "集群节点屏：本节点 + 在线 peer"),
     ("r", "立即刷新"),
-    ("d", "取消选中的工作流（需确认）"),
+    ("d", "列表/详情：取消工作流 · 节点屏：排空/恢复本节点（需确认）"),
     ("x", "跳到首个 Failed 行并显示错误"),
     ("w", "列表：watch/取消 watch（终态通知+铃声）· 详情：等待点面板"),
     ("e", "导出 journal 到当前目录（详情页）"),
@@ -103,6 +106,128 @@ class CancelConfirmModal(ModalScreen[bool]):
 
     def action_abort(self) -> None:
         self.dismiss(False)
+
+
+class DrainConfirmModal(ModalScreen[bool]):
+    """排空/恢复本节点的确认模态；``dismiss(True)`` 表示确认。"""
+
+    DEFAULT_CSS = """
+    ModalScreen { background: $background 85%; }
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        ("y", "confirm", "确认"),
+        ("n", "abort", "再想想"),
+        ("escape", "abort", "再想想"),
+    ]
+
+    def __init__(self, node_id: str, *, draining: bool) -> None:
+        super().__init__()
+        self._node_id = node_id
+        self._draining = draining
+
+    def compose(self) -> ComposeResult:
+        action = "排空" if self._draining else "恢复"
+        effect = (
+            "排空后停止接纳新任务，在途任务继续完成。"
+            if self._draining
+            else "恢复后重新参与路由与新任务接纳。"
+        )
+        with Vertical(id="confirm-dialog"):
+            yield Static(
+                f"{action}本节点 [b]{self._node_id}[/b]？{effect}",
+                id="confirm-text",
+            )
+            with Static(id="confirm-buttons"):
+                yield Button(
+                    f"确认{action} (y)", variant="warning", id="drain-yes"
+                )
+                yield Button("再想想 (n)", variant="default", id="drain-no")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "drain-yes")
+
+    def action_confirm(self) -> None:
+        self.dismiss(True)
+
+    def action_abort(self) -> None:
+        self.dismiss(False)
+
+
+class NodeDetailModal(ModalScreen[None]):
+    """集群节点详情：身份、状态、容量、地址与本节点在途任务。"""
+
+    DEFAULT_CSS = """
+    ModalScreen { background: $background 85%; }
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        ("escape", "close", "关闭"),
+        ("q", "close", "关闭"),
+    ]
+
+    def __init__(self, node: dict[str, Any], *, is_self: bool) -> None:
+        super().__init__()
+        self._is_self = is_self
+        self._rows = cluster_node_rows(node, is_self=is_self)
+        raw_tasks = node.get("tasks")
+        self._tasks = (
+            [item for item in raw_tasks if isinstance(item, dict)]
+            if isinstance(raw_tasks, list)
+            else []
+        )
+
+    def compose(self) -> ComposeResult:
+        table = RichTable(show_header=False, box=None, padding=(0, 2))
+        table.add_column("字段", style="bold")
+        table.add_column("值")
+        for label, value in self._rows:
+            table.add_row(label, value)
+        title = "本节点" if self._is_self else "Peer"
+        node_id = dict(self._rows).get("node_id", "—")
+        with Vertical(id="node-dialog"):
+            yield Label(f"{title} {node_id}", id="node-title")
+            yield Static(table, id="node-text")
+            if self._is_self:
+                deferred = sum(1 for task in self._tasks if task.get("reason"))
+                yield Static(
+                    f"在途任务 {len(self._tasks)} · 延后 {deferred}", id="node-tasks-title"
+                )
+                if self._tasks:
+                    task_table = RichTable(show_header=True, box=None, padding=(0, 2))
+                    task_table.add_column("task_id")
+                    task_table.add_column("state")
+                    task_table.add_column("attempt")
+                    task_table.add_column("workflow")
+                    task_table.add_column("why")
+                    for task in self._tasks:
+                        attempt = task.get("attempt")
+                        reason = task.get("reason")
+                        waited = task.get("waited_ms")
+                        why = "—"
+                        if reason:
+                            why = str(reason)
+                            if isinstance(waited, int):
+                                why = f"{why} (waited {waited}ms)"
+                        task_table.add_row(
+                            str(task.get("task_id") or "—"),
+                            str(task.get("name") or task.get("state") or "—"),
+                            str(attempt) if isinstance(attempt, int) else "—",
+                            str(task.get("workflow_id") or "—"),
+                            why,
+                        )
+                    yield Static(task_table, id="node-tasks")
+                else:
+                    yield Static("（无在途任务）", id="node-tasks-empty")
+            else:
+                yield Static(
+                    "远端 peer 无任务级读面（仅容量/slot 视图）",
+                    id="node-tasks-empty",
+                )
+            yield Static("escape 关闭", id="node-hint")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
 
 
 class WaitPointsModal(ModalScreen[None]):
@@ -261,7 +386,7 @@ class SubmitModal(VimKeysMixin, ModalScreen[None]):
         for ref in self._refs:
             table.add_row(ref.name, str(ref.version), ref.hash[:12], key=ref.name)
         with Vertical(id="submit-dialog"):
-            yield Label("提交工作流", id="signal-title")
+            yield Label("提交工作流", id="submit-title")
             yield table
             yield Input(
                 placeholder='args：[1, "x"] 位置参 · {"k": 1} 关键字参 · 3 单参 · 空=无参（⏎ 递交）',

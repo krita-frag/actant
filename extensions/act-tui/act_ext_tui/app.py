@@ -22,8 +22,8 @@ _T = TypeVar("_T")
 class VimKeysMixin(Screen[None]):
     """``j``/``k`` 在焦点组件上等价方向键（DataTable 移光标，其余滚动）。
 
-    以 Screen 级绑定下发：App 级字符绑定在模态场景不会被路由
-    （``q``/``?`` 此前经 Screen 级或真实终端实证），Screen 级优先级明确。
+    以 Screen 级绑定下发：App 级字符绑定在模态场景不会被路由，
+    Screen 级优先级更明确。
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -106,7 +106,7 @@ class ActTuiApp(App[None]):
     }
 
     CSS = """
-    #fleet-header, #detail-header {
+    #fleet-header, #detail-header, #nodes-header {
         height: auto;
         padding: 0 1;
         background: $surface;
@@ -123,8 +123,20 @@ class ActTuiApp(App[None]):
         background: $surface;
         border: round $primary;
     }
+    #node-dialog {
+        width: 85%;
+        max-width: 95%;
+        height: auto;
+        margin: 2 4;
+        padding: 1 2;
+        background: $surface;
+        border: round $primary;
+    }
     /* Static 的 auto 宽度对 rich renderable 测量为 0，需显式撑满容器 */
-    #help-text, #waitpoint-text, #confirm-text { width: 100%; }
+    #help-text, #waitpoint-text, #confirm-text, #node-text,
+    #node-tasks, #node-tasks-title, #node-tasks-empty { width: 100%; }
+    #node-tasks-title { margin-top: 1; }
+    #node-hint { color: $text-muted; }
     #confirm-buttons { height: auto; padding: 1 0; }
     #confirm-buttons Button { margin: 0 1; }
     """
@@ -178,6 +190,18 @@ class ActTuiApp(App[None]):
         self.jumplist.visit(("list", None))
         self.pop_screen()
 
+    def open_nodes(self) -> None:
+        """进入集群节点屏；jumplist 记录一次手动导航。"""
+        from act_ext_tui.screens.nodes import NodesScreen
+
+        self.jumplist.visit(("nodes", None))
+        self.push_screen(NodesScreen())
+
+    def pop_nodes(self) -> None:
+        """从节点屏返回列表；jumplist 记录一次手动导航。"""
+        self.jumplist.visit(("list", None))
+        self.pop_screen()
+
     def action_jump_back(self) -> None:
         location = self.jumplist.back()
         if location is not None:
@@ -190,10 +214,20 @@ class ActTuiApp(App[None]):
 
     def _navigate(self, location: tuple[str, str | None]) -> None:
         from act_ext_tui.screens.detail import DetailScreen
+        from act_ext_tui.screens.nodes import NodesScreen
         from act_ext_tui.screens.workflows import WorkflowsScreen
 
         kind, workflow_id = location
         current = self.screen
+        # 模态（帮助 / 确认 / 提交）不参与 jumplist 导航：先把模态关掉再走，
+        # 否则目标屏压在模态之上，模态被卡在栈中要多次返回才能清掉。
+        if not isinstance(current, (WorkflowsScreen, DetailScreen, NodesScreen)):
+            self.pop_screen()
+            current = self.screen
+        if kind == "nodes":
+            if not isinstance(current, NodesScreen):
+                self.push_screen(NodesScreen())
+            return
         if kind == "detail" and workflow_id is not None:
             if isinstance(current, DetailScreen):
                 if current.workflow_id != workflow_id:
@@ -202,7 +236,7 @@ class ActTuiApp(App[None]):
                 return
             self.push_screen(DetailScreen(workflow_id))
             return
-        if isinstance(current, DetailScreen):
+        if isinstance(current, (DetailScreen, NodesScreen)):
             self.pop_screen()
         # 列表屏在屏幕栈中保活，光标位置原样保留，只需触发一次数据刷新。
         if isinstance(self.screen, WorkflowsScreen):

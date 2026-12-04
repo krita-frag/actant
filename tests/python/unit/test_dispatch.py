@@ -1,94 +1,100 @@
-"""``actant._internal.tasks.helpers._execute_with_retries`` 单元测试（不依赖 Runtime）。"""
+"""同步/异步入口适配：判定、上下文识别与双后端分派。"""
+
 from __future__ import annotations
 
-import cloudpickle
+import asyncio
+import functools
+from collections.abc import Callable
 
-from actant._internal.tasks.helpers import (
-    _execute_with_retries,
+import pytest
+
+from actant._internal.dispatch import (
+    context_dual,
+    in_async_context,
+    is_async_fn,
+    run_coro_as_sync,
 )
-from actant.exceptions import TaskCancelledError
+from actant.exceptions import BlockingInEventLoopError
 
 
-class _FakeCancelToken:
-    def __init__(self, cancelled: bool = False) -> None:
-        self._cancelled = cancelled
-
-    def is_cancelled(self) -> bool:
-        return self._cancelled
+async def _async_add_one(value: int) -> int:
+    return value + 1
 
 
-def _deserialize_outcome(payload: bytes) -> tuple[bool, object]:
-    return cloudpickle.loads(payload)
+def _sync_add_one(value: int) -> int:
+    return value + 1
 
 
-def test_execute_with_retries_success() -> None:
-    # _execute_with_retries 直接返回 (success, payload_obj) 元组，不序列化。
-    # payload_obj 是 result 对象本身。
-    ok, result_obj = _execute_with_retries(
-        lambda: 42,
-        (),
-        {},
-        retries=0,
-        retry_delay_ms=0,
-        task_id="t1",
-        cancel_token=_FakeCancelToken(),
-    )
-    assert ok is True
-    assert result_obj == 42
+class TestIsAsyncFn:
+    def test_async_def(self) -> None:
+        assert is_async_fn(_async_add_one)
+
+    def test_sync_def(self) -> None:
+        assert not is_async_fn(_sync_add_one)
+
+    def test_partial_async(self) -> None:
+        assert is_async_fn(functools.partial(_async_add_one))
+
+    def test_wrapped_async(self) -> None:
+        @functools.wraps(_async_add_one)
+        def wrapper(*args: object, **kwargs: object) -> object:
+            return _async_add_one(*args, **kwargs)  # type: ignore[arg-type]
+
+        assert is_async_fn(wrapper)
 
 
-def test_execute_with_retries_exhausted() -> None:
-    """重试次数耗尽后返回异常对象（不序列化为 bytes）。"""
-    ok, exc_obj = _execute_with_retries(
-        lambda: (_ for _ in ()).throw(ValueError("boom")),
-        (),
-        {},
-        retries=2,
-        retry_delay_ms=0,
-        task_id="t1",
-        cancel_token=_FakeCancelToken(),
-    )
-    assert ok is False
-    assert isinstance(exc_obj, ValueError)
-    assert str(exc_obj) == "boom"
+class TestInAsyncContext:
+    def test_sync_context(self) -> None:
+        assert in_async_context() is False
+
+    def test_async_context(self) -> None:
+        observed: list[bool] = []
+
+        async def _main() -> None:
+            observed.append(in_async_context())
+
+        asyncio.run(_main())
+        assert observed == [True]
 
 
-def test_execute_with_retries_cancelled_before_attempt() -> None:
-    """cancel_token 已取消时直接返回 TaskCancelledError 对象。"""
-    ok, exc_obj = _execute_with_retries(
-        lambda: 42,
-        (),
-        {},
-        retries=0,
-        retry_delay_ms=0,
-        task_id="t1",
-        cancel_token=_FakeCancelToken(cancelled=True),
-    )
-    assert ok is False
-    assert isinstance(exc_obj, TaskCancelledError)
+class TestContextDual:
+    def test_sync_context_returns_value(self) -> None:
+        both: Callable[..., object] = context_dual(_sync_add_one, _async_add_one)
+        assert both(1) == 2
+
+    def test_async_context_returns_coroutine(self) -> None:
+        both: Callable[..., object] = context_dual(_sync_add_one, _async_add_one)
+
+        async def _main() -> None:
+            pending = both(41)
+            assert asyncio.iscoroutine(pending)
+            assert await pending == 42  # type: ignore[misc]
+
+        asyncio.run(_main())
 
 
-def test_execute_with_retries_cancel_during_retry() -> None:
-    """重试延迟期间被取消应返回 TaskCancelledError 对象。"""
-    token = _FakeCancelToken()
+class TestRunCoroAsSync:
+    def test_runs_coroutine_without_running_loop(self) -> None:
+        async def _add_one() -> int:
+            return _sync_add_one(41)
 
-    def _cancel_after() -> None:
-        import time
+        assert run_coro_as_sync(_add_one()) == 42
 
-        time.sleep(0.02)
-        token._cancelled = True
+    def test_propagates_coroutine_error(self) -> None:
+        async def _boom() -> None:
+            raise ValueError("coroutine failed")
 
-    import threading
+        with pytest.raises(ValueError, match="coroutine failed"):
+            run_coro_as_sync(_boom())
 
-    threading.Thread(target=_cancel_after, daemon=True).start()
-    ok, exc_obj = _execute_with_retries(
-        lambda: (_ for _ in ()).throw(ValueError("boom")),
-        (),
-        {},
-        retries=5,
-        retry_delay_ms=500,
-        task_id="t1",
-        cancel_token=token,
-    )
-    assert ok is False
-    assert isinstance(exc_obj, TaskCancelledError)
+    def test_rejects_call_inside_running_loop(self) -> None:
+        """同步入口不得在运行中的 loop 线程上阻塞等待。"""
+
+        async def _inside_loop() -> None:
+            async def _value() -> int:
+                return 7
+
+            run_coro_as_sync(_value())
+
+        with pytest.raises(BlockingInEventLoopError, match="synchronous flow"):
+            asyncio.run(_inside_loop())

@@ -38,11 +38,34 @@ CONFIG_CLASSES = (
 CLI_COMMANDS: tuple[tuple[str, ...], ...] = (
     (),
     ("worker",),
+    ("metrics", "serve"),
     ("status",),
     ("identity", "show"),
     ("identity", "init"),
+    ("health",),
+    ("inspect", "node"),
+    ("inspect", "workflows"),
+    ("inspect", "result"),
+    ("inspect", "definitions"),
+    ("inspect", "wait-points"),
+    ("inspect", "workflow"),
+    ("inspect", "task"),
+    ("journal",),
+    ("pending",),
+    ("deferred",),
+    ("why",),
+    ("cancel",),
+    ("signal",),
+    ("drain",),
+    ("submit",),
+    ("resubmit",),
+    ("backup", "create"),
+    ("backup", "verify"),
+    ("backup", "restore"),
+    ("bundle",),
+    ("doctor",),
+    ("tui",),
     ("version",),
-    ("metrics",),
 )
 
 #: 运行时读取的环境变量。读取位置一并列出，便于核对声明是否仍然有效。
@@ -56,6 +79,27 @@ ENV_VARS: tuple[tuple[str, str, str], ...] = (
         "ACTANT_PAYLOAD_KEY",
         "actant/cli.py",
         "`actant worker` 的 payload 签名密钥；未设置时禁用签名（集群内必须一致）",
+    ),
+    (
+        "ACTANT_PAYLOAD_KEY_FILE",
+        "actant/cli.py",
+        "从文件读取 payload 签名密钥；优先于 `ACTANT_PAYLOAD_KEY`，避免密钥进入命令历史",
+    ),
+    (
+        "ACTANT_SERVICE_URL",
+        "actant/cli.py",
+        "在线命令（health / inspect / journal / pending / deferred / why / "
+        "submit / resubmit / cancel / signal / drain / bundle / tui）的服务基地址",
+    ),
+    (
+        "ACT_SERVICE_AUTH_KEY_FILE",
+        "actant/cli.py",
+        "在线诊断命令的 HMAC 鉴权密钥文件；优先于 `ACT_SERVICE_AUTH_KEY`",
+    ),
+    (
+        "ACT_SERVICE_AUTH_KEY",
+        "actant/cli.py",
+        "HMAC 鉴权密钥（兼容 act-tui；建议改用 `ACT_SERVICE_AUTH_KEY_FILE`）",
     ),
     (
         "ACTANT_TRACING",

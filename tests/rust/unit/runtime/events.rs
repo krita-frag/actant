@@ -5,10 +5,10 @@
 //! （broadcast、Lagged 跳过、无订阅者零开销）。
 
 use super::*;
-use crate::common::{NodeId, TaskCompletion, WorkflowId};
+use crate::common::{TaskCompletion, WorkflowId};
 
 fn completed(task: &str) -> TaskLifecycleEvent {
-    TaskLifecycleEvent::TaskCompleted(TaskCompletion::Completed {
+    TaskLifecycleEvent::Terminal(TaskCompletion::Completed {
         workflow_id: WorkflowId::from("wf-1"),
         task_id: crate::common::TaskId::from(task),
         task_name: "tn".to_string(),
@@ -24,6 +24,7 @@ fn feed_fifo_preserves_order_across_event_kinds() {
     feed.send(TaskLifecycleEvent::TaskStarted {
         workflow_id: WorkflowId::from("wf-1"),
         task_id: crate::common::TaskId::from("t-1"),
+        task_name: "t-1".into(),
         attempt: 0,
     });
     feed.send(completed("t-1"));
@@ -56,7 +57,11 @@ fn feed_empty_try_recv_is_pending() {
 #[test]
 fn tap_publish_without_subscriber_is_noop() {
     let tap = EventTap::new();
-    tap.publish(TapEvent::PeerConnected(NodeId::from("p-1".to_string())));
+    tap.publish(TapEvent::TaskLog {
+        task_id: crate::common::TaskId::from("t-1"),
+        level: std::sync::Arc::from("INFO"),
+        message: std::sync::Arc::from("noop"),
+    });
 }
 
 #[test]
@@ -65,11 +70,19 @@ fn tap_broadcast_delivers_to_all_subscribers() {
     let mut rx1 = tap.subscribe();
     let mut rx2 = tap.subscribe();
 
-    tap.publish(TapEvent::PeerDisconnected(NodeId::from("p-1".to_string())));
+    let published = TapEvent::TaskLog {
+        task_id: crate::common::TaskId::from("t-1"),
+        level: std::sync::Arc::from("INFO"),
+        message: std::sync::Arc::from("fanout"),
+    };
+    tap.publish(published);
 
     for rx in [&mut rx1, &mut rx2] {
         let ev = rx.try_recv().expect("each subscriber gets the event");
-        assert!(matches!(ev, TapEvent::PeerDisconnected(_)));
+        let TapEvent::TaskLog { message, .. } = ev else {
+            panic!("expected TaskLog, got {ev:?}");
+        };
+        assert_eq!(message.as_ref(), "fanout");
     }
 }
 
@@ -82,7 +95,11 @@ fn tap_lagged_subscriber_skips_and_resumes() {
 
     // 容量 1024：灌入超过容量的事件挤掉最旧记录。
     for i in 0..(TAP_CAPACITY + 8) {
-        tap.publish(TapEvent::PeerConnected(NodeId::from(format!("p-{i}"))));
+        tap.publish(TapEvent::TaskLog {
+            task_id: crate::common::TaskId::from("t-1"),
+            level: std::sync::Arc::from("INFO"),
+            message: std::sync::Arc::from(format!("m-{i}")),
+        });
     }
 
     assert!(
@@ -92,9 +109,12 @@ fn tap_lagged_subscriber_skips_and_resumes() {
         ),
         "overrun subscriber must observe Lagged, not stale events"
     );
-    // 跳过之后恢复接收最新事件。
+    // 跳过之后恢复接收：容量 1024 只保留最近 1024 条，最早可达的是第 9 条（m-8）。
     let ev = rx.try_recv().expect("resumes after lag");
-    assert!(matches!(ev, TapEvent::PeerConnected(_)));
+    let TapEvent::TaskLog { message, .. } = ev else {
+        panic!("expected TaskLog, got {ev:?}");
+    };
+    assert_eq!(message.as_ref(), "m-8");
 }
 
 #[test]

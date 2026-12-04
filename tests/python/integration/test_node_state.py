@@ -1,4 +1,4 @@
-"""P3 运行时节点状态与进程隔离集成测试。
+"""运行时节点状态与进程隔离集成测试。
 
 覆盖：
 - 运行时更新 labels / quotas 后路由立即变化，无需重启节点；
@@ -35,7 +35,6 @@ def _config(
         payload_signing_key="",
         network=_NetworkConfig(preset="none"),
         max_concurrent_tasks=workers,
-        num_worker_processes=workers,
         starvation_timeout_ms=starvation_ms,
         node_labels=labels,
         node_quotas=quotas,
@@ -66,18 +65,18 @@ class TestRuntimeNodeState:
         rt.start()
         try:
 
-            @task(tags=["engine=gpu"])
+            @task(where={"engine": "gpu"})
             def placed(x: int) -> int:
                 return x
 
-            with pytest.raises(ActantError, match="required labels"):
+            with pytest.raises(ActantError, match="required placement"):
                 placed.submit(1).result(timeout=30)
 
             rt.update_node_state(labels={"engine": "gpu"})
             assert placed.submit(2).result(timeout=30) == 2
 
             rt.update_node_state(labels={})
-            with pytest.raises(ActantError, match="required labels"):
+            with pytest.raises(ActantError, match="required placement"):
                 placed.submit(3).result(timeout=30)
         finally:
             rt.stop()
@@ -87,11 +86,11 @@ class TestRuntimeNodeState:
         rt.start()
         try:
 
-            @task(quota="gpu")
+            @task(needs={"gpu": 1})
             def gpu_job(x: int) -> int:
                 return x
 
-            with pytest.raises(ActantError, match="quota"):
+            with pytest.raises(ActantError, match=r"needs=\{gpu=1\}"):
                 gpu_job.submit(1).result(timeout=30)
 
             rt.update_node_state(quotas={"gpu": 1})
@@ -172,8 +171,8 @@ class TestWorkerProcessIsolation:
         try:
 
             @task
-            def pollute(target: str) -> None:
-                os.chdir(target)
+            def pollute(cwd: str) -> None:
+                os.chdir(cwd)
                 os.environ["ACTANT_LEAK"] = "1"
 
             @task

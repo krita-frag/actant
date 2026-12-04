@@ -10,32 +10,26 @@ actant-common = { path = "../actant-common" }
 async-trait = "0.1"
 dashmap = "6.1"
 heed = { version = "0.22.1", default-features = false }
-num_cpus = "1.17"
-parking_lot = "0.12"
+parking_lot = { version = "0.12", features = ["arc_lock"] }
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 rkyv = { version = "0.8", features = ["std", "uuid-1"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
-thiserror = "2.0.18"
 # rt/fs/io-util/sync/process 为实际使用面；net 由 iroh 传递启用，
 # signal / io-std 全仓无引用，不在此列举。
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "sync", "process"] }
 tracing = { version = "0.1", features = ["log"] }
-uuid = { version = "1.0", features = ["v4", "serde"] }
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
 fs-err = "3.3.0"
 # 只用 futures::future（join_all / FutureExt），不需要内置 executor。
 futures = { version = "0.3", default-features = false, features = ["std"] }
 iroh = { version = "1.0", default-features = false, features = ["tls-ring"] }
 iroh-gossip = { version = "0.101", default-features = false, features = ["net"] }
-# 内容寻址 blob 原语（0.3.2 R1）：bao/blake3 逐块校验流式传输。
+# 内容寻址 blob 原语：bao/blake3 逐块校验流式传输。
 # 只走 raw protocol（BlobsProtocol + get::fsm），不使用 irpc 的 rpc 客户端层。
 iroh-blobs = { version = "0.103", default-features = false, features = ["fs-store", "hide-proto-docs"] }
 bao-tree = { version = "0.16", default-features = false }
 blake3 = "1.8.5"
-subtle = "2"
-data-encoding = "2.11.0"
 bytes = "1.12.0"
-log = "0.4"
+data-encoding = "2.11.0"
 # fmt + EnvFilter 是唯一用法，无 JSON 格式化层。
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 opentelemetry = { version = "0.32", features = ["metrics"] }
@@ -43,7 +37,6 @@ opentelemetry_sdk = { version = "0.32", features = ["metrics"] }
 opentelemetry-prometheus = "0.32"
 # OTLP gRPC exporter：通过 `OTEL_EXPORTER_OTLP_ENDPOINT` 自动启用。
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["metrics", "grpc-tonic"] }
-tonic = { version = "0.14", default-features = false }
 prometheus = { version = "0.14", default-features = false }
 console-subscriber = { version = "0.4", optional = true }
 dhat = { version = "0.3.3", optional = true }
@@ -58,10 +51,13 @@ futures = { version = "0.3", features = ["executor"] }
 proptest = "1.5"
 criterion = { version = "0.5", features = ["html_reports"] }
 dhat = { version = "0.3.3" }
+# 测试构建统一启用 common 的 test-support（签名注册表内省辅助），
+# 与本 crate 的同名 feature 语义一致。
+actant-common = { path = "../actant-common", features = ["test-support"] }
 
 [features]
 dhat-heap = ["dep:dhat"]
-# 框架测试支撑（X6）：导出内存假件（MemoryEventLog / MockTransport / MockScheduler），
+# 框架测试支撑：导出内存假件（MemoryEventLog / MockTransport / MockScheduler），
 # 供框架用户写自己的引擎测试。发布为依赖时 `actant-core = { features = ["test-support"] }`。
 test-support = []
 # tokio-console 支持（ACTANT_TOKIO_CONSOLE=1 激活）
@@ -78,37 +74,31 @@ path = "src/lib.rs"
 name = "scheduler"
 path = "../../benches/rust/scheduler.rs"
 harness = false
-required-features = []
 
 [[bench]]
 name = "serialization"
 path = "../../benches/rust/serialization.rs"
 harness = false
-required-features = []
 
 [[bench]]
 name = "store"
 path = "../../benches/rust/store.rs"
 harness = false
-required-features = []
 
 [[bench]]
 name = "orchestrator"
 path = "../../benches/rust/orchestrator.rs"
 harness = false
-required-features = []
 
 [[bench]]
 name = "network"
 path = "../../benches/rust/network.rs"
 harness = false
-required-features = []
 
 [[bench]]
 name = "routing"
 path = "../../benches/rust/routing.rs"
 harness = false
-required-features = []
 
 [[bench]]
 name = "mem_profile"
@@ -122,3 +112,17 @@ required-features = ["dhat-heap"]
 [[test]]
 name = "property"
 path = "../../tests/rust/property/main.rs"
+
+# ---------------------------------------------------------------------------
+# 扩展缝契约示例：验证 test-support 暴露的契约测试对第三方可用
+# ---------------------------------------------------------------------------
+[[example]]
+name = "seam_contract"
+required-features = ["test-support"]
+
+# ---------------------------------------------------------------------------
+# 整层通信替换示例：两个 Runtime 跑在进程内 fabric 上（test-support 提供总线）
+# ---------------------------------------------------------------------------
+[[example]]
+name = "memory_fabric"
+required-features = ["test-support"]

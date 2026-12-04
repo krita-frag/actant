@@ -1,28 +1,28 @@
-"""``actant.tasks.gather`` 单元测试（真实 ``AsyncResult``，不依赖 Runtime）。"""
+"""``actant.tasks.gather`` 单元测试（真实 ``Future``，不依赖 Runtime）。"""
 from __future__ import annotations
 
 import pytest
 
-from actant._internal.tasks.async_result import AsyncResult
+from actant._internal.tasks.result import Future
 from actant.exceptions import ActantTimeoutError
 from actant.tasks import gather
 
 _counter = 0
 
 
-def _handle() -> AsyncResult:
+def _handle() -> Future:
     global _counter
     _counter += 1
-    return AsyncResult(f"gather-unit-{_counter}")
+    return Future(f"gather-unit-{_counter}")
 
 
-def _completed(value: object) -> AsyncResult:
+def _completed(value: object) -> Future:
     handle = _handle()
     handle._set_result(value)
     return handle
 
 
-def _failed(exc: BaseException) -> AsyncResult:
+def _failed(exc: BaseException) -> Future:
     handle = _handle()
     handle._set_error(exc)
     return handle
@@ -61,6 +61,7 @@ def test_gather_return_exceptions_collects_errors() -> None:
 
 def test_gather_timeout_propagates() -> None:
     pending = _handle()  # 永不完成。
-    with pytest.raises(ActantTimeoutError, match="gather:"):
+    # 单句柄走 Future.result 快路径：超时消息带具体 task_id。
+    with pytest.raises(ActantTimeoutError, match="did not complete"):
         gather(pending, timeout=0.01)
     assert pending._callbacks == [], "超时后必须注销本轮注册的完成回调"

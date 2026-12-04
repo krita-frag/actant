@@ -24,8 +24,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{Result, RetryPolicy, TaskId, WorkflowId};
 
+use super::semantics::{GraphSemantics, GraphSemanticsSpec, GraphView, TerminalSummary};
+
 // journal 载荷与 DAG 结构共用同一份语言无关定义。
 pub use crate::common::{DagNode, WaitCondition};
+
+/// task_id 进入存储键的长度预算。
+///
+/// 唯一携带 task_id 的键是 `task_result_key`
+/// （`orch:task_result:{wf字节数}:{workflow_id}:{task_id}`）：按
+/// [`crate::runtime::state::MAX_KEY_BYTES`] 减去前缀、长度位数（workflow_id
+/// 上限 [`crate::common::MAX_WORKFLOW_ID_LEN`] = 247，十进制最多 3 位）、
+/// 两个分隔符，以及按上限预留的 workflow_id 得出。workflow_id 按最大值预留
+/// 使任意 (workflow_id, task_id) 组合都安全，代价是短 workflow_id 下 task_id
+/// 的实际余量被低估——统一预算换来的是无需按工作流解释的差异上限。
+const MAX_TASK_ID_LEN: usize = crate::runtime::state::MAX_KEY_BYTES
+    - crate::common::STORE_KEY_TASK_RESULT.len()
+    - 3
+    - 1
+    - crate::common::MAX_WORKFLOW_ID_LEN
+    - 1;
 
 /// [`Phase`] 变体的稳定字符串标识符。
 ///
@@ -249,6 +267,15 @@ pub struct WorkflowExecution {
     /// 在函数体返回后经 `seal_workflow` 封口。未封口时全部已知节点终态
     /// 不代表提交序列结束，`check_workflow_completion` 不做终态判定。
     nodes_sealed: bool,
+    /// 解析后的图语义实现。
+    ///
+    /// 不进快照：实现是编译期注入的 trait object，无法序列化。恢复/接管时由
+    /// `Orchestrator` 按 [`Dag::graph_semantics`] 重新解析并
+    /// [`Self::attach_graph_semantics`]；`None` 表示默认
+    /// [`super::semantics::AllOfSemantics`]（与抽取前的硬编码等价）。
+    #[rkyv(with = rkyv::with::Skip)]
+    #[serde(skip)]
+    semantics: Option<Arc<dyn GraphSemantics>>,
 }
 
 impl WorkflowExecution {
@@ -259,16 +286,22 @@ impl WorkflowExecution {
 
     /// 按任务 ID 升序收集已完成任务的结果。
     ///
+    /// 已完成任务的结果切片，按 `task_id` 升序。
+    ///
     /// `tasks` 是 `HashMap`，迭代顺序未定义；按 `task_id` 排序保证结果顺序
     /// 确定性。store 路径与内存路径共用此方法，确保两条路径返回一致的结果。
-    pub fn collected_results(&self) -> Vec<Vec<u8>> {
-        let mut entries: Vec<(&str, &Vec<u8>)> = self
+    ///
+    /// 返回借用而非克隆：终态落盘与内存读取都直接把这些切片写进
+    /// [`crate::common::pack_group`] 的同一个缓冲区，避免「先克隆全部结果、
+    /// 再复制进组编码」的两倍峰值。
+    pub fn collected_result_slices(&self) -> Vec<&[u8]> {
+        let mut entries: Vec<(&str, &[u8])> = self
             .tasks
             .iter()
-            .filter_map(|(id, ts)| ts.result.as_deref().map(|r| (id.0.as_str(), r)))
+            .filter_map(|(id, ts)| ts.result.as_deref().map(|r| (id.0.as_str(), r.as_slice())))
             .collect();
         entries.sort_by_key(|(id, _)| *id);
-        entries.into_iter().map(|(_, r)| r.clone()).collect()
+        entries.into_iter().map(|(_, r)| r).collect()
     }
 
     pub fn total_count(&self) -> usize {
@@ -318,6 +351,24 @@ impl WorkflowExecution {
             failure_strategy: FailureStrategy::default(),
             error: None,
             nodes_sealed: false,
+            // 默认 `AllOf`：与抽取前的硬编码等价。需要别的语义时由
+            // `Orchestrator` 按 `Dag::graph_semantics` 解析后 attach。
+            semantics: None,
+        }
+    }
+
+    /// 挂上解析后的图语义实现（提交、恢复、接管共用）。
+    pub(crate) fn attach_graph_semantics(&mut self, semantics: Option<Arc<dyn GraphSemantics>>) {
+        self.semantics = semantics;
+    }
+
+    /// 当前生效的图语义；未 attach 时回落到 [`super::semantics::AllOfSemantics`]。
+    pub fn graph_semantics(&self) -> &dyn GraphSemantics {
+        static DEFAULT_SEMANTICS: super::semantics::AllOfSemantics =
+            super::semantics::AllOfSemantics;
+        match self.semantics.as_deref() {
+            Some(semantics) => semantics,
+            None => &DEFAULT_SEMANTICS,
         }
     }
 
@@ -400,7 +451,7 @@ impl WorkflowExecution {
     /// - 终态守卫（[`Self::can_transition_task`]）：工作流已终态，或任务已处于
     ///   任意终态——迟到的重复完成结果不得改写 `Cancelled` / `Failed` 等终态，
     ///   也不得把已终态工作流"复活"为 Completed；
-    /// - attempt fencing（[`Self::attempt_fencing_passes`]）：结果所属派发代数
+    /// - attempt fencing（`Self::attempt_fencing_passes`）：结果所属派发代数
     ///   落后于任务当前记录的代数——重派发/重试后旧代在途执行的迟到结果被丢弃。
     ///
     /// `result_attempt` 为 `None` 只在 journal 重放时出现：历史事件不记录派发
@@ -483,8 +534,9 @@ impl WorkflowExecution {
 
     /// 检查工作流是否已到达终态。
     ///
-    /// 判定口径：封口后**全部节点终态**即工作流终态；终态类别按优先级
-    /// `Failed` > `Cancelled` > `Completed` 选取。
+    /// 判定口径：封口后**全部节点终态**即工作流终态；终态类别由
+    /// [`GraphSemantics::terminal`] 决定（默认 `all_of` 实现给出
+    /// `Failed` > `Cancelled` > `Completed`）。
     ///
     /// - `Failed`：存在失败节点。fail-fast 的即时置败在 `fail_task` 内完成，
     ///   此分支覆盖 continue 策略与重试耗尽后的收尾。
@@ -492,11 +544,12 @@ impl WorkflowExecution {
     ///   作成功。
     /// - `Completed`：全部节点为 Completed。
     ///
-    /// 终态判定**不能只按 `succeeded == total` 走 Completed**：
+    /// 默认语义**不能只按 `succeeded == total` 走 Completed**：
     /// fail-fast（默认）下「全部节点被取消」（succeeded=0）既不满足和式、又不进
     /// `Continue` 分支，工作流会永久停在 `Running`——flow 的终态轮询
     /// （`_wait_terminal_and_emit`）因此永不返回。故「无失败但存在被取消节点」
-    /// 显式判为 `Cancelled`。
+    /// 显式判为 `Cancelled`。`any_of` / `quorum:k` 的收尾规则不同，见
+    /// [`crate::runtime::workflow::graph_semantics`]。
     fn check_workflow_completion(&mut self) {
         // 终态工作流不可被改写：已终态（如 Cancelled / Failed）后到达的
         // 任务事件不得把状态翻转为 Completed。
@@ -509,22 +562,47 @@ impl WorkflowExecution {
             return;
         }
         // 尚有非终态节点（Pending / Running）→ 工作流未结束。
-        let mut any_failed = false;
-        let mut any_cancelled = false;
+        let mut summary = TerminalSummary {
+            total: self.tasks.len(),
+            completed: 0,
+            failed: 0,
+            cancelled: 0,
+        };
         for task in self.tasks.values() {
             if !task.state.is_terminal() {
                 return;
             }
-            any_failed |= task.state == Phase::Failed;
-            any_cancelled |= task.state == Phase::Cancelled;
+            match task.state {
+                Phase::Completed => summary.completed += 1,
+                Phase::Failed => summary.failed += 1,
+                Phase::Cancelled => summary.cancelled += 1,
+                Phase::Pending | Phase::Running => unreachable!("checked above"),
+            }
         }
-        if any_failed {
-            let msg = self.collect_failed_summary();
-            self.set_failed(msg);
-        } else if any_cancelled {
-            self.state = Phase::Cancelled;
-        } else {
-            self.state = Phase::Completed;
+        // 结局由语义决定：默认实现给出 `Failed > Cancelled > Completed`；
+        // `AnyOf` 把被剪掉的竞争分支视为放弃的尝试（有成功节点即 `Completed`），
+        // `Quorum` 则把任何取消都视为配额契约未兑现（报 `Failed`）。
+        match self.graph_semantics().terminal(&summary) {
+            Phase::Failed => {
+                // 语义可以判失败而无任何 Failed 任务（`Quorum` 在配额凑不齐时
+                // 剪掉合流，任务侧只留下 Cancelled）。此时给一句可诊断的说明，
+                // 而不是把空字符串写进 `error`。
+                let mut msg = self.collect_failed_summary();
+                if msg.is_empty() {
+                    msg = format!(
+                        "workflow failed under graph semantics {:?}: declared join was never satisfiable",
+                        self.graph_semantics().name()
+                    );
+                }
+                self.set_failed(msg);
+            }
+            outcome => {
+                debug_assert!(
+                    outcome.is_terminal(),
+                    "graph semantics returned non-terminal workflow phase: {outcome:?}"
+                );
+                self.state = outcome;
+            }
         }
     }
 
@@ -548,7 +626,7 @@ impl WorkflowExecution {
     /// 代数的失败报告同样会被 attempt fencing 丢弃。
     ///
     /// `dag` 提供 Continue 策略下级联取消所需的邻接表（失败任务的传递后继
-    /// 按「不可达 = 取消」处置，见 [`Self::cancel_unreachable_descendants`]）。
+    /// 按「不可达 = 取消」处置，见 `Self::cancel_doomed_descendants`）。
     pub fn fail_task(
         &mut self,
         dag: &Dag,
@@ -578,21 +656,26 @@ impl WorkflowExecution {
             // 失败位置的纯函数，journal 重放经同一 fail_task 路径
             // 确定性重建，无需单独事件。随后终态判定按
             // Failed > Cancelled 收敛（任一失败即工作流 Failed）。
-            self.cancel_pending_descendants(dag, task_id);
+            self.cancel_doomed_descendants(dag, task_id);
             // 终态判定与完成路径同一封口约束（增量提交
             // 进行中不得因已知节点终态而提前终态化）。
             self.check_workflow_completion();
         }
     }
 
-    /// 把 `root` 的全部传递后继中仍处 `Pending` 的节点置为 `Cancelled`，
-    /// 返回被取消的任务 id。
+    /// 把 `root` 的传递后继中**已不可能就绪**且仍处 `Pending` 的节点置为
+    /// `Cancelled`，返回被取消的任务 id。
+    ///
+    /// 「是否已不可能就绪」由图语义回答（[`GraphSemantics::is_doomed`]）：
+    /// 默认语义下任一前驱失败即整条下游锥不可达；`AnyOf` / `Quorum` 下只有
+    /// 配额再也凑不齐的后继才被剪掉，其余仍等其它前驱。剪枝是 DAG 结构 +
+    /// 当前状态的纯函数，journal 重放经同一路径确定性重建，无需单独事件。
     ///
     /// 仅取消 Pending：前驱门控下不可达的后继不可能已在执行；若防御性
     /// 场景中出现 Running 后继，让它自然终态、其下游已被取消，工作流仍可
     /// 收敛。BFS 走 `dag` 的邻接表，visited 集合防环（DAG 无环，此为对重复
     /// 边/数据损坏的防御）。
-    fn cancel_pending_descendants(&mut self, dag: &Dag, root: &TaskId) -> Vec<TaskId> {
+    fn cancel_doomed_descendants(&mut self, dag: &Dag, root: &TaskId) -> Vec<TaskId> {
         let mut cancelled = Vec::new();
         let mut stack = vec![root.clone()];
         let mut visited = std::collections::HashSet::new();
@@ -600,6 +683,17 @@ impl WorkflowExecution {
         while let Some(id) = stack.pop() {
             for succ in dag.successor_ids(&id) {
                 if !visited.insert(succ.clone()) {
+                    continue;
+                }
+                // 借用只在判断内：`is_doomed` 读状态，随后本函数要写状态。
+                // 每轮重新取视图，使本层刚取消的节点对下层判断可见
+                // （取消会改变「还有几个前驱可能成功」）。
+                let doomed = {
+                    let view = GraphView::new(dag, self);
+                    self.graph_semantics().is_doomed(&view, &succ)
+                };
+                if !doomed {
+                    // 尚有活路：不剪这条边，也不再向下游传播本次失败。
                     continue;
                 }
                 if let Some(task) = self.tasks.get_mut(&succ) {
@@ -792,7 +886,7 @@ impl WorkflowExecution {
             return Vec::new();
         }
         let mut cancelled = vec![task_id.clone()];
-        cancelled.extend(self.cancel_pending_descendants(dag, task_id));
+        cancelled.extend(self.cancel_doomed_descendants(dag, task_id));
         self.check_workflow_completion();
         cancelled
     }
@@ -853,6 +947,12 @@ pub struct Dag {
     pub default_retry_policy: Option<RetryPolicy>,
     /// 如何处理任务失败。
     pub failure_strategy: FailureStrategy,
+    /// 图语义：就绪判据、失败剪枝与终态判定。
+    ///
+    /// 随 DAG 持久化并跨节点传输——推进规则属于**工作流**，故障转移到另一台
+    /// 机器后必须按同一套规则继续跑。缺省 [`GraphSemanticsSpec::AllOf`] 与
+    /// 抽取前的硬编码等价。
+    pub graph_semantics: GraphSemanticsSpec,
 }
 
 impl Dag {
@@ -863,10 +963,30 @@ impl Dag {
             successors: HashMap::new(),
             default_retry_policy: None,
             failure_strategy: FailureStrategy::default(),
+            graph_semantics: GraphSemanticsSpec::default(),
         }
     }
 
+    /// 登记节点。
+    ///
+    /// 放置声明与标识符长度在此校验（`where` 的结构/类型 + `needs` 的规模与
+    /// 取值 + task_id 的键长预算）：本方法是提交、flow 增量提交与重放的唯一
+    /// 入口，非法树必须在落盘与派发之前失败，而不是拖到路由期以 Defer 等
+    /// 满 `starvation_timeout_ms` 才暴露——更不能拖到 flush 期，键长超限会让
+    /// 写整批失败并按重试节奏无限循环，工作流永久停摆。
     pub fn add_node(&mut self, node: DagNode) -> Result<()> {
+        node.placement.validate_claim()?;
+        if let Some(require) = node.placement.require.as_ref() {
+            crate::common::placement::compile(require)?;
+        }
+        if node.task_id.as_str().len() > MAX_TASK_ID_LEN {
+            return Err(crate::common::ActantError::Workflow(format!(
+                "task_id is {} bytes, exceeding the {MAX_TASK_ID_LEN}-byte key budget \
+                 (workflow_id is reserved at its maximum of {} bytes)",
+                node.task_id.as_str().len(),
+                crate::common::MAX_WORKFLOW_ID_LEN,
+            )));
+        }
         let id = node.task_id.clone();
         if self.nodes.contains_key(&id) {
             return Err(crate::common::ActantError::Workflow(format!(

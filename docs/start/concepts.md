@@ -11,11 +11,11 @@ with Runtime(name="node-a", data_dir="./data") as rt:
     ...
 ```
 
-## Task 与 AsyncResult
+## Task 与 Future
 
-`@task` 把函数包装成 `Task`。直接调用是同步执行；`submit()` 提交到 Rust 调度器并由 worker 子进程执行，返回 `AsyncResult` 句柄。
+`@task` 把函数包装成 `Task`。直接调用是同步执行；`submit()` 提交到 Rust 调度器并由 worker 子进程执行，返回 `Future` 句柄；`map()` 批量提交，返回可迭代出结果的 `Submission`。
 
-`AsyncResult` 提供 `result()` / `exception()` / `state` / `done()` / `ref()`。作为下游 `submit()` 参数时会自动等待并解析依赖。
+`Future` 提供 `result()` / `exception()` / `state` / `done()` / `ref()`。作为下游 `submit()` 参数时会自动等待并解析依赖。
 
 ## Flow
 
@@ -36,11 +36,11 @@ ERH 描述 `runtime` 域的扩展词汇：
 
 ## Worker 与节点
 
-每个 `Runtime` 同时是编排器与执行器。任务经 `ProcessTaskDispatcher` 在 worker 子进程中执行，每进程同一时刻一个任务；超时或取消时强杀对应进程，崩溃只失败当前任务并触发重路由。
+每个 `Runtime` 同时是编排器与执行器。任务经执行池（默认 `default`，可用 `pool=` 选中其他池）的 `ProcessTaskDispatcher` 在 worker 子进程中执行，每进程同一时刻一个任务；超时或取消时强杀对应进程，崩溃只失败当前任务并触发重路由。
 
 ## Ref 与大结果
 
-超过 `REF_INLINE_THRESHOLD`（1MB）的结果经 `ValueStore` 落到本节点内容寻址 blob store，`AsyncResult` 内部以 `Ref` 表示，`result()` 透明拉取反序列化。
+超过 `REF_INLINE_THRESHOLD`（1MB）的结果经 `ValueStore` 落到本节点内容寻址 blob store，`Future` 内部以 `Ref` 表示，`result()` 透明拉取反序列化。
 
 ## 下一步
 

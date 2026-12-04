@@ -267,9 +267,9 @@ class Sandbox:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._keep:
-            self._cleaned = True
-            return
+        # keep 与否都执行已登记的清理回调（停子进程、关 stderr）：keep 只豁免
+        # 根目录 rmtree，绝不能豁免"活着的子进程组"——跳过回调会让进程泄漏到
+        # 测试会话之外。与 cleanup() 的契约一致：回调总是跑，rmtree 看 keep。
         self.cleanup()
 
     def __repr__(self) -> str:

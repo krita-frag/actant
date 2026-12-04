@@ -28,8 +28,7 @@ fn make_task(idx: usize) -> TaskDefinition {
         enqueued_at_ms: 0,
         target_endpoint_addr: None,
         origin_endpoint_addr: None,
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
         pinned_target: false,
         lease_deadline_ms: 0,
     }
@@ -44,8 +43,8 @@ fn make_node(idx: usize) -> DagNode {
         timeout_ms: Some(30_000),
         priority: 0,
 
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
+        inputs: Vec::new(),
     }
 }
 

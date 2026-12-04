@@ -43,8 +43,8 @@ from actant.actant import _ActantConfig, _NetworkConfig
 def _make_runtime(num_workers: int) -> actant.Runtime:
     """按进程池大小构造 Runtime。
 
-    Rust 层将 ``max_concurrent_tasks`` 映射为 ``num_worker_processes``
-    （进程池容量），二者一致。``preset="none"`` 禁用 P2P 发现抖动。
+    未声明执行池时 Rust 层用 ``max_concurrent_tasks`` 合成 ``default`` 池的
+    worker 容量。``preset="none"`` 禁用 P2P 发现抖动。
     """
     cfg = _ActantConfig(
         payload_signing_key="",
@@ -171,7 +171,7 @@ def _measure_timeout_reclaim(
     return {
         "timeout_ms": float(timeout_ms),
         "runs": float(runs),
-        "submit_to_error_ms": statistics.median(error_latency_ms),
+        "submit_error_ms": statistics.median(error_latency_ms),
         "error_to_done_ms": statistics.median(reclaim_done_ms),
         "reclaim_extra_ms": statistics.median(reclaim_extra_ms),
     }
@@ -248,7 +248,7 @@ def _main() -> int:
         )
         print(
             f"  per-task timeout={reclaim['timeout_ms']:.0f} ms  "
-            f"submit→error={reclaim['submit_to_error_ms']:.1f} ms  "
+            f"submit→error={reclaim['submit_error_ms']:.1f} ms  "
             f"error→next_done={reclaim['error_to_done_ms']:.1f} ms  "
             f"reclaim_extra={reclaim['reclaim_extra_ms']:.1f} ms",
             flush=True,

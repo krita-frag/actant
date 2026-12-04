@@ -1,8 +1,8 @@
 """当前 Actant 能力面的 dogfood 测试。
 
-覆盖通用化开发计划 P0–P4 引入、且与分布式/生命周期相关的行为：
+覆盖与分布式/生命周期相关的行为：
 
-1. batch 提交 + 逐项进度（``submit_batch`` / ``batch_progress``）；
+1. submission 提交 + 逐项进度（``map`` / ``submission_progress``）；
 2. 远端 Worker 的任务日志边带（``on_task_log``）；
 3. flow 等待点（``wait_signal``）跨节点唤醒；
 4. ``continue_as_new`` 续跑链与最终代返回值查询；
@@ -86,24 +86,24 @@ class _Events:
         return self.items[0]["workflow_id"]
 
 
-class TestBatchProgressDogfood:
-    def test_submit_batch_reports_finished_progress(self) -> None:
+class TestSubmissionProgressDogfood:
+    def test_map_reports_finished_progress(self) -> None:
         """批量提交的每个任务都结算，进度快照收敛到 finished。"""
-        cluster = _cluster("current-batch", submit_route_policy="label_affinity")
+        cluster = _cluster("current-submission", submit_route_policy="label_affinity")
         cluster.start(topology="mesh")
         with cluster:
-            @task(tags=["engine=worker"], timeout_ms=20_000)
+            @task(where={"engine": "worker"}, timeout_ms=20_000)
             def double(value: int) -> int:
                 return value * 2
 
             submit_rt = cluster.node("submit")
             with use_runtime(submit_rt):
-                handles = double.submit_batch(list(range(8)), batch_id="batch-8")
+                submission = double.map(list(range(8)))
+            submission_id = submission.submission_id
+            assert submission_id is not None
 
-            assert [handle.result(timeout=30) for handle in handles] == [
-                value * 2 for value in range(8)
-            ]
-            progress = submit_rt.batch_progress("batch-8")
+            assert list(submission) == [value * 2 for value in range(8)]
+            progress = submit_rt.submission_progress(submission_id)
             assert progress is not None
             assert progress.total == 8
             assert progress.completed == 8
@@ -117,7 +117,7 @@ class TestTaskLogDogfood:
         cluster = _cluster("current-log", workers=1)
         cluster.start(topology="mesh")
         with cluster:
-            @task(tags=["engine=worker"], timeout_ms=20_000)
+            @task(where={"engine": "worker"}, timeout_ms=20_000)
             def noisy(value: int) -> int:
                 print(f"current-log-marker-{value}")
                 return value
@@ -151,7 +151,7 @@ class TestFlowDogfood:
         cluster = _cluster("current-flow-signal", workers=1)
         cluster.start(topology="mesh")
         with cluster:
-            @task(tags=["engine=worker"], timeout_ms=20_000)
+            @task(where={"engine": "worker"}, timeout_ms=20_000)
             def increment(value: int) -> int:
                 return value + 1
 
@@ -185,7 +185,7 @@ class TestFlowDogfood:
         cluster = _cluster("current-continue", workers=1)
         cluster.start(topology="mesh")
         with cluster:
-            @task(tags=["engine=worker"], timeout_ms=20_000)
+            @task(where={"engine": "worker"}, timeout_ms=20_000)
             def identity(value: int) -> int:
                 return value
 
@@ -213,7 +213,7 @@ class TestCrashFailoverDogfood:
         cluster = _cluster("current-crash", workers=2)
         cluster.start(topology="mesh")
         with cluster:
-            @task(tags=["engine=worker"], timeout_ms=30_000)
+            @task(where={"engine": "worker"}, timeout_ms=30_000)
             def crash_once(marker_path: str) -> str:
                 import os
                 import signal

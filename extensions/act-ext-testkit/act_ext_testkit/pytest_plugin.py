@@ -8,7 +8,6 @@
 提供：
 
 - ``testkit_seed``：可复现随机种子（``--testkit-seed`` / ``ACTANT_TEST_SEED``）；
-- ``sandbox``：函数级隔离目录，失败时按需保留；
 - ``cluster_factory``：创建并自动清理 ``TestCluster``，失败时把报告写入
   ``testkit-artifacts/``；
 - markers：``p2p`` / ``deterministic`` / ``chaos`` / ``consistency`` /
@@ -242,24 +241,6 @@ def _requirements(config: pytest.Config) -> ScenarioRequirements | None:
 def testkit_seed(request: pytest.FixtureRequest) -> int:
     """本次测试使用的确定性种子。"""
     return _seed(request.config)
-
-
-@pytest.fixture()
-def sandbox(request: pytest.FixtureRequest, testkit_seed: int) -> Iterator[Sandbox]:
-    """函数级沙箱；失败时按 ``--testkit-keep-sandbox`` 保留。"""
-    box = Sandbox(request.node.nodeid.replace("::", "-"), env={"ACTANT_TEST_SEED": str(testkit_seed)})
-    try:
-        yield box
-    finally:
-        failed = getattr(request.node, "rep_call", None) is not None and getattr(
-            request.node.rep_call, "failed", False
-        )
-        box.keep = box.keep or (
-            failed and bool(request.config.getoption("--testkit-keep-sandbox"))
-        )
-        if failed:
-            _dump_sandbox(request.config, request.node.nodeid, box)
-        box.cleanup()
 
 
 class ClusterFactory:

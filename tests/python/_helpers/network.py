@@ -12,17 +12,31 @@ if TYPE_CHECKING:
     from actant._internal.runtime import Runtime
 
 
-def wait_until(predicate, timeout_s: float = 10.0, interval_s: float = 0.1) -> bool:
-    """轮询 predicate 直到返回真或超时。
+def wait_until(
+    predicate,
+    timeout_s: float = 10.0,
+    interval_s: float = 0.1,
+    *,
+    description: str = "condition",
+    raise_on_timeout: bool = False,
+) -> bool:
+    """轮询 predicate 直到返回真或超时——核心仓测试的唯一轮询原语。
 
     Returns:
-        ``True`` 若 predicate 在超时前返回真；``False`` 超时。
+        ``True`` 若 predicate 在超时前返回真。
+
+    Raises:
+        AssertionError: ``raise_on_timeout=True`` 且超时，消息含 ``description``。
+            需要失败信息可读的测试用它，避免忽略 bool 返回值导致"超时后断言
+            漏检"。
     """
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if predicate():
             return True
         time.sleep(interval_s)
+    if raise_on_timeout:
+        raise AssertionError(f"timed out after {timeout_s}s waiting for {description}")
     return False
 
 

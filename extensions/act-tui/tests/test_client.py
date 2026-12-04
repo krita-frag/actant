@@ -12,7 +12,6 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-import cloudpickle
 import pytest
 from act_ext_service.definitions import DefinitionRef
 from act_ext_tui.client import FleetClient, JournalPump
@@ -68,7 +67,14 @@ class _FakeService:
             return {"state": step}
         return self.summaries.get(workflow_id)
 
-    def journal(self, workflow_id: str, *, raw: bool = False) -> list[dict[str, Any]]:
+    def journal(
+        self,
+        workflow_id: str,
+        *,
+        raw: bool = False,
+        after: tuple[int, int, int] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         self.journal_calls += 1
         return self.journals.get(workflow_id, [])
 
@@ -87,7 +93,6 @@ class _FakeService:
         *,
         after_seq: int = 0,
         stop_event: threading.Event | None = None,
-        poll_s: float = 4.0,
     ) -> Iterator[dict[str, Any]]:
         script = self.subscribe_script
         if script:
@@ -118,6 +123,7 @@ class TestFetchFleet:
                     "state": "Running",
                     "succeeded_count": 1,
                     "total_count": 3,
+                    "started_at_ms": 1_000_000,
                 }
             },
             journals={"wf_1": [_submitted_event()]},
@@ -126,7 +132,7 @@ class TestFetchFleet:
         assert len(rows) == 1
         assert rows[0].flow_name == "flow-a"
         assert rows[0].state == "running"
-        assert rows[0].submitted_ns == 1_000
+        assert rows[0].submitted_ns == 1_000_000_000_000
         assert rows[0].succeeded == 1
         assert rows[0].total == 3
 
@@ -166,61 +172,18 @@ class TestFetchFleet:
 
 
 class TestResubmit:
-    def test_reuses_invocation_args_and_resolves_definition(self) -> None:
-        args_bytes = cloudpickle.dumps(((7,), {"step": 1}))
-        journal = [
-            {
-                "seq": 1,
-                "kind": "submitted",
-                "invocation": {
-                    "workflow_id": "wf_1",
-                    "name": "flow-a",
-                    "version": 2,
-                    "args": args_bytes,
-                },
-            }
-        ]
-        ref = DefinitionRef(name="flow-a", version=2, hash="h" * 64)
-        fake = _FakeService(
-            journals={"wf_1": journal},
-            definitions=[ref, DefinitionRef(name="other", version=1, hash="x" * 64)],
-        )
-        client = FleetClient("http://x")
-        client._client = fake
-        new_id = client.resubmit("wf_1")
-        assert new_id == "wf_new"
-        assert fake.submit_calls == [(ref, (7,), {"step": 1})]
+    def test_delegates_to_service_client(self) -> None:
+        calls: list[str] = []
 
-    def test_missing_invocation_raises(self) -> None:
-        fake = _FakeService(journals={"wf_x": [{"seq": 1, "kind": "started"}]})
-        client = FleetClient("http://x")
-        client._client = fake
-        with pytest.raises(NotFoundError, match="invocation"):
-            client.resubmit("wf_x")
+        class _ResubmitClient:
+            def resubmit(self, workflow_id: str) -> str:
+                calls.append(workflow_id)
+                return "wf_new"
 
-    def test_unregistered_definition_raises(self) -> None:
-        args_bytes = cloudpickle.dumps(((), {}))
-        fake = _FakeService(
-            journals={
-                "wf_1": [
-                    {
-                        "seq": 1,
-                        "kind": "submitted",
-                        "invocation": {
-                            "workflow_id": "wf_1",
-                            "name": "gone-flow",
-                            "version": 9,
-                            "args": args_bytes,
-                        },
-                    }
-                ]
-            },
-            definitions=[],
-        )
         client = FleetClient("http://x")
-        client._client = fake
-        with pytest.raises(NotFoundError, match="未登记"):
-            client.resubmit("wf_1")
+        client._client = _ResubmitClient()  # type: ignore[assignment]
+        assert client.resubmit("wf_1") == "wf_new"
+        assert calls == ["wf_1"]
 
 
 class TestJournalPump:
@@ -297,7 +260,7 @@ class TestJournalPump:
     def test_retry_budget_resets_on_successful_stream(self) -> None:
         """重试预算按「连续断流」计：成功收到事件后预算重置。
 
-        回归：旧实现累计断流次数，长会话多次瞬时断流会误报 stream lost。
+        判别依据：按累计断流次数计会让长会话的多次瞬时断流误报 stream lost。
         """
         received: list[JournalLine] = []
         ends: list[str] = []
@@ -341,8 +304,7 @@ class TestJournalPump:
                 *,
                 after_seq: int = 0,
                 stop_event: threading.Event | None = None,
-                poll_s: float = 4.0,
-            ) -> Iterator[dict[str, Any]]:
+                    ) -> Iterator[dict[str, Any]]:
                 raise NotFoundError("gone")
 
         pump = JournalPump(

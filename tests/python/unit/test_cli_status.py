@@ -65,7 +65,7 @@ def test_cmd_identity_init_then_show_returns_same_id(
 
 def test_cmd_identity_show_missing_key(capsys: pytest.CaptureFixture[str]) -> None:
     with tempfile.TemporaryDirectory() as data_dir:
-        assert cmd_identity_show(argparse.Namespace(data_dir=data_dir)) == 1
+        assert cmd_identity_show(argparse.Namespace(data_dir=data_dir)) == 3
         captured = capsys.readouterr()
         assert "identity.key not found" in captured.err
         assert "actant identity init" in captured.err
@@ -92,3 +92,14 @@ def test_identity_subcommand_dispatch(capsys: pytest.CaptureFixture[str]) -> Non
 
         assert main(["identity", "show", "--data-dir", data_dir]) == 0
         assert capsys.readouterr().out.strip() == created
+
+
+def test_identity_init_json(capsys: pytest.CaptureFixture[str]) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        data_dir = os.path.join(tmp, "node-json")
+        assert main(["identity", "init", "--data-dir", data_dir, "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["kind"] == "actant.identity.init"
+        assert payload["ok"] is True
+        assert payload["data"]["peer_id"]
+        assert payload["data"]["data_dir"] == data_dir

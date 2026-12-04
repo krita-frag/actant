@@ -8,7 +8,7 @@ use crate::common::{
 };
 use crate::runtime::actor::ActorSystem;
 use crate::runtime::network::{
-    DirectRequest, DirectResponse, DirectResponseChannel, ListenAddresses, NetworkEvent, Transport,
+    DirectRequest, DirectResponse, ListenAddresses, NetworkEvent, Transport,
 };
 use crate::test_support::MockTransport;
 
@@ -171,11 +171,59 @@ async fn handle_workflow_state_response_with_dag_only_returns_ok() {
         results: None,
     };
 
-    // dag 有值，execution 为 None → 调用 APPLY_FULL_STATE
-    // restore_workflow_from_bytes 使用 .ok() 丢弃反序列化错误，返回 Ok
-    // 因此即使 dag_bytes 是无效的序列化数据，也应返回 Ok
+    // dag 有值、execution 为 None → 调用 APPLY_FULL_STATE。快照不完整，
+    // `restore_workflow_from_bytes` 整份拒绝；本方法仍返回 Ok（无占位符
+    // 可等待，拒绝只意味着本地状态不变）。
     let result = g.handle_workflow_state_response(&response).await;
-    assert!(result.is_ok(), "should return Ok even with invalid bytes");
+    assert!(
+        result.is_ok(),
+        "refused snapshot must not turn into an error"
+    );
+}
+
+/// 占位符收到不完整/损坏快照时：保留 Loading 占位符与 state_requests，
+/// 交由重试腿继续拉全量；不得记成已恢复。
+#[tokio::test]
+async fn rejected_state_response_keeps_placeholder_and_request() {
+    let g = make_gossip_with_actor("node-resp-reject", GossipConfig::default());
+    let wf = WorkflowId("wf-rejected".to_string());
+    g.workflow
+        .call_void(workflow_methods::ADOPT_WORKFLOW, &wf)
+        .await
+        .unwrap();
+
+    // 模拟已向对端发出全量状态请求。
+    let target = NodeId::from("node-B".to_string());
+    g.request_workflow_state(&wf, &target).await.unwrap();
+    assert!(g.state_requests.contains_key(&wf));
+
+    // dag 是无效序列化字节、execution 缺失 → 快照必须被整份拒绝。
+    let response = WorkflowStateResponse {
+        workflow_id: wf.clone(),
+        target_node: NodeId::from("node-resp-reject".to_string()),
+        dag: Some(vec![0xDE, 0xAD]),
+        execution: None,
+        pending: None,
+        results: None,
+    };
+    g.handle_workflow_state_response(&response).await.unwrap();
+
+    assert!(
+        g.state_requests.contains_key(&wf),
+        "rejected snapshot must keep the state request for retry"
+    );
+    let still_placeholder = crate::runtime::workflow::messaging::decode::<bool>(
+        &g.workflow
+            .call(workflow_methods::IS_PLACEHOLDER, &wf)
+            .await
+            .unwrap()
+            .payload,
+    )
+    .unwrap();
+    assert!(
+        still_placeholder,
+        "placeholder must stay Loading until a complete snapshot lands"
+    );
 }
 #[tokio::test]
 async fn handle_heads_exchange_remote_node_with_heads_succeeds() {
@@ -187,6 +235,7 @@ async fn handle_heads_exchange_remote_node_with_heads_succeeds() {
             workflow_id: WorkflowId("wf-remote".to_string()),
             succeeded_count: 5,
             total_count: 10,
+            task_set_hash: 0,
         }],
     };
 
@@ -199,8 +248,8 @@ async fn handle_heads_exchange_remote_node_with_heads_succeeds() {
 
 /// 重试耗尽的占位符必须被真正删除。
 ///
-/// 占位符带一个空 execution，`GET_STATE` 对它返回 `Some`；旧实现用
-/// `Option<WorkflowExecution>` 判 `None`，清理分支永远不可达，占位符会
+/// 占位符带一个空 execution，`GET_STATE` 对它返回 `Some`；若以
+/// `Option<WorkflowExecution>` 是否为 `None` 判断，清理分支不可达，占位符会
 /// 永久滞留在 `Loading`。
 #[tokio::test]
 async fn clear_empty_placeholder_deletes_loading_placeholder() {
@@ -286,16 +335,9 @@ async fn request_workflow_state_broadcasts_to_correct_topic() {
         async fn send_direct_request(
             &self,
             _peer_id_str: &str,
-            _request: DirectRequest,
+            _request: &DirectRequest,
         ) -> Result<DirectResponse> {
             Err(ActantError::Internal("not implemented".into()))
-        }
-        async fn send_direct_response(
-            &self,
-            _channel: DirectResponseChannel,
-            _response: DirectResponse,
-        ) -> Result<()> {
-            Ok(())
         }
         async fn discover_peers(&self) -> Result<Vec<crate::runtime::network::PeerId>> {
             Ok(Vec::new())
@@ -393,8 +435,8 @@ async fn broadcast_heads_survives_workflow_with_oversized_result() {
                 retry_policy: None,
                 timeout_ms: None,
                 priority: 0,
-                tags: Vec::new(),
-                quota: None,
+                placement: Default::default(),
+                inputs: Vec::new(),
             })
             .unwrap();
         }
@@ -408,8 +450,9 @@ async fn broadcast_heads_survives_workflow_with_oversized_result() {
 
     // 超大结果工作流：t1 带 5 MiB 结果后仍处于 Running（t2 未完成）。
     let big = WorkflowId::from("wf-big-result");
-    orch.submit(big.clone(), two_node_dag()).await.unwrap();
-    orch.start(&big).unwrap();
+    orch.submit_dag(big.clone(), two_node_dag(), None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&big, &TaskId::from("t1")).unwrap();
     orch.complete_task(
         &big,
@@ -422,8 +465,9 @@ async fn broadcast_heads_survives_workflow_with_oversized_result() {
 
     // 普通工作流：证明整轮检测没有因上者中断。
     let small = WorkflowId::from("wf-small-result");
-    orch.submit(small.clone(), two_node_dag()).await.unwrap();
-    orch.start(&small).unwrap();
+    orch.submit_dag(small.clone(), two_node_dag(), None, None)
+        .await
+        .unwrap();
 
     let transport = MockTransport::new(node_id);
     let network: Arc<dyn Transport> = Arc::new(transport.clone());
@@ -456,5 +500,123 @@ async fn broadcast_heads_survives_workflow_with_oversized_result() {
         ids,
         vec!["wf-big-result".to_string(), "wf-small-result".to_string()],
         "两个活跃工作流都必须出现在 heads 中（大结果工作流也只需计数标量）"
+    );
+}
+
+/// 广播恒失败的传输：模拟 `request_workflow_state` 的瞬时失败
+/// （邮箱满 / 传输抖动），驱动"单 head 失败不得中断本轮"不变量。
+struct FailingBroadcastTransport {
+    node_id: NodeId,
+}
+
+#[async_trait::async_trait]
+impl Transport for FailingBroadcastTransport {
+    fn node_id(&self) -> &NodeId {
+        &self.node_id
+    }
+    fn local_peer_id(&self) -> &str {
+        "peer-fail"
+    }
+    async fn broadcast(&self, _topic: &str, _data: Vec<u8>) -> Result<()> {
+        Err(ActantError::Network("simulated broadcast failure".into()))
+    }
+    async fn subscribe(&self, _topic: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn recv_event(&self) -> Option<NetworkEvent> {
+        None
+    }
+    async fn dial(&self, _addr: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn add_gossip_peer(&self, _peer_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn listen_addresses(&self) -> Result<ListenAddresses> {
+        Ok(ListenAddresses {
+            endpoint_id: "peer-fail".to_string(),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            endpoint_addr: "peer-fail".to_string(),
+        })
+    }
+    async fn send_direct_request(
+        &self,
+        _peer_id_str: &str,
+        _request: &DirectRequest,
+    ) -> Result<DirectResponse> {
+        Err(ActantError::Network("simulated".into()))
+    }
+    async fn discover_peers(&self) -> Result<Vec<crate::runtime::network::PeerId>> {
+        Ok(Vec::new())
+    }
+    async fn shutdown(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// 同函数 unknown 分支与注释都承诺逐 head 隔离：落后分支的一个 head 失败
+/// 不得丢弃该 peer 本轮剩余 heads——剩余 head 仍应被登记进 state_requests
+/// 由重试腿补偿。
+#[tokio::test]
+async fn heads_exchange_behind_branch_failure_keeps_remaining_heads() {
+    let node = NodeId::from("node-fb-1".to_string());
+    let network: Arc<dyn Transport> = Arc::new(FailingBroadcastTransport {
+        node_id: node.clone(),
+    });
+    let actor_system = Arc::new(ActorSystem::new());
+    let actor_id = ActorId::workflow(&node);
+    let orch = Orchestrator::new();
+    for wf in ["wf-fb-1", "wf-fb-2"] {
+        let mut dag = crate::runtime::workflow::Dag::new();
+        dag.add_node(crate::runtime::workflow::DagNode {
+            task_id: TaskId::from(format!("{wf}-only")),
+            name: format!("{wf}-only"),
+            payload: Vec::new(),
+            retry_policy: None,
+            timeout_ms: None,
+            priority: 0,
+            placement: Default::default(),
+            inputs: Vec::new(),
+        })
+        .unwrap();
+        futures::executor::block_on(orch.submit(WorkflowId::from(wf), dag)).unwrap();
+    }
+    let actor = WorkflowActor::new(orch);
+    futures::executor::block_on(actor_system.spawn(actor_id.clone(), actor)).unwrap();
+    let g = DagGossip::new(network, actor_system, actor_id, GossipConfig::default());
+
+    // 两个本地都存在的 head，远端计数更高 → 都走落后分支 → 都发起
+    // state_request（broadcast 失败 → Err → 单 head 失败）。
+    let exchange = HeadsExchange {
+        node_id: NodeId::from("node-B".to_string()),
+        heads: vec![
+            WorkflowHead {
+                workflow_id: WorkflowId("wf-fb-1".to_string()),
+                succeeded_count: 0,
+                total_count: 9,
+                task_set_hash: 0,
+            },
+            WorkflowHead {
+                workflow_id: WorkflowId("wf-fb-2".to_string()),
+                succeeded_count: 0,
+                total_count: 9,
+                task_set_hash: 0,
+            },
+        ],
+    };
+    let result = g.handle_heads_exchange(&exchange).await;
+    assert!(
+        result.is_ok(),
+        "逐 head 隔离：单 head 失败不得中断本轮（返回 Err 即违反不变量）"
+    );
+    assert_eq!(
+        g.state_requests.len(),
+        2,
+        "两个落后 head 都应登记进 state_requests 由重试腿补偿: {:?}",
+        g.state_requests
+            .iter()
+            .map(|e| e.key().0.clone())
+            .collect::<Vec<_>>()
     );
 }

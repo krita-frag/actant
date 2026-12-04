@@ -244,14 +244,14 @@ class TestBatchedPersistence:
         data_dir = str(tmp_path / "data")
         values = list(range(12))
 
-        rt = Runtime(name="rp-batch", data_dir=data_dir)
+        rt = Runtime(name="rp-group", data_dir=data_dir)
         with rt, use_runtime(rt):
             handles = [_echo.submit(value) for value in values]
             for value, handle in zip(values, handles, strict=True):
                 assert handle.result() == value
             task_ids = [handle.task_id for handle in handles]
 
-        rt2 = Runtime(name="rp-batch-b", data_dir=data_dir)
+        rt2 = Runtime(name="rp-group-b", data_dir=data_dir)
         with rt2:
             assert [rt2.get_task_result(task_id) for task_id in task_ids] == values
 

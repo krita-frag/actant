@@ -26,7 +26,8 @@ from actant.actant import _ActantConfig, _NetworkConfig
 
 
 def test_relay_only_requires_endpoints() -> None:
-    with pytest.raises(NatError, match="relay endpoint"):
+    # 非 DIRECT 模式的检查已合并为一条：错误消息带具体 mode 与字段名。
+    with pytest.raises(NatError, match="relay_only requires relay_endpoints"):
         NatTopology(NatMode.RELAY_ONLY)
     with pytest.raises(NatError):
         hole_punch([])

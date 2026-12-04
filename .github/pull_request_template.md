@@ -8,7 +8,7 @@
 
 <!-- 一段话说清这个 PR 做了什么、为什么。 -->
 
-## 删加对称检查（减法守则 2/3）
+## 删加对称检查
 
 | 项 | 值 |
 |----|-----|
@@ -21,12 +21,13 @@
 
 <!-- 对应"这段必须进核心吗"自查（见 AGENTS.md 的分层职责表）。 -->
 
-- [ ] 第 1 层（src/，Rust 核心）：不感知 Python 概念 / 本 PR 未触及
+- [ ] 第 1 层（crates/，Rust 核心）：不感知 Python 概念 / 本 PR 未触及
+- [ ] PyO3 边界（src/）/ 本 PR 未触及
 - [ ] 第 2 层（actant/，Python 封装）/ 本 PR 未触及
 - [ ] 第 3 层（examples/ 或仓库外，策略与扩展）/ 本 PR 未触及
 - [ ] 纯测试 / CI / 文档
 
-## 门禁清单（docs/PLAN.md §5.3）
+## 门禁清单（见 AGENTS.md「常用命令」）
 
 - [ ] `cargo fmt --check`
 - [ ] `cargo clippy --all-targets -- -D warnings`（零告警）
@@ -34,7 +35,7 @@
 - [ ] `cargo test --no-default-features`
 - [ ] `uv run pytest tests/python/ -n 4`
 - [ ] `uv run pytest extensions/act-ext-testkit/tests`
-- [ ] `uv run ruff check actant tests/python benches/ extensions/act-ext-testkit`
+- [ ] `uv run ruff check actant tests/python benches/ extensions/act-ext-testkit extensions/act-service`
 - [ ] `uv run mypy actant`
 - [ ] 涉及核心增量时：PR 内显式拆分"核心原语 + 外围能力"并附删除清单
 
@@ -44,4 +45,4 @@
 - [ ] 无桩函数 / 占位实现 / `pass` / `NotImplementedError`，错误不吞
 - [ ] Rust 侧无生产 `unwrap()`/`expect()`，无 `let _ =` 丢弃 Result
 - [ ] 注释只描述当前实现与设计理由，不含变更历史/备忘
-- [ ] 文档同步（CHANGELOG.md / docs/PLAN.md / AGENTS.md，如适用）
+- [ ] 文档同步（CHANGELOG.md / AGENTS.md / docs/，如适用）

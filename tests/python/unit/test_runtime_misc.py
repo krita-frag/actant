@@ -5,7 +5,7 @@ import pytest
 
 from actant import Runtime
 from actant.exceptions import InvalidStateError
-from actant.tasks import AsyncResult
+from actant.tasks import Future
 
 
 def test_serve_before_start_raises() -> None:
@@ -45,7 +45,7 @@ def test_repr_started_and_stopped() -> None:
 
 def test_cancel_task_after_completion() -> None:
     with Runtime() as rt:
-        handle = AsyncResult("t1")
+        handle = Future("t1")
         handle._set_result(1)
         rt._register_task("t1", handle)
         assert rt.cancel_task("t1") is False
@@ -53,7 +53,7 @@ def test_cancel_task_after_completion() -> None:
 
 def test_cancel_task_already_cancelled() -> None:
     with Runtime() as rt:
-        handle = AsyncResult("t1")
+        handle = Future("t1")
         handle._set_cancelled()
         rt._register_task("t1", handle)
         assert rt.cancel_task("t1") is True
@@ -76,14 +76,45 @@ def test_layer_chain_rejects_non_callable() -> None:
             layer.chain("not-callable")  # type: ignore[arg-type]
 
 
-def test_layer_remove_missing_handler() -> None:
-    with Runtime() as rt:
-        layer = rt.layer("MyCap", "ask")
-        assert layer.remove(lambda x: x) is False
-
-
 def test_layer_name_and_kind() -> None:
     with Runtime() as rt:
         layer = rt.layer("MyCap", "ask")
         assert layer.name == "MyCap"
         assert str(layer.kind) == "ask"
+
+
+def test_batch_report_keeps_known_verdicts_when_count_mismatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """裁决数量少于结果数时保留已知前缀，只把缺失尾部标为 unavailable。
+
+    整批覆盖会把前面已排定的重试误判为终局，导致提交方永久等待。
+    """
+
+    class _FakeCore:
+        @staticmethod
+        def report_task_results_batch(chunk: list[dict[str, object]]) -> list[dict[str, str]]:
+            return [{"verdict": "retry"}]
+
+    rt = Runtime()
+    monkeypatch.setattr(rt, "_require_core", lambda: _FakeCore())
+    verdicts = rt._report_task_results_batch([{"result": b"a"}, {"result": b"b"}])
+    assert verdicts == ["retry", "unavailable"]
+
+
+def test_report_completed_without_result_is_rejected() -> None:
+    """Completed 必须显式携带 result；静默补空会掩盖调用方漏传。"""
+    with Runtime() as rt:
+        core = rt._rust_core
+        assert core is not None
+        with pytest.raises(ValueError, match="requires a result payload"):
+            core.report_task_results_batch(
+                [
+                    {
+                        "workflow_id": "wf-no-result",
+                        "task_id": "t1",
+                        "state": "Completed",
+                        "attempt": 0,
+                    }
+                ]
+            )

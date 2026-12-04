@@ -1,13 +1,11 @@
 """PyO3 直接提交路径的 payload 签名集成测试。
 
-回归：`submit_task` / `submit_tasks_batch` 曾把未签名 payload 交给 dispatcher，
+回归：`submit_task` / `group_submit` 曾把未签名 payload 交给 dispatcher，
 在 `require_payload_signing=True` 时被以“unsigned payload rejected”拒绝，
 而 `@flow` 路径（orchestrator 派发时签名）一直正常。
 """
 
 from __future__ import annotations
-
-import uuid
 
 from actant import Runtime, flow
 from actant.actant import _ActantConfig, _NetworkConfig
@@ -19,7 +17,6 @@ def _config() -> _ActantConfig:
         payload_signing_key="signing-test-key",
         network=_NetworkConfig(preset="none"),
         max_concurrent_tasks=1,
-        num_worker_processes=1,
         require_payload_signing=True,
     )
 
@@ -64,7 +61,7 @@ class TestPayloadSigning:
             def double(x: int) -> int:
                 return x * 2
 
-            handles = double.submit_batch([0, 1, 2], batch_id=f"batch-{uuid.uuid4().hex}")
-            assert [handle.result(timeout=30) for handle in handles] == [0, 2, 4]
+            submission = double.map([0, 1, 2])
+            assert list(submission) == [0, 2, 4]
         finally:
             rt.stop()

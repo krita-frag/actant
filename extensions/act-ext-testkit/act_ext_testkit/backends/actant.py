@@ -1,8 +1,9 @@
 """Actant 后端：把 ``actant`` 运行时适配到 testkit 契约。
 
-除本模块与 ``_node_runner`` 外，testkit 的编排/断言/报告代码不导入
-``actant``。因此其他项目可以注册自己的后端，衍生应用也可以只复用
-testkit 的隔离、拓扑与报告能力。
+只有后端与节点运行时接入点（本模块、``_node_runner``、``node`` /
+``nat`` / ``adversary`` 的运行时调用处）导入 ``actant``；契约、编排、
+断言与报告代码不导入。因此其他项目可以注册自己的后端，衍生应用也可以
+只复用 testkit 的隔离、拓扑与报告能力。
 """
 
 from __future__ import annotations
@@ -144,7 +145,7 @@ class ActantBackend:
                 "resource limits require mode='process'; "
                 "in-process nodes share the pytest process"
             )
-        if spec.command is not None or spec.image is not None or spec.env:
+        if spec.command is not None or spec.env:
             raise BackendError(
                 "command/env require mode='process'; "
                 "in-process nodes share the pytest environment"

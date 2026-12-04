@@ -24,8 +24,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 use crate::common::discovery_mode;
-use crate::common::model::{BlobHash, NodeId, TaskId, WorkflowId};
-use crate::common::wire::WireTaskOutcome;
+use crate::common::model::{BlobHash, NodeId, TaskId, TaskOutcome, WorkflowId};
 use crate::common::{ActantError, NetworkConfig};
 use crate::runtime::blobs::{BlobFetch, BlobStore};
 
@@ -52,41 +51,72 @@ pub struct NetworkMessage {
     pub data: Vec<u8>,
 }
 
+/// 直连应答的写回端。
+///
+/// 直连请求的**接收方**必须把 [`DirectResponse`] 写回请求发起方，而写回方式
+/// 由传输实现决定：iroh 用请求携带的 `SendStream`，内存总线用 oneshot，消息
+/// 队列用 reply-to 主题。框架只经 [`DirectResponseChannel`] 使用它，因此传输
+/// 实现不必让出任何私有类型——把自有写回逻辑包成 `ResponseSink` 即可。
+///
+/// 这是第三方 fabric 实现直连请求-响应（跨节点任务分发与结果回传）的唯一
+/// 入口：框架从不构造 channel，只消费传输实现放进
+/// [`NetworkEvent::DirectRequest`] 的那一个。
+#[async_trait::async_trait]
+pub trait ResponseSink: Send + Sync + 'static {
+    /// 发送响应并关闭写回通道。
+    ///
+    /// # Errors
+    ///
+    /// 底层写回失败（连接断开、对端已关闭、序列化失败）时返回错误。
+    async fn send(self: Box<Self>, response: DirectResponse) -> crate::common::Result<()>;
+}
+
 /// 直连请求-响应通道的不透明句柄。
-#[derive(Debug)]
-pub struct DirectResponseChannel(Option<iroh::endpoint::SendStream>);
+pub struct DirectResponseChannel(Option<Box<dyn ResponseSink>>);
+
+impl std::fmt::Debug for DirectResponseChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = if self.0.is_some() {
+            "pending"
+        } else {
+            "consumed"
+        };
+        f.debug_tuple("DirectResponseChannel")
+            .field(&state)
+            .finish()
+    }
+}
 
 impl DirectResponseChannel {
-    pub fn new(send_stream: iroh::endpoint::SendStream) -> Self {
-        Self(Some(send_stream))
+    /// 由传输实现构造：把自有写回方式包成 channel，随
+    /// [`NetworkEvent::DirectRequest`] 交给运行时。
+    ///
+    /// 运行时在请求处理完成后调用 [`Self::send_response`]，写回动作完全落在
+    /// `sink` 上，与具体传输无关。
+    pub fn from_sink<S: ResponseSink>(sink: S) -> Self {
+        Self(Some(Box::new(sink)))
     }
 
-    pub fn take(mut self) -> Option<iroh::endpoint::SendStream> {
-        self.0.take()
-    }
-
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn test_stub() -> Self {
         Self(None)
     }
 
-    /// 将响应写入底层 SendStream 并关闭流。
+    /// 发送响应并关闭通道。
     ///
-    /// 提取自 `NetworkManager::send_direct_response`，使 `DirectResponseChannel`
-    /// 可独立于 `NetworkManager` 发送响应——例如事件循环在丢弃 DirectRequest
-    /// 时通过此方法回送 `DirectResponse::Error`，避免调用方永久阻塞。
-    pub async fn send_response(mut self, response: DirectResponse) -> crate::common::Result<()> {
-        let Some(mut send) = self.0.take() else {
+    /// 写回动作完全落在 `sink` 上，与具体传输无关。事件循环在丢弃
+    /// DirectRequest 时也经它回送 `DirectResponse::Error`，避免调用方永久阻塞。
+    ///
+    /// # Errors
+    ///
+    /// 通道已被消费或底层写回失败时返回错误。
+    pub async fn send_response(self, response: DirectResponse) -> crate::common::Result<()> {
+        let Some(sink) = self.0 else {
             return Err(ActantError::Network(
                 "direct response channel already consumed".into(),
             ));
         };
-        let response_bytes = postcard::to_allocvec(&response)
-            .map_err(|e| ActantError::Serialization(e.to_string()))?;
-        write_length_prefixed(&mut send, &response_bytes).await?;
-        send.finish()
-            .map_err(|e| ActantError::Network(format!("finish response stream: {e}")))?;
-        Ok(())
+        sink.send(response).await
     }
 
     /// 便捷方法：发送一个 `DirectResponse::Error` 响应。
@@ -95,25 +125,45 @@ impl DirectResponseChannel {
     /// 永久阻塞。错误发送失败时仅记录日志——此时对端只能依赖自身超时。
     pub async fn send_error(self, message: impl Into<String>) {
         let msg = message.into();
-        if let Err(e) = self
-            .send_response(DirectResponse::Error {
-                message: msg.clone(),
-            })
-            .await
-        {
+        // 写回腿加界：对端停滞（不读流）时底层 `write_all` 会挂到 QUIC idle
+        // timeout（30s 级），把串行的直连事件路由循环整队拖住——单 peer 停滞
+        // 拖慢全节点直连面。回错腿限时 5s（远小于对端 direct_request_timeout
+        // 的 30s，健康 peer 一次小写入远快于此），超时放弃写入交对端自身超时。
+        let send = self.send_response(DirectResponse::Error {
+            message: msg.clone(),
+        });
+        if let Err(e) = tokio::time::timeout(DIRECT_ERROR_WRITE_TIMEOUT, send).await {
             tracing::warn!(
                 error = %e,
                 message = %msg,
-                "failed to send DirectResponse::Error; caller must rely on its own timeout",
+                "DirectResponse::Error write timed out; caller must rely on its own timeout",
             );
         }
     }
 }
 
-/// 网络传输的抽象。
+/// iroh 的直连应答写回端：把响应写进请求携带的 `SendStream` 并关闭流。
+struct IrohResponseSink(SendStream);
+
+#[async_trait::async_trait]
+impl ResponseSink for IrohResponseSink {
+    async fn send(self: Box<Self>, response: DirectResponse) -> crate::common::Result<()> {
+        let mut send = self.0;
+        let response_bytes = postcard::to_allocvec(&response)
+            .map_err(|e| ActantError::Serialization(e.to_string()))?;
+        write_length_prefixed(&mut send, &response_bytes).await?;
+        send.finish()
+            .map_err(|e| ActantError::Network(format!("finish response stream: {e}")))?;
+        Ok(())
+    }
+}
+
+/// 网络传输的抽象（整层通信端口，不是单一传输原语）。
 ///
-/// Runtime 其他部分只依赖此 trait，不直接依赖 iroh。实现需要同时支持 gossip
-/// 主题广播、peer 发现事件和直连 request/response。
+/// Runtime 其他部分只依赖此 trait，不直接依赖 iroh：gossip 主题广播、直连
+/// request/response、可连接地址、peer 发现与 blob 原语都在同一处，换 fabric
+/// 不需要改内核。实现方义务见 `docs/architecture/framework-contract.md`
+/// 「整层通信替换」一节；进程内实现见 `test_support::MemoryFabricHub`。
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// 返回本 Actant 节点 ID。
@@ -136,7 +186,7 @@ pub trait Transport: Send + Sync + 'static {
     ///
     /// 存在的原因：gossip `broadcast` 只投递给邻居，**不发回发送者**。需要
     /// "本节点也处理这条广播"时（工作流 deadline 到期的取消广播，见
-    /// `Orchestrator::start_timeout_watcher`），必须显式自投递，否则同一份
+    /// `Orchestrator::start_time_watcher`），必须显式自投递，否则同一份
     /// 语义在本地与远端表现不一致（远端节点取消、本地节点继续跑）。
     ///
     /// 返回 `false` 表示未能投递（事件通道已满或已关闭）。默认实现为
@@ -172,30 +222,34 @@ pub trait Transport: Send + Sync + 'static {
     async fn send_direct_request(
         &self,
         peer_id_str: &str,
-        request: DirectRequest,
+        request: &DirectRequest,
     ) -> crate::common::Result<DirectResponse>;
-    /// 通过收到的 response channel 回复直连请求。
-    ///
-    /// # Errors
-    ///
-    /// 如果底层 channel 写入失败，返回错误。
-    async fn send_direct_response(
-        &self,
-        channel: DirectResponseChannel,
-        response: DirectResponse,
-    ) -> crate::common::Result<()>;
     /// 返回当前 gossip 视图中仍连接的 peer。
     async fn discover_peers(&self) -> crate::common::Result<Vec<PeerId>>;
     /// 关闭传输并释放底层 endpoint。
     async fn shutdown(&self) -> crate::common::Result<()>;
 
     // ── blob 原语 ──
-    // 默认未启用（返回 Config 错误 / None）：由 with_blob_store 装配的
-    // NetworkManager 覆盖；测试 mock 等其他实现无需实现。
+    // 默认未启用（返回 Config 错误 / None）：由 `NetworkManager::connect`
+    // 携带 blob 句柄的内置实现覆盖（`RuntimeBuilder` 在设置 data_dir 时装配）；
+    // 测试 mock 等其他实现无需实现。
 
     /// blob 存储句柄；未启用 blob 原语的传输返回 `None`。
+    ///
+    /// 仅供需要**本地** blob 目录的调用方（绑定层的 `Ref` 落盘、恢复期本地
+    /// 命中）使用。判断「能否承载大结果」请用 [`Self::supports_blobs`]——把
+    /// 能力等同于「有没有 fs 存储」会把纯内存 fabric 误判为不支持。
     fn blobs(&self) -> Option<&Arc<BlobStore>> {
         None
+    }
+
+    /// 是否支持内容寻址的 blob 通道（`blob_store` + `blob_fetch`）。
+    ///
+    /// 默认按 [`Self::blobs`] 是否有本地存储推断；内存 fabric 等**有 blob 通道
+    /// 但没有 fs 存储**的实现应覆盖为 `true`。结算路径用它决定大结果是换成
+    /// 引用还是判失败，因此覆盖时必须真的实现 `blob_store` / `blob_fetch`。
+    fn supports_blobs(&self) -> bool {
+        self.blobs().is_some()
     }
 
     /// 将数据写入本地 blob 存储，返回内容寻址 hash。
@@ -356,14 +410,17 @@ pub enum DirectRequest {
         workflow_id: WorkflowId,
         task_id: TaskId,
         task_name: String,
-        outcome: WireTaskOutcome,
+        outcome: TaskOutcome,
         worker_node: NodeId,
         /// 执行该任务的 attempt，用于直提任务的结果 fencing。
         attempt: u32,
     },
     /// 直接将任务分发给特定工作节点。
+    ///
+    /// 载荷装箱：`TaskDefinition`（含 payload 字节）远大于其余变体，
+    /// 避免 enum 尺寸被最大变体主导。
     DispatchTask {
-        task: crate::common::model::TaskDefinition,
+        task: Box<crate::common::model::TaskDefinition>,
     },
     /// 存活探测：仅确认对端仍在线，不产生任何副作用。
     ///
@@ -511,7 +568,7 @@ impl NetworkManager {
             "network.new: enter"
         );
         let discovery = discovery_from_name(config.discovery_mode.as_str(), &config)?;
-        tracing::info!("network.new: discovery resolved");
+        tracing::debug!("network.new: discovery resolved");
 
         let builder = Endpoint::builder(iroh::endpoint::presets::Minimal);
         let builder = match secret_key {
@@ -532,7 +589,7 @@ impl NetworkManager {
             );
             builder.relay_mode(iroh::RelayMode::Custom(map))
         };
-        tracing::info!("network.new: discovery applied");
+        tracing::debug!("network.new: discovery applied");
 
         let builder = if config.listen_port != 0 || !config.listen_ip.is_empty() {
             let ip: std::net::Ipv4Addr = if config.listen_ip.is_empty() {
@@ -560,12 +617,12 @@ impl NetworkManager {
         } else {
             builder
         };
-        tracing::info!("network.new: calling endpoint.bind()");
+        tracing::debug!("network.new: calling endpoint.bind()");
         let endpoint = builder
             .bind()
             .await
             .map_err(|e| ActantError::Network(format!("failed to bind endpoint: {e}")))?;
-        tracing::info!("network.new: endpoint.bind() returned");
+        tracing::debug!("network.new: endpoint.bind() returned");
 
         let endpoint_id = endpoint.id();
         let endpoint_id_str = endpoint_id.to_string();
@@ -590,7 +647,7 @@ impl NetworkManager {
 
         // blob 原语：存储由调用方随 data_dir 打开；未传入的
         // 装配路径（直连 `new`，如纯嵌入/测试）不启用，blob_store 返回明确错误。
-        tracing::info!("network.new: spawning router");
+        tracing::debug!("network.new: spawning router");
         let mut router_builder = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
             .accept(ACTANT_DIRECT_ALPN, direct_handler.clone());
@@ -605,22 +662,24 @@ impl NetworkManager {
             None => router_builder,
         };
         let router = router_builder.spawn();
-        tracing::info!("network.new: router spawned");
+        tracing::debug!("network.new: router spawned");
 
         if !config.bootstrap_nodes.is_empty()
             && config.discovery_mode.as_str() == discovery_mode::LOCAL
         {
-            tracing::info!("network.new: calling endpoint.online() (LOCAL + bootstrap)");
+            tracing::debug!("network.new: calling endpoint.online() (LOCAL + bootstrap)");
             // iroh local preset 依赖 relay/pkarr 可达：离线环境下 online() 可能
             // 永不完成。不包裹超时会让节点启动永久阻塞在 block_on 且无诊断输出，
             // 因此超时后降级继续——与下方 bootstrap 连接失败仅告警的处理同口径。
-            let online_timeout = Duration::from_millis(config.direct_request_timeout_ms);
+            // 超时独立于 direct_request_timeout_ms：节点上线等待与直连请求
+            // 超时是两个运维语义，调大后者（大吞吐场景）不应同步放大启动阻塞。
+            let online_timeout = Duration::from_millis(ENDPOINT_ONLINE_TIMEOUT_MS);
             match tokio::time::timeout(online_timeout, endpoint.online()).await {
                 Ok(()) => {
                     tracing::info!("iroh endpoint online: endpoint_id={}", endpoint_id_str)
                 }
                 Err(_) => tracing::warn!(
-                    timeout_ms = config.direct_request_timeout_ms,
+                    timeout_ms = ENDPOINT_ONLINE_TIMEOUT_MS,
                     "iroh endpoint not online within timeout (relay/pkarr unreachable?); \
                      continuing with bootstrap connect"
                 ),
@@ -778,10 +837,15 @@ impl NetworkManager {
         let event_tx = self.event_tx.clone();
         let topic_name = topic.to_string();
         let peer_counts = self.peer_neighbor_count.clone();
-        let max_gossip_msg_size = self.max_message_size;
+        let topic_subscriptions = self.topic_subscriptions.clone();
+        // 门禁必须与解码上限取齐：`WireEnvelope::decode` 走 `decode_postcard`
+        // （4 MiB）。若门禁沿用 transport 帧上限（16 MiB），4–16 MiB 的消息会
+        // 通过尺寸检查、在解码处被丢弃——同一事实在两个地方各判一次，且后者
+        // 只留一条 warn。取 min 后超限一律在门禁处拒绝并计入 dropped。
+        let max_gossip_msg_size = self.max_message_size.min(crate::common::MAX_DECODE_SIZE);
         let allowed_peer_ids = self.allowed_peer_ids.clone();
         tokio::spawn(async move {
-            while let Some(result) = receiver.next().await {
+            'recv: while let Some(result) = receiver.next().await {
                 match handle_gossip_event(
                     result,
                     &topic_name,
@@ -797,7 +861,7 @@ impl NetworkManager {
                                 "network event channel closed; stopping gossip receiver for '{}'",
                                 topic_name
                             );
-                            return;
+                            break 'recv;
                         }
                     }
                     GossipEventOutcome::PeerConnected(peer_str) => {
@@ -834,6 +898,17 @@ impl NetworkManager {
                     }
                     GossipEventOutcome::None => {}
                 }
+            }
+            // 接收循环退出（事件通道关闭或 iroh 流结束）后摘除登记：残留的
+            // sender 会让 broadcast / subscribe 继续返回 Ok，而消息实际无人
+            // 接收——"成功却无人听"违背快速暴露不对称的原则。之后对同一
+            // topic 的 subscribe 会建立全新订阅与接收循环。
+            let mut subs = topic_subscriptions.write().await;
+            if subs.remove(topic_name.as_str()).is_some() {
+                tracing::debug!(
+                    topic = %topic_name,
+                    "gossip receiver exited; subscription registration removed"
+                );
             }
         });
 
@@ -1010,8 +1085,8 @@ impl NetworkManager {
     pub(crate) async fn blob_store(&self, data: Vec<u8>) -> crate::common::Result<BlobHash> {
         let Some(blobs) = self.blobs.as_ref() else {
             return Err(ActantError::Config(
-                "blob store not enabled on this node: construct NetworkManager with \
-                 with_blob_store (RuntimeBuilder does this when data_dir is set)"
+                "blob store not enabled on this node: set data_dir so RuntimeBuilder \
+                 installs the local blob store into NetworkManager"
                     .into(),
             ));
         };
@@ -1104,7 +1179,7 @@ impl NetworkManager {
     pub(crate) async fn send_direct_request(
         &self,
         peer_id_str: &str,
-        request: DirectRequest,
+        request: &DirectRequest,
     ) -> crate::common::Result<DirectResponse> {
         let t0 = std::time::Instant::now();
         let endpoint_addr = parse_endpoint_addr(peer_id_str).map_err(|e| {
@@ -1123,7 +1198,7 @@ impl NetworkManager {
                 .await
                 .map_err(|e| ActantError::Network(format!("open_bi failed: {e}")))?;
 
-            let request_bytes = postcard::to_allocvec(&request)
+            let request_bytes = postcard::to_allocvec(request)
                 .map_err(|e| ActantError::Serialization(e.to_string()))?;
             write_length_prefixed(&mut send, &request_bytes).await?;
 
@@ -1164,19 +1239,6 @@ impl NetworkManager {
                 )))
             }
         }
-    }
-
-    /// 回复一次直连请求。
-    ///
-    /// # Errors
-    ///
-    /// 如果 response channel 写入失败，返回错误。
-    pub(crate) async fn send_direct_response(
-        &self,
-        channel: DirectResponseChannel,
-        response: DirectResponse,
-    ) -> crate::common::Result<()> {
-        channel.send_response(response).await
     }
 
     /// 关闭 router 和 iroh endpoint。
@@ -1238,7 +1300,10 @@ impl Transport for NetworkManager {
                     "network event channel full, dropping self-injected event; \
                      the corresponding local cancel will not be applied"
                 );
-                crate::metrics::inc_gossip_updates_dropped();
+                // 独立计数：丢一条本地注入（取消）是 correctness 级事件，
+                // 混进 gossip.updates.dropped（语义为 stale/oversized/
+                // unauthorized/lagged）会让该指标无法区分两种故障。
+                crate::metrics::inc_self_injected_events_dropped();
                 false
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -1263,17 +1328,9 @@ impl Transport for NetworkManager {
     async fn send_direct_request(
         &self,
         peer_id_str: &str,
-        request: DirectRequest,
+        request: &DirectRequest,
     ) -> crate::common::Result<DirectResponse> {
         self.send_direct_request(peer_id_str, request).await
-    }
-
-    async fn send_direct_response(
-        &self,
-        channel: DirectResponseChannel,
-        response: DirectResponse,
-    ) -> crate::common::Result<()> {
-        self.send_direct_response(channel, response).await
     }
 
     async fn discover_peers(&self) -> crate::common::Result<Vec<PeerId>> {
@@ -1323,6 +1380,15 @@ enum DirectRouteOutcome {
 /// 各写一份会让对端可观测面无谓分化；改动即改协议，两侧同步收紧。
 const DIRECT_REJECT_BUSY: &str = "node busy: event channel full";
 const DIRECT_REJECT_SHUTDOWN: &str = "node shutting down: event channel closed";
+
+/// 直连回错腿的写超时（秒）。
+const DIRECT_ERROR_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// LOCAL + bootstrap 模式下等待 iroh endpoint online 的上界（毫秒）。
+///
+/// 与 `direct_request_timeout_ms` 解耦：前者是启动阶段的可达性等待，
+/// 后者是每请求的投递超时。
+const ENDPOINT_ONLINE_TIMEOUT_MS: u64 = 30_000;
 
 /// 直连请求投递失败（事件通道满 / 事件循环已退出）的统一回错腿。
 ///
@@ -1529,7 +1595,7 @@ impl DirectProtocolHandler {
                     tracing::warn!("failed to read direct request from {}: {}", remote_id, e);
                     // 连接尚可写时回送错误，让对端快速失败；发送失败仅记录日志
                     //（连接本身已损坏时对端只能依赖自身超时）。
-                    DirectResponseChannel::new(send)
+                    DirectResponseChannel::from_sink(IrohResponseSink(send))
                         .send_error(format!("failed to read direct request: {e}"))
                         .await;
                     continue;
@@ -1541,7 +1607,7 @@ impl DirectProtocolHandler {
                         "direct request read timed out while holding a permit; \
                          releasing permit and continuing"
                     );
-                    DirectResponseChannel::new(send)
+                    DirectResponseChannel::from_sink(IrohResponseSink(send))
                         .send_error("direct request read timed out")
                         .await;
                     continue;
@@ -1558,7 +1624,7 @@ impl DirectProtocolHandler {
                     limit = self.max_message_size,
                     "direct request exceeds size limit, rejecting"
                 );
-                DirectResponseChannel::new(send)
+                DirectResponseChannel::from_sink(IrohResponseSink(send))
                     .send_error(format!(
                         "direct request rejected: size {} exceeds limit {}",
                         request_bytes.len(),
@@ -1579,14 +1645,14 @@ impl DirectProtocolHandler {
                         remote_id,
                         e
                     );
-                    DirectResponseChannel::new(send)
+                    DirectResponseChannel::from_sink(IrohResponseSink(send))
                         .send_error(format!("failed to decode direct request: {e}"))
                         .await;
                     continue;
                 }
             };
 
-            let channel = DirectResponseChannel::new(send);
+            let channel = DirectResponseChannel::from_sink(IrohResponseSink(send));
             if let Err(err) = self.event_tx.try_send(DirectEvent::Request {
                 peer_id: remote_id.clone(),
                 request,

@@ -12,16 +12,24 @@
 
 from __future__ import annotations
 
-import base64
-import json
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
+
+from act_ext_service.contracts import (
+    TERMINAL_STATE_TYPES,
+    decode_signal_payload,
+    discover_wait_points,
+    normalize_state,
+    parse_submit_args,
+)
 
 __all__ = [
     "JournalLine",
+    "NodeRow",
     "TaskRow",
     "WorkflowRow",
+    "cluster_node_rows",
     "compute_anchor_index",
     "decode_signal_payload",
     "discover_wait_points",
@@ -37,8 +45,8 @@ __all__ = [
     "state_type",
 ]
 
-#: 终态 type 集合（小写口径）。
-TERMINAL_TYPES = frozenset({"completed", "failed", "cancelled"})
+#: 终态 type 集合（小写口径）；权威源在 ``act_ext_service.contracts``。
+TERMINAL_TYPES = TERMINAL_STATE_TYPES
 
 #: 流程 phase 展示名；未知 phase 回退为首字母大写原值。
 _FLOW_LABELS = {
@@ -116,8 +124,7 @@ def _error_kind(error: str) -> str:
 
 def state_type(raw: Any) -> str:
     """协议 phase 字符串 → 小写 type；空值/未知值不抛错。"""
-    text = str(raw or "").strip()
-    return text.lower() if text else "unknown"
+    return cast(str, normalize_state(raw))
 
 
 def state_label(raw: Any) -> str:
@@ -170,33 +177,6 @@ def error_headline(text: Any, width: int = 40) -> str:
     return flat[: max(width - 1, 1)] + "…"
 
 
-def decode_signal_payload(text: str) -> bytes:
-    """递交输入 → 信号字节：``base64:`` 前缀按 base64 解码（非法即抛
-    ``ValueError``），其余按 UTF-8 编码；空输入为空字节。
-    """
-    if not text:
-        return b""
-    if text.startswith("base64:"):
-        return base64.b64decode(text[len("base64:") :], validate=True)
-    return text.encode("utf-8")
-
-
-def parse_submit_args(text: str) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    """提交参数输入 → ``(args, kwargs)``。
-
-    JSON 数组为位置参数、JSON 对象为关键字参数、其他 JSON 值为单个位置
-    参数；空输入即无参。非法 JSON 抛 ``ValueError`` 由调用方呈报。
-    """
-    if not text.strip():
-        return (), {}
-    value = json.loads(text)
-    if isinstance(value, list):
-        return tuple(value), {}
-    if isinstance(value, dict):
-        return (), value
-    return (value,), {}
-
-
 def timeline_positions(
     lines: list[JournalLine], track_width: int, now_ns: int | None = None
 ) -> list[tuple[str, int]]:
@@ -240,32 +220,6 @@ def payload_preview(payload: Any) -> str:
     if not raw:
         return "0B"
     return f"{len(raw)}B {raw[:8].hex()}"
-
-
-def discover_wait_points(events: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """从 journal 提取**活跃**等待点（已注册且未见对应信号）。
-
-    判据是客户端启发式：按 ``seq`` 顺序扫描，同一 ``wait_key`` 的最新事件在
-    ``wait_point_registered`` 与 ``signal_received`` 之间取后者；计时器/挂起
-    点的解除事件若非 ``signal_received`` 形态，会被保守地视为仍活跃。返回项
-    按 ``seq`` 首次注册顺序排列。
-    """
-    latest: dict[str, str] = {}
-    order: list[str] = []
-    for event in events:
-        kind = str(event.get("kind") or "")
-        key = event.get("wait_key")
-        if not isinstance(key, str) or not key:
-            continue
-        if kind not in {"wait_point_registered", "signal_received"}:
-            continue
-        if key not in latest:
-            order.append(key)
-        latest[key] = kind
-    return [
-        {"key": key, "active": "1" if latest[key] == "wait_point_registered" else ""}
-        for key in order
-    ]
 
 
 @dataclass(frozen=True)
@@ -358,6 +312,179 @@ class TaskRow:
             retry_count=int(task.get("retry_count") or 0),
             error=error_headline(error),
         )
+
+
+_WORKER_LABELS = {
+    "healthy": "Ready",
+    "draining": "Draining",
+    "stopped": "Stopped",
+}
+
+
+def _mapping_text(value: Any) -> str:
+    if not isinstance(value, dict) or not value:
+        return "—"
+    return ", ".join(f"{key}={value[key]}" for key in sorted(value, key=str))
+
+
+def _heartbeat_age(last_heartbeat_ms: Any) -> str:
+    if not isinstance(last_heartbeat_ms, int) or last_heartbeat_ms <= 0:
+        return "—"
+    age_ms = max(int(time.time() * 1000) - last_heartbeat_ms, 0)
+    if age_ms < 1000:
+        return f"{age_ms}ms"
+    return f"{age_ms / 1000:.1f}s"
+
+
+def _platform_text(value: Any) -> str:
+    if not isinstance(value, dict):
+        return "—"
+    os_name = str(value.get("os") or "")
+    arch = str(value.get("arch") or "")
+    version = str(value.get("actant_version") or "")
+    host_runtime = str(value.get("host_runtime") or "")
+    head = "/".join(part for part in (os_name, arch) if part) or "—"
+    suffix = " · ".join(part for part in (version, host_runtime) if part)
+    return f"{head} · {suffix}" if suffix else head
+
+
+@dataclass(frozen=True)
+class NodeRow:
+    """集群节点行投影（本节点与 peer 共用一个展示形态）。"""
+
+    node_id: str
+    is_self: bool
+    role: str
+    state: str
+    draining: bool
+    capacity: str
+    tasks: str
+    heartbeat: str
+    labels: str
+    platform: str
+    quotas: str
+
+    @classmethod
+    def from_node(cls, node: dict[str, Any], *, is_self: bool) -> NodeRow:
+        """字段容忍：缺失/未知一律降级，不抛错。"""
+        draining = bool(node.get("draining"))
+        raw_tasks = node.get("tasks")
+        task_count = len(raw_tasks) if isinstance(raw_tasks, list) else 0
+        if is_self:
+            state = (
+                "Draining"
+                if draining
+                else _WORKER_LABELS.get(str(node.get("worker_state") or ""), "Unknown")
+            )
+            max_tasks = node.get("max_concurrent_tasks")
+            capacity = str(max_tasks) if isinstance(max_tasks, int) else "?"
+            tasks = str(task_count)
+            heartbeat = "self"
+        else:
+            state = "Draining" if draining else "Ready"
+            available = node.get("available_slots")
+            max_slots = node.get("max_slots")
+            capacity = (
+                f"{available}/{max_slots}"
+                if isinstance(available, int) and isinstance(max_slots, int)
+                else "?/?"
+            )
+            tasks = "—"
+            heartbeat = _heartbeat_age(node.get("last_heartbeat_ms"))
+        return cls(
+            node_id=str(node.get("node_id") or "—"),
+            is_self=is_self,
+            role=str(node.get("role") or "—"),
+            state=state,
+            draining=draining,
+            capacity=capacity,
+            tasks=tasks,
+            heartbeat=heartbeat,
+            labels=_mapping_text(node.get("labels")),
+            platform=_platform_text(node.get("platform")),
+            quotas=_mapping_text(node.get("available_quotas")),
+        )
+
+    @property
+    def glyph(self) -> str:
+        if self.is_self:
+            return "●"
+        return "⊘" if self.draining else "○"
+
+    @property
+    def style(self) -> str:
+        if self.draining:
+            return "yellow"
+        if self.is_self:
+            return "green" if self.state == "Ready" else "red"
+        return "cyan"
+
+    def cells(self) -> list[str]:
+        return [
+            f"[{self.style}]{self.glyph}[/{self.style}]",
+            _elide_middle(self.node_id, 30),
+            self.role,
+            self.state,
+            self.capacity,
+            self.tasks,
+            self.heartbeat,
+            self.labels,
+            self.platform,
+            self.quotas,
+        ]
+
+
+def cluster_node_rows(node: dict[str, Any], *, is_self: bool) -> list[tuple[str, str]]:
+    """节点详情 → ``(标签, 值)`` 行；本节点额外展示监听地址，peer 展示 endpoint。"""
+    row = NodeRow.from_node(node, is_self=is_self)
+    rows = [
+        ("node_id", row.node_id),
+        ("role", row.role),
+        ("state", row.state),
+        ("capacity", row.capacity),
+        ("heartbeat", row.heartbeat),
+        ("labels", row.labels),
+        ("quotas", row.quotas),
+        ("platform", row.platform),
+    ]
+    if is_self:
+        rows.insert(1, ("peer_id", str(node.get("peer_id") or "—")))
+        rows.insert(2, ("name", str(node.get("name") or "—")))
+        rows.extend(
+            [
+                ("ready", "yes" if node.get("ready") else "no"),
+                ("peer_count", str(node.get("peer_count", "—"))),
+            ]
+        )
+        addresses = node.get("listen_addresses")
+        if isinstance(addresses, dict):
+            rows.append(("endpoint_id", str(addresses.get("endpoint_id") or "—")))
+            rows.append(("relay_url", str(addresses.get("relay_url") or "—")))
+            direct = addresses.get("direct_addrs")
+            rows.append(
+                (
+                    "direct_addrs",
+                    ", ".join(str(item) for item in direct)
+                    if isinstance(direct, list) and direct
+                    else "—",
+                )
+            )
+    else:
+        rows.insert(1, ("endpoint", str(node.get("endpoint") or "—")))
+    store = node.get("store")
+    if isinstance(store, dict):
+        rows.append(
+            (
+                "store",
+                f"entries={store.get('entries', '?')} · "
+                f"used={store.get('used_bytes', '?')}B · "
+                f"map={store.get('map_size', '?')}B",
+            )
+        )
+    store_error = node.get("store_error")
+    if store_error:
+        rows.append(("store_error", str(store_error)))
+    return rows
 
 
 @dataclass(frozen=True)

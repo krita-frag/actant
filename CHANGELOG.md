@@ -17,36 +17,105 @@ CHANGELOG 保留**每个版本的摘要**：破坏性变更、用户可见行为
 
 ## [Unreleased](https://github.com/krita-frag/actant/compare/v0.5.0...HEAD)
 
-### 行为变化
+> 本版本引入统一的放置声明 `Placement`：`where`（硬条件）、`needs`（命名配额）
+> 与 `wait_timeout_ms`（等待上限）。以下按主题给出摘要；实现细节以提交历史为准。
 
-- **接管判据扩展到状态副本来源**：故障检测除「死者最后一次心跳声明的活跃集」
-  外，还认「本节点持有的副本是从谁那里取来的」。工作流在死者两次心跳之间提交
-  时，心跳清单里从未出现过它，此前没有任何接管入口，幸存节点上的任务永久停在
-  `Pending`；副本来源是与心跳无关的持久事实。来源表随副本落地写入、随本节点
-  接管清除，条目随工作流终态/淘汰回收。
+### 放置
 
-- **落地上一版本声称的重命名**：`testkit.kill_node` → `stop_node`、`actant.tap.lagged_total`
-  → `actant.tap.lagged` 此前只改了 CHANGELOG，代码/快照/文档未同步；本轮补齐全部调用点、
-  API 快照与运维文档，并新增指标导出名断言防止双 `_total` 后缀回潮。
-- **移除单侧死代码**：worker 帧协议的 `Shutdown(0x03)` 只有 Python worker 实现处理分支、
-  Rust 从无发送方，随帧描述一并删除（worker 退出现由 EOF 驱动）；`ActantError::Postcard`
-  变体及其 `ActorErrorKind` 映射从未被构造，一并删除，postcard 错误统一归入 `Serialization`。
-- **修复两处静默失败**：soak 长时故障注入的 kill 分支调用不存在的 `leave(timeout_s=...)`，
-  改为 `leave(name)`；Rust 嵌入回灌桥未引用化大结果，超过 4 MiB 时结果帧撞 actor 消息上限、
-  回灌重试耗尽后工作流停在 `Running`，现为桥注入传输层并对大结果做 blob 引用化。
-- **降低复制与回灌开销**：heads 交换入站由逐工作流 actor 查询改为一次批量摘要 + 本地索引，
-  claim 哈希的候选集排序外提循环；构建期 LMDB 打开移入阻塞线程池；结果回调线程统一用
-  `try_attach`，避免解释器收尾期阻塞获取 GIL 导致进程中止。
+- **编译与读取**：`where` 接受 callable / 标签字典 / 嵌套列表，装饰期编译为数据
+  并校验类型、算子与规模（错误带位置）。标签一律是字符串，序比较在编译期拒绝；
+  数值条件用 `n.resources` / `n.slots` / `n.max_slots`。
+- **配额与等待**：`needs` 为 `键 -> 正整数`（至多 8 键），执行节点按
+  `node_quotas` 原子扣减；不足时延后，归还时唤醒。缺口区分「节点未声明」与
+  「已用尽」。`placement_wait_ms` 映射到 `Placement.wait_timeout_ms`：`None`
+  继承全局 `starvation_timeout_ms`（默认 30s），`0` 不设上限。
+- **级联与入口**：调用点 > `@task` > `@flow`，整值替换；只有 `None` 继承。
+  `where={}` / `needs={}` 表示无条件 / 无申请。`submit` / `map` / `with_` /
+  异步 `ctx.submit` 同规则。
+- **硬条件与软偏好**：`where` 只过滤候选；偏好由 `RoutePolicy`
+  （`Runtime(route_policy=...)` / `bind_placement_policy`）承担。
+- **诊断**：`explain`、`Task.where_expr` / `needs` / `placement_wait_ms`，以及
+  `Runtime.deferred_tasks()` / `why_pending` / `pending_nodes`。
+
+### 执行池（破坏性）
+
+- **`worker_pools` 取代 `num_worker_processes` / `worker_launcher`**：节点可声明
+  多个本地执行池，每个池有独立的 worker 容量与启动规格；池名同时是节点配额键，
+  任务用 `pool=` 选中。未声明池且 `max_concurrent_tasks > 0` 时核心合成单个
+  `default` 池，容量取该值；`0` 表示 submit-only（不拉起 worker）。显式声明池
+  时 `max_concurrent_tasks` 归一化为各池容量之和，且必须包含 `default` 池；
+  合成的 `default` 池同样登记配额键，显式 `pool="default"` 可直接调度。
+- **任务语法**：`@task` / `submit` / `map` / `with_` / `@flow` / `ctx.submit` /
+  `DagNodeSpec` 新增 `pool=`，级联为调用点 > `@task` > `@flow`；池名以
+  `claim[池名] = 1` 注入，未声明时路由到 `default` 池。
+- **`RuntimeConfigBuilder`**：移除 `worker()` / `worker_launcher()`，新增
+  `pools(*pools)` 与 `submit_only()`（纯提交节点，`max_concurrent_tasks = 0`）。
+- **跨池队头阻塞消除**：多池部署时调度器按池分 lane、Worker 票据按池隔离，
+  主循环只从有空闲票据的池出队；某池排队任务不再阻塞其他池。多池与注入
+  `scheduler` 互斥（启动期报配置错误），`set_max_concurrent_tasks` 在多池
+  模式返回 `False`（容量由池声明固定）。单池行为不变。
+
+### 任务提交入口（破坏性）
+
+- **统一为 `submit` / `map` 两个入口**：删除 `submit_to`，远端指定并入
+  `submit(..., target=node_id, target_endpoint=...)`；删除 `submit_batch`，
+  `map(*iterables)` 是唯一批量入口（单元素即唯一位置参数时写 `map(items)`）。
+- **`AsyncResult` 更名 `Future`**：`result()` / `await` / `gather(*futures)` 语义不变。
+- **批量结果更名 `Submission`**：`Batch` / `BatchProgress` → `Submission` /
+  `SubmissionProgress`，`batch_id` → `submission_id`；`map` 返回值迭代即结果，
+  `submission.result()` 一次取回全部，句柄用 `submission.futures`。
+- **`submission_id` 系统生成**：不再接受调用方指定；`map` 返回的
+  `Submission.submission_id` 只读，`progress()` 无需调用方启用即可查询
+  （flow 内批量节点不跟踪，返回 `None`）。空提交返回
+  `total=0, finished=True` 的零值快照。
+
+### 恢复入口（破坏性）
+
+- **删除 `Runtime.start(auto_resume=...)` 与 `actant worker --resume`**：启动不再
+  隐式重放工作流；恢复只有一个入口——显式 `Runtime.host_flows()` 或
+  `actant worker --host-flows`（常驻、`stop_check` 可中断）。配置文件的
+  `lifecycle.resume` 同步移除。
+
+### 内核与协议
+
+- `TaskOutcome` 由内核判定：dispatcher 显式声明 Completed / Failed / Cancelled，
+  失败帧携带签名后的异常载荷；`Transport::send_direct_request` 改收
+  `&DirectRequest`。
+- `workflow_id` 改为长度预算（不再禁用 `:`）；journal `Submitted` 携带
+  `semantics`；`DagNode` 新增 `inputs`。图语义（`all_of` / `any_of` /
+  `quorum:k` / 具名实现）随 DAG 持久化并跨节点传递。
+- 大结果：超过 1 MiB 落 blob，控制面只传引用帧；`supports_blobs` 与本地
+  `blobs()` 解耦，纯内存 fabric 也可承载大结果。
+- 成员信任：心跳 / claim 以集群共享密钥 MAC，`require_signed_records` 启动期校验。
+
+### 扩展与嵌入
+
+- 6 条构造期 Rust 缝 + 契约测试随发布包分发；`Extension` 显式 install/close；
+  `DefinitionProvider` 可注入定义作用域；`Runtime::submit_job` 支持独立任务。
+- 删除零消费者的 `ClusterView` / `ClusterDiff`（用 `peers()` +
+  `NodeView.from_peer` 组合）；`collected_results()` →
+  `collected_result_slices()`（借用切片，避免双拷贝）。
+
+### 服务层与 CLI
+
+- 服务层提交支持 `idempotency_key`（同键重试返回首次 `workflow_id`）；畸形
+  字段统一 `400 bad_request`；SSE 纳入 HMAC 鉴权并支持精确游标。
+- CLI 收口：`backup create|verify|restore`、`bundle`、`doctor`、`tui`、`why`、
+  `inspect ...`；在线命令延迟导入扩展包。
+
+### 行为变化与修复（摘要）
+
+- 信号载荷上限 4 MiB（大载荷走 Ref）；HLC `logical` 饱和；
+  `default_task_timeout_ms=0` 表示无硬超时；EventBatcher 缓冲有界并计数丢弃。
+- 修复：跨节点业务失败按成功入账、快照缺失恢复成空图、gossip 全量合并绕过
+  attempt fencing、结果读取靠解码失败嗅探、取消与终态收尾竞态、容量扩容瞬时
+  超发，以及若干无界写入/静默丢弃与测试台资源泄漏。逐条细节见提交历史与
+  `plans/` 审查记录。
 
 ### 文档
 
-- **设计语义统一到 `docs/`**：`failover`、`gossip`、worker 主循环、dispatcher、编排
-  重放与 PyO3 方法中复述架构决策的段落已迁入对应文档页，源码注释只保留本地不变式
-  （锁纪律、内存上界、调用方契约）与 `` `docs/<path>.md` 「小节名」 `` 指针。
-  两道门禁：`test_source_doc_references_resolve` 校验指针的文件与小节可达；
-  `test_architecture_doc_symbols_exist` 校验架构页里反引号标注的代码符号仍在仓库
-  中存在（符号改名而页面不改会被拦下）。分工规则见
-  `docs/contributing/doc-map.md`「注释与文档的分工」。
+- 设计语义统一到 `docs/`；放置写法与数据来源以 `docs/guide/tasks.md` 为准，
+  架构页的注入缝数量、子工作流示例与硬规则已与代码对齐。
 
 ## [0.5.0](https://github.com/krita-frag/actant/compare/v0.4.0...v0.5.0) - 2026-11-22
 

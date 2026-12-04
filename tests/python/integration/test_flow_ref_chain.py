@@ -1,6 +1,6 @@
 """flow 依赖边携带 Ref——flow 内大值生产→消费链路集成测试。
 
-数据流口径（方案①）：
+数据流口径：
 
 - 生产者 worker 一次 pickle 结果帧 → 父进程把帧字节原样落 blob →
   handle 持 Ref（对象不留在提交方）；
@@ -21,13 +21,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from typing import Any
 
 import pytest
 
-from actant import Runtime, flow, task
+from actant import Runtime, flow, task, use_runtime
 from actant._internal.tasks.ref import REF_INLINE_THRESHOLD, Ref
 
 # 2MB：超过结果帧阈值即可触发 Ref 路径，控制集成测试开销。
@@ -81,5 +82,35 @@ def test_flow_large_value_chain_no_deserialization_in_submitter(
 
     with Runtime():
         result = pipeline(_SIZE)
+
+    assert result == expected
+
+
+@pytest.mark.timeout(120)
+def test_async_flow_large_value_chain_no_deserialization_in_submitter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """异步 ``ctx.submit`` 解析大结果依赖时同样不得物化上游值。"""
+
+    def _boom(self: Ref, timeout: float | None = None) -> Any:
+        raise AssertionError(
+            "Ref.result() was called while resolving async flow arguments; "
+            "the large value was materialized instead of passing the Ref"
+        )
+
+    monkeypatch.setattr(Ref, "result", _boom)
+    expected = hashlib.sha256(_pattern(_SIZE)).hexdigest()
+
+    @flow(name="wf-ref-chain-async")
+    async def pipeline(ctx: Any, size: int) -> str:
+        big = _produce.submit(size)
+        digest = await ctx.submit(_consume, big)
+        assert big.ref() is not None, (
+            "async flow must pass the upstream Ref, not a materialized object"
+        )
+        return digest
+
+    with Runtime() as rt, use_runtime(rt):
+        result = asyncio.run(pipeline(_SIZE))
 
     assert result == expected

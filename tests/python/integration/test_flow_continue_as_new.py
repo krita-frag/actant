@@ -161,3 +161,22 @@ class TestContinueAsNew:
         rt = Runtime(name="can-node")
         with rt, use_runtime(rt), pytest.raises(InvalidStateError):
             continue_as_new(str(tmp_path / "x.txt"), 1)
+
+
+def test_corrupt_continuation_value_does_not_abort_scan() -> None:
+    """损坏的 ``@continued_to`` 值只跳过自身，其余工作流仍参与扫描。"""
+    from actant._internal.flow import _flow_continuation_ids
+
+    class _Runtime:
+        def _get_workflow_context_value(self, workflow_id: str, key: str) -> object:
+            if workflow_id == "bad":
+                return b"\xff\xfe"
+            if workflow_id == "int":
+                # bytes(3) 会伪造 NUL id，必须按损坏值跳过。
+                return 3
+            if workflow_id == "good":
+                return b"successor"
+            return None
+
+    covered = _flow_continuation_ids(_Runtime(), ["bad", "int", "good", "successor"])
+    assert covered == {"successor"}

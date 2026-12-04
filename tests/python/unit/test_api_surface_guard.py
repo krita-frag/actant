@@ -19,7 +19,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 def test_removed_dead_paths_do_not_reappear() -> None:
     assert importlib.util.find_spec("actant._internal.tasks.backend") is None
 
-    from actant._internal.runtime_base import _RuntimeBase
+    from actant._internal.base import _RuntimeBase
     from actant._internal.tasks import helpers
 
     assert not hasattr(helpers, "_EventBatcherScope")

@@ -16,8 +16,7 @@ from act_ext_testkit import (
     Topology,
     TraceRecorder,
     assert_all_terminal,
-    assert_lifecycle_valid,
-    assert_no_duplicate_execution,
+    assert_invariants,
 )
 
 import actant
@@ -123,7 +122,7 @@ def test_trace_driven_assertions_for_remote_task(cluster_factory: Any) -> None:
     trace = TraceRecorder(partial=True)
     trace.attach_cluster(cluster)
 
-    @task(tags=["engine=b"], timeout_ms=30_000)
+    @task(where={"engine": "b"}, timeout_ms=30_000)
     def compute() -> int:
         return 42
 
@@ -136,14 +135,14 @@ def test_trace_driven_assertions_for_remote_task(cluster_factory: Any) -> None:
         timeout_s=20,
         description="task completed event",
     )
-    # 任务结果回到提交方，TaskLifecycle 由持有 AsyncResult 的 Runtime（a）发布；
+    # 任务结果回到提交方，TaskLifecycle 由持有 Future 的 Runtime（a）发布；
     # 远端执行位置由 a 的 max_concurrent_tasks=0 间接证明（a 无法本地执行）。
     assert completed.node == "a"
     task_ids = trace.tasks()
     assert task_ids
     assert_all_terminal(trace, task_ids)
-    assert_lifecycle_valid(trace)
-    assert_no_duplicate_execution(trace)
+    assert_invariants(trace)
+    assert_invariants(trace)
 
 
 def test_process_node_executes_freezes_and_crashes(cluster_factory: Any) -> None:
@@ -158,7 +157,7 @@ def test_process_node_executes_freezes_and_crashes(cluster_factory: Any) -> None
     trace = TraceRecorder(partial=True)
     trace.attach_cluster(cluster)
 
-    @task(tags=["engine=b"], timeout_ms=30_000)
+    @task(where={"engine": "b"}, timeout_ms=30_000)
     def compute() -> str:
         return "from-process"
 

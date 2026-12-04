@@ -5,14 +5,17 @@
 入口由本扩展按需安装。包含：
 
 - :mod:`act_ext_service.definitions`：``DefinitionRef`` 与定义校验；
+- :mod:`act_ext_service.contracts`：CLI / TUI 共用的纯客户端语义；
 - :mod:`act_ext_service.protocol`：HTTP/JSON + SSE 协议 v1。
 
 pull worker 与读模型尚未实现；它们依赖的租约语义已在核心侧就绪。
 
 .. danger::
-   协议 v1 **没有鉴权**，且会 ``cloudpickle.loads`` 客户端提交的载荷——能连上端口
-   的人即可执行代码。只允许监听 ``127.0.0.1``，或置于已完成身份认证与网络隔离的
-   可信反向代理之后；不要暴露到公网或未隔离的容器网络。
+   协议 v1 **默认无鉴权**（设置 ``auth_key`` 后启用 HMAC 请求签名），且会
+   ``cloudpickle.loads`` 客户端提交的载荷——能连上端口的人即可执行代码。默认
+   配置只允许监听 ``127.0.0.1``，或置于已完成身份认证与网络隔离的可信反向代理
+   之后；启用签名后该攻击面收敛为持密钥者，但仍不应暴露到公网或未隔离的容器
+   网络。
 """
 
 from __future__ import annotations

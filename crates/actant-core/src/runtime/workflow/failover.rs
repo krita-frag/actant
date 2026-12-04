@@ -13,9 +13,9 @@ use rkyv::Archive;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    should_claim_workflow, ActorId, FailoverConfig, NodeHeartbeat, NodeId, OrchestratorClaim,
-    PlatformInfo, Result, SignedOrchestratorClaim, TaskCompletion, TaskDefinition, TaskId,
-    WireMessage, WorkflowId, STORE_KEY_LEASE, TOPIC_FAILOVER, TOPIC_HEADS, TOPIC_HEARTBEAT,
+    should_claim_workflow, ActorId, FailoverConfig, MacOrchestratorClaim, NodeHeartbeat, NodeId,
+    OrchestratorClaim, PlatformInfo, Result, TaskCompletion, TaskDefinition, TaskId, WireMessage,
+    WorkflowId, STORE_KEY_LEASE, TOPIC_FAILOVER, TOPIC_HEADS, TOPIC_HEARTBEAT,
 };
 use crate::runtime::actor::ActorSystem;
 use crate::runtime::events::{TaskLifecycleEvent, TaskResultFeed};
@@ -95,8 +95,9 @@ pub struct OutboundTask {
     pub attempt: u32,
     /// 转发目标节点。
     pub target_node: NodeId,
-    /// 转发目标的可达地址（iroh 公钥）。用于心跳视图不可用时的主动存活探测；
-    /// `None` 时退化为以 `target_node` 作为地址（与转发路径的取值一致）。
+    /// 转发目标的可达地址（形态由传输层定义；iroh 下是 endpoint 地址）。用于
+    /// 心跳视图不可用时的主动存活探测；`None` 时退化为以 `target_node` 作为
+    /// 地址（与转发路径的取值一致）。
     pub target_endpoint_addr: Option<String>,
     /// 登记时刻，用于诊断"在途过久"。
     pub forwarded_at: Instant,
@@ -107,6 +108,26 @@ pub struct OutboundTask {
     /// 转发时的任务快照；仅直提任务（`workflow_id.is_none()`）保存，
     /// 供租约到期后重新入队。编排任务为 `None`。
     pub task: Option<TaskDefinition>,
+}
+
+/// 失联检测用的轻量 peer 快照。
+///
+/// 检测判据只读心跳时间与活跃工作流清单；全量 [`PeerInfo`] 的 labels /
+/// platform / quotas 等在此路径纯属多余克隆——检测每轮 failover 周期
+/// （默认 4s）对全部 peer 执行一次。
+#[derive(Debug, Clone)]
+pub(crate) struct PeerDetectionView {
+    last_heartbeat_ms: u64,
+    active_workflows: HashSet<WorkflowId>,
+}
+
+impl PeerDetectionView {
+    fn from_state(state: &PeerState) -> Self {
+        Self {
+            last_heartbeat_ms: state.last_heartbeat_ms,
+            active_workflows: state.active_workflows.clone(),
+        }
+    }
 }
 
 /// 对外暴露的 peer 视图（节点可见性）。纯内存视图，不上 wire、不落盘。
@@ -252,7 +273,7 @@ pub struct FailoverManager {
     /// 不因节点失联而终止"（回到失联处置之前的行为），不会产生错误恢复。
     outbound: Arc<DashMap<String, OutboundTask>>,
     /// 本地事件总线：失联时把在途任务终结为 `TaskFailed` 发布出去，让提交方
-    /// `AsyncResult` 得以终止。`None` 时（极简测试桩）该腿只清理登记表并告警。
+    /// `Future` 得以终止。`None` 时（极简测试桩）该腿只清理登记表并告警。
     result_feed: Option<TaskResultFeed>,
     /// 本节点平台信息，随心跳广播。
     platform: Option<PlatformInfo>,
@@ -262,12 +283,13 @@ pub struct FailoverManager {
     role: crate::common::NodeRole,
     /// 本节点是否正在 draining，随心跳广播。
     draining: AtomicBool,
-    /// 节点身份密钥（endpoint keypair）。`Some` 时心跳以私钥签名。
-    signing_key: Option<iroh::SecretKey>,
-    /// `true` 时拒绝缺签/坏签的入站心跳（身份与信任）。
+    /// 成员记录 MAC 密钥：集群共享密钥（`payload_signing_key`）。`Some`（非空）
+    /// 时出站心跳与 claim 以它计算 MAC，入站按同一密钥校验。
+    signing_key: Option<Vec<u8>>,
+    /// `true` 时拒绝缺签/坏 MAC 的入站心跳与 claim（身份与信任）。
     require_signed_records: bool,
-    /// 允许加入集群的 iroh endpoint id（z32 字符串）。空 = 不校验成员资格。
-    allowed_peer_ids: Vec<String>,
+    /// 允许加入集群的节点 id。空 = 不校验成员资格。
+    allowed_node_ids: Vec<String>,
     /// 故障注入：本节点忽略其心跳的 peer（模拟单向网络分区）。
     #[cfg(any(test, feature = "test-support"))]
     blocked_peers: Arc<DashMap<NodeId, ()>>,
@@ -356,7 +378,7 @@ impl FailoverManager {
             draining: AtomicBool::new(false),
             signing_key: None,
             require_signed_records: false,
-            allowed_peer_ids: Vec::new(),
+            allowed_node_ids: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             blocked_peers: Arc::new(DashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
@@ -377,22 +399,27 @@ impl FailoverManager {
         fm
     }
 
-    /// 注入节点身份与信任配置（身份与信任批）。
+    /// 注入成员信任配置（身份与信任批）。
     ///
-    /// - `signing_key`：本节点 endpoint 私钥，`Some` 时出站心跳签名；
-    /// - `require_signed_records`：拒绝缺签/坏签的入站心跳；
-    /// - `allowed_peer_ids`：非空时入站心跳的 endpoint id（取自完整
-    ///   `endpoint_addr`）必须在列表内（gossip 侧成员校验；直连侧另有
-    ///   ALPN 白名单）。
-    pub fn with_identity(
+    /// - `signing_key`：集群共享密钥（非空）。`Some` 时出站心跳与 claim 携带
+    ///   BLAKE3 keyed MAC（KDF 域与 payload / wire MAC 隔离）；
+    /// - `require_signed_records`：拒绝缺 MAC / 坏 MAC 的入站心跳与 claim，
+    ///   并要求时间戳在 `failure_timeout_ms` 容差内（防重放）；
+    /// - `allowed_node_ids`：非空时入站心跳的 `node_id` 必须在列表内
+    ///   （gossip 侧成员校验；传输层另有自己的 peer 白名单）。
+    ///
+    /// 信任模型与数据面一致：持有共享密钥即成员，成员可为任意 node_id 发言
+    /// （wire 层的任务派发 / 结果回灌也是同一信任边界）。逐节点不可抵赖的
+    /// 身份需要 fabric 自己提供（mTLS / 传输层白名单）。
+    pub fn with_trust(
         mut self,
-        signing_key: Option<iroh::SecretKey>,
+        signing_key: Option<Vec<u8>>,
         require_signed_records: bool,
-        allowed_peer_ids: Vec<String>,
+        allowed_node_ids: Vec<String>,
     ) -> Self {
-        self.signing_key = signing_key;
+        self.signing_key = signing_key.filter(|k| !k.is_empty());
         self.require_signed_records = require_signed_records;
-        self.allowed_peer_ids = allowed_peer_ids;
+        self.allowed_node_ids = allowed_node_ids;
         self
     }
 
@@ -654,10 +681,9 @@ impl FailoverManager {
     /// 该 peer 是否处于"新鲜"心跳窗口内（可用于跳过主动探测）。
     fn is_peer_fresh(&self, node_id: &NodeId) -> bool {
         let now_ms = crate::common::epoch_millis();
-        self.peers.get(node_id).is_some_and(|p| {
-            p.last_heartbeat_ms > 0
-                && now_ms.saturating_sub(p.last_heartbeat_ms) <= self.failure_timeout_ms
-        })
+        self.peers
+            .get(node_id)
+            .is_some_and(|p| self.is_online(p.last_heartbeat_ms, now_ms))
     }
 
     /// 失联处置第 2 腿之二：对心跳视图不可判的在途目标做主动存活探测。
@@ -687,7 +713,7 @@ impl FailoverManager {
             async move {
                 let probe = self
                     .network
-                    .send_direct_request(&addr, crate::runtime::network::DirectRequest::Ping);
+                    .send_direct_request(&addr, &crate::runtime::network::DirectRequest::Ping);
                 let alive = matches!(
                     tokio::time::timeout(OUTBOUND_PROBE_TIMEOUT, probe).await,
                     Ok(Ok(crate::runtime::network::DirectResponse::Pong))
@@ -780,10 +806,11 @@ impl FailoverManager {
                         dead.as_str()
                     ),
                 ),
+                payload: Vec::new(),
                 target_node: Some(dead.clone()),
                 attempt: entry.attempt,
             };
-            result_feed.send(TaskLifecycleEvent::TaskFailed(completion));
+            result_feed.send(TaskLifecycleEvent::Terminal(completion));
             failed += 1;
         }
         if resent > 0 {
@@ -876,13 +903,20 @@ impl FailoverManager {
             role: self.role,
             draining: self.draining.load(Ordering::Relaxed),
         };
-        // 节点记录签名：持有身份密钥时对签名域 ed25519 签名。签名域序列化失败
+        // 节点记录签名：配置了共享密钥时对签名域计算 MAC。签名域序列化失败
         // 传播为错误而非发出未签名心跳——require_signed_records 的接收方会拒绝
         // 未签名记录，发送方必须能感知该失败。
         let mut hb = hb;
         if let Some(ref key) = self.signing_key {
             let payload = Self::signing_payload(&hb)?;
-            hb.signature = Some(key.sign(&payload).to_bytes().to_vec());
+            match crate::common::member_record_mac(key, &payload) {
+                Some(mac) => hb.signature = Some(mac.to_vec()),
+                None => {
+                    return Err(crate::common::ActantError::Config(
+                        "heartbeat signing requested with an empty key".into(),
+                    ))
+                }
+            }
         }
         let msg = WireMessage::NodeHeartbeat(hb);
         let data = crate::common::wire::encode_envelope(msg)?;
@@ -946,7 +980,13 @@ impl FailoverManager {
         }
     }
 
-    pub fn get_peer_infos(&self) -> HashMap<NodeId, PeerInfo> {
+    /// 全量 peer 视图快照（测试观测用）。
+    ///
+    /// 生产路径已不再需要全量 `PeerInfo`：对外暴露走 [`Self::peers`]（PyO3
+    /// `peers()`），失联检测走 [`PeerDetectionView`] 轻量快照。与
+    /// `Orchestrator::get_dag` / `Store::delete_range` 同一收口口径。
+    #[cfg(test)]
+    pub(crate) fn get_peer_infos(&self) -> HashMap<NodeId, PeerInfo> {
         self.peers
             .iter()
             .map(|ref_multi| (ref_multi.key().clone(), PeerInfo::from(ref_multi.value())))
@@ -962,8 +1002,8 @@ impl FailoverManager {
     ///
     /// 路由是每任务路径：命中缓存只做版本比较 + `Arc::clone`。O(N) 构建只在
     /// 成员/容量变更后的首次调用发生，且构建期间不持有缓存锁（写锁只换指针），
-    /// 避免阻塞其他路由线程。只搬运路由所需字段，不克隆 `platform` 等
-    /// 路由不用的数据。
+    /// 避免阻塞其他路由线程。`platform` 供放置 `where` 的 `node.os` /
+    /// `node.arch` 求值，随快照一并搬运。
     pub(crate) fn route_candidates(&self) -> Arc<Vec<RouteCandidate>> {
         let version = self.peers_version.load(Ordering::Acquire);
         {
@@ -989,6 +1029,7 @@ impl FailoverManager {
                         last_heartbeat_ms: peer.last_heartbeat_ms,
                         labels: peer.labels.clone(),
                         available_quotas: peer.available_quotas.clone(),
+                        platform: peer.platform.clone(),
                     }
                 })
                 .collect(),
@@ -1015,12 +1056,39 @@ impl FailoverManager {
         let now_ms = crate::common::epoch_millis();
         self.peers
             .iter()
-            .filter(|entry| {
-                let last = entry.value().last_heartbeat_ms;
-                last > 0 && now_ms.saturating_sub(last) <= self.failure_timeout_ms
-            })
+            .filter(|entry| self.is_online(entry.value().last_heartbeat_ms, now_ms))
             .map(|entry| PeerInfo::from(entry.value()))
             .collect()
+    }
+
+    /// 当前在线 peer 数量。
+    ///
+    /// 与 [`Self::peers`] 同一在线判定，但只计数、不构造 `PeerInfo`；供健康
+    /// 探针等只需要数量的调用方使用。
+    pub fn peer_count(&self) -> usize {
+        let now_ms = crate::common::epoch_millis();
+        self.peers
+            .iter()
+            .filter(|entry| self.is_online(entry.value().last_heartbeat_ms, now_ms))
+            .count()
+    }
+
+    fn is_online(&self, last_heartbeat_ms: u64, now_ms: u64) -> bool {
+        last_heartbeat_ms > 0 && now_ms.saturating_sub(last_heartbeat_ms) <= self.failure_timeout_ms
+    }
+
+    /// 一致性哈希的编排候选集：存活且具备编排角色的 peers + 本节点，排序后
+    /// 返回。选举候选集在故障检测与 claim 仲裁两处共用，构造规则只此一份。
+    fn orchestrator_candidate_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|e| e.value().role.can_orchestrate())
+            .map(|e| e.key().0.clone())
+            .collect();
+        ids.push(self.node_id.0.clone());
+        ids.sort();
+        ids
     }
 
     /// 故障注入：模拟本节点到 `node_id` 的单向网络分区。
@@ -1058,7 +1126,7 @@ impl FailoverManager {
 
     /// Remove peers whose last heartbeat exceeds the failure timeout and return their info.
     /// Also decrements the connected_peers gauge for each removed peer.
-    pub fn expire_stale_peers(&self) -> Vec<(NodeId, PeerInfo)> {
+    pub(crate) fn expire_stale_peers(&self) -> Vec<(NodeId, PeerDetectionView)> {
         let now_ms = crate::common::epoch_millis();
         let timeout_ms = self.failure_timeout_ms;
         let stale: Vec<NodeId> = self
@@ -1081,7 +1149,7 @@ impl FailoverManager {
                     && now_ms.saturating_sub(state.last_heartbeat_ms) > timeout_ms
             }) {
                 crate::metrics::dec_connected_peers();
-                removed.push((node_id.clone(), PeerInfo::from(&state)));
+                removed.push((node_id.clone(), PeerDetectionView::from_state(&state)));
             }
         }
         if !removed.is_empty() {
@@ -1189,7 +1257,7 @@ impl FailoverManager {
         Ok(ClaimOutcome::Adopted)
     }
 
-    /// 构造（含签名）并广播一条 `SignedOrchestratorClaim`。
+    /// 构造（含签名）并广播一条 `MacOrchestratorClaim`。
     ///
     /// 完整接管（`claim_workflow`）与分区恢复仲裁（`arbitrate_lease_overlaps`）
     /// 共用：两条路径的 claim 都必须经同一签名/封装/广播管线，避免旁路。
@@ -1197,13 +1265,12 @@ impl FailoverManager {
         let signature = self
             .signing_key
             .as_ref()
-            .map(|key| {
-                key.sign(&Self::claim_signing_payload(claim))
-                    .to_bytes()
-                    .to_vec()
+            .and_then(|key| {
+                crate::common::member_record_mac(key, &Self::claim_signing_payload(claim))
             })
+            .map(|mac| mac.to_vec())
             .unwrap_or_default();
-        let msg = WireMessage::SignedOrchestratorClaim(SignedOrchestratorClaim {
+        let msg = WireMessage::MacOrchestratorClaim(MacOrchestratorClaim {
             claim: claim.clone(),
             signature,
         });
@@ -1264,9 +1331,9 @@ impl FailoverManager {
 
     /// 验签后处理远端 claim。
     ///
-    /// 签名覆盖 `(node_id, workflow_id, timestamp_ms)`；`node_id` 本身是
-    /// endpoint 公钥字符串，因此验证通过即证明发送者持有该身份私钥。
-    pub async fn handle_signed_claim(&self, signed: &SignedOrchestratorClaim) {
+    /// MAC 覆盖 `(node_id, workflow_id, timestamp_ms)`，密钥为集群共享密钥：
+    /// 验证通过即证明发送者持有成员密钥（与数据面同一信任边界）。
+    pub async fn handle_signed_claim(&self, signed: &MacOrchestratorClaim) {
         if signed.signature.is_empty() {
             if self.require_signed_records {
                 tracing::warn!(
@@ -1279,30 +1346,30 @@ impl FailoverManager {
             self.handle_claim(&signed.claim).await;
             return;
         }
-        let Ok(peer_id) = signed.claim.node_id.0.parse::<iroh::EndpointId>() else {
-            tracing::warn!(
-                claimant = %signed.claim.node_id.0,
-                "rejecting claim: node_id is not a valid endpoint identity"
-            );
+        let Some(key) = self.signing_key.as_ref() else {
+            if self.require_signed_records {
+                // builder 已在启动期拒绝「要求签名但无密钥」的配置；到达这里
+                // 属于未接线的独立构造路径，按不可信处理（fail closed）。
+                tracing::warn!(
+                    workflow = %signed.claim.workflow_id.0,
+                    claimant = %signed.claim.node_id.0,
+                    "rejecting claim: signed records required but no key configured"
+                );
+                return;
+            }
+            // 开放模式且本节点无密钥：带签名与不带签名同信任级，直接受理。
+            self.handle_claim(&signed.claim).await;
             return;
         };
-        let Ok(sig_arr) = <[u8; iroh::Signature::LENGTH]>::try_from(signed.signature.as_slice())
-        else {
-            tracing::warn!(
-                claimant = %signed.claim.node_id.0,
-                "rejecting claim: malformed signature"
-            );
-            return;
-        };
-        let signature = iroh::Signature::from_bytes(&sig_arr);
-        if peer_id
-            .verify(&Self::claim_signing_payload(&signed.claim), &signature)
-            .is_err()
-        {
+        if !crate::common::verify_member_record_mac(
+            key,
+            &Self::claim_signing_payload(&signed.claim),
+            &signed.signature,
+        ) {
             tracing::warn!(
                 workflow = %signed.claim.workflow_id.0,
                 claimant = %signed.claim.node_id.0,
-                "rejecting claim: signature verification failed"
+                "rejecting claim: MAC verification failed"
             );
             return;
         }
@@ -1502,26 +1569,36 @@ impl FailoverManager {
         if self.pending_reschedules.is_empty() {
             return;
         }
-        let pending: Vec<(TaskId, crate::common::TaskDefinition)> = self
-            .pending_reschedules
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
         let sched_opt = self.scheduler.lock().clone();
         let Some(sched) = sched_opt else {
             return;
         };
-        for (task_id, task) in pending {
-            match sched.enqueue(task).await {
-                Ok(()) => {
-                    self.pending_reschedules.remove(&task_id);
-                }
-                Err(e) => {
+        // 先 remove 再 enqueue、失败 reinsert：避免每轮把全部待重试任务
+        // （含 payload 字节）整批克隆一份——调度器持续拒绝时该克隆按
+        // failover 心跳频率重复放大内存。走 enqueue_batch：失败时 `unconsumed`
+        // 原样返还所有权，任务全程零克隆。
+        let task_ids: Vec<TaskId> = self
+            .pending_reschedules
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for task_id in task_ids {
+            let Some((_, task)) = self.pending_reschedules.remove(&task_id) else {
+                continue;
+            };
+            match sched.enqueue_batch(vec![task]).await {
+                Ok(()) => {}
+                Err(failure) => {
                     tracing::warn!(
                         task = %task_id.0,
-                        error = %e,
+                        error = %failure.error,
                         "rescheduled task still rejected; keeping for next retry"
                     );
+                    // 单元素批次失败时 unconsumed 必含该任务（批次语义：
+                    // 内置队列写入前检查，External 转发如实上报）。
+                    if let Some(task) = failure.unconsumed.into_iter().next() {
+                        self.pending_reschedules.insert(task_id, task);
+                    }
                 }
             }
         }
@@ -1664,23 +1741,18 @@ impl FailoverManager {
         let my_id = &self.node_id;
         // 选举候选集合：仅存活且具备编排角色的节点（Worker 永不 claim，
         // 若留在候选集里，孤儿 workflow 可能被哈希给它而无人接管）。
-        let candidate_ids: Vec<String> = {
-            let mut ids: Vec<_> = self
-                .peers
-                .iter()
-                .filter(|e| e.value().role.can_orchestrate())
-                .map(|e| e.key().0.clone())
-                .collect();
-            ids.push(my_id.0.clone());
-            ids.sort();
-            ids
-        };
+        let candidate_ids = self.orchestrator_candidate_ids();
 
         // 待检测集合：失联快照 + 当前视图（覆盖边界时序下仍超时的 peer）。
-        let mut to_check: Vec<(NodeId, PeerInfo)> = stale;
-        for (node_id, info) in self.get_peer_infos() {
-            to_check.push((node_id, info));
-        }
+        // 走轻量快照：本循环只读心跳时间与活跃工作流，全量 PeerInfo 的
+        // labels/platform/quotas 克隆在此无消费方。
+        let mut to_check: Vec<(NodeId, PeerDetectionView)> = stale;
+        to_check.extend(self.peers.iter().map(|entry| {
+            (
+                entry.key().clone(),
+                PeerDetectionView::from_state(entry.value()),
+            )
+        }));
 
         // 本轮已判死并处置过的节点：探测腿跳过（fail-fast 重插的直提条目
         // 目标仍是这些死节点，再探测无信息增量）。
@@ -1796,7 +1868,7 @@ impl FailoverManager {
             if lease.is_valid(now_ms, now_monotonic) {
                 tracing::warn!(
                     workflow = %wf_id.0,
-                    "lease overlap with alive peer detected after partition heal;                      re-broadcasting claim for arbitration"
+                    "lease overlap with alive peer detected after partition heal; re-broadcasting claim for arbitration"
                 );
                 let claim = OrchestratorClaim {
                     node_id: self.node_id.clone(),
@@ -1831,17 +1903,7 @@ impl FailoverManager {
         }
         let now_ms = crate::common::epoch_millis();
         let timeout_ms = self.failure_timeout_ms();
-        let candidate_ids: Vec<String> = {
-            let mut ids: Vec<_> = self
-                .peers
-                .iter()
-                .filter(|e| e.value().role.can_orchestrate())
-                .map(|e| e.key().0.clone())
-                .collect();
-            ids.push(self.node_id.0.clone());
-            ids.sort();
-            ids
-        };
+        let candidate_ids = self.orchestrator_candidate_ids();
         let pending: Vec<(WorkflowId, NodeId)> = self
             .pending_claims
             .iter()
@@ -1948,27 +2010,20 @@ impl FailoverManager {
     /// 各项覆盖面、开放模式例外与时间戳双向容差的理由见
     /// `docs/guide/deployment.md`「信任与生产模式」。
     fn verify_heartbeat(&self, hb: &NodeHeartbeat) -> bool {
-        // 开放模式（无白名单、不要求签名）无需解析地址：心跳只用于容量视图。
-        if self.allowed_peer_ids.is_empty() && !self.require_signed_records {
+        // 开放模式（无白名单、不要求签名）：心跳只用于容量视图，全部放行。
+        if self.allowed_node_ids.is_empty() && !self.require_signed_records {
             return true;
         }
-        // 身份只由完整地址携带：允许列表与验签都必须比较 endpoint id，
-        // 直接拿 hex 地址字符串比较永远不会命中。
-        let identity = hb
-            .endpoint_addr
-            .as_deref()
-            .and_then(|addr| crate::runtime::network::parse_endpoint_addr(addr).ok());
-
-        if !self.allowed_peer_ids.is_empty() {
-            let Some(addr) = identity.as_ref() else {
-                tracing::warn!(node = %hb.node_id.0, "heartbeat rejected: no valid endpoint_addr while allowlist is active");
-                return false;
-            };
-            let peer_id = addr.id.to_string();
-            if !self.allowed_peer_ids.iter().any(|a| a == &peer_id) {
-                tracing::warn!(node = %hb.node_id.0, "heartbeat rejected: peer not in allowlist");
-                return false;
-            }
+        // 成员校验按节点 id（共享密钥之外的软边界：误配置的节点名一目了然，
+        // 且不依赖传输层身份形态）。
+        if !self.allowed_node_ids.is_empty()
+            && !self
+                .allowed_node_ids
+                .iter()
+                .any(|a| a == hb.node_id.as_str())
+        {
+            tracing::warn!(node = %hb.node_id.0, "heartbeat rejected: node not in allowlist");
+            return false;
         }
         if !self.require_signed_records {
             return true;
@@ -1990,26 +2045,13 @@ impl FailoverManager {
             tracing::warn!(node = %hb.node_id.0, "heartbeat rejected: unsigned while require_signed_records is on");
             return false;
         };
-        let Some(addr) = identity.as_ref() else {
-            tracing::warn!(node = %hb.node_id.0, "heartbeat rejected: missing or invalid endpoint_addr for signature check");
-            return false;
-        };
-        // 身份必须与 node_id 一致：否则持有合法密钥的成员可以冒用他人
-        // node_id，让任务/结果/租约落到冒名者身上。展示名请用 node_labels。
-        if hb.node_id.as_str() != addr.id.to_string() {
+        let Some(key) = self.signing_key.as_ref() else {
             tracing::warn!(
                 node = %hb.node_id.0,
-                endpoint_id = %addr.id,
-                "heartbeat rejected: node_id does not match endpoint identity"
+                "heartbeat rejected: signed records required but no key configured"
             );
             return false;
-        }
-        let pk = &addr.id;
-        let Ok(sig_arr) = <[u8; iroh::Signature::LENGTH]>::try_from(sig_bytes.as_slice()) else {
-            tracing::warn!(node = %hb.node_id.0, "heartbeat rejected: malformed signature");
-            return false;
         };
-        let sig = iroh::Signature::from_bytes(&sig_arr);
         let payload = match Self::signing_payload(hb) {
             Ok(payload) => payload,
             Err(e) => {
@@ -2021,12 +2063,11 @@ impl FailoverManager {
                 return false;
             }
         };
-        match pk.verify(&payload, &sig) {
-            Ok(()) => true,
-            Err(_) => {
-                tracing::warn!(node = %hb.node_id.0, "heartbeat rejected: signature verification failed");
-                false
-            }
+        if crate::common::verify_member_record_mac(key, &payload, sig_bytes) {
+            true
+        } else {
+            tracing::warn!(node = %hb.node_id.0, "heartbeat rejected: MAC verification failed");
+            false
         }
     }
 

@@ -1,12 +1,11 @@
-"""空闲窗口后的跨节点 forward 提交回归（F-B5-01，P1）。
+"""空闲窗口后的跨节点 forward 提交。
 
-缺陷：failover 心跳只在「路由字段变化」时失效路由候选快照，纯保活心跳不
-刷新 `last_heartbeat_ms`——集群空闲超过 failure_timeout 后，快照时间戳冻结，
-所有活 peer 被 `is_eligible` 的 TTL 判死，forward 提交只能 defer 到饥饿失败。
+集群空闲超过 failure_timeout 后，forward 提交仍应成功，而不是因路由候选
+快照时间戳冻结而一直 defer 到饥饿失败。
 
-修复：每条心跳都使候选快照失效。判别力：修复前本用例红——空闲窗口后的
-提交在 starvation_timeout 处以 ``no node satisfies required labels`` 失败
-（failover.rs 的保活 bump 被还原成条件 bump 即可复现）。
+判别依据：每条心跳都使候选快照失效，空闲窗口后的提交仍能在
+starvation_timeout 内路由成功；若保活 bump 变成条件 bump，本用例会在
+starvation 处以 ``no node satisfies required placement`` 失败。
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ from tests.python._helpers import connect_peers, wait_until
 
 def _config(*, max_concurrent: int, labels: dict[str, str] | None) -> _ActantConfig:
     # 心跳/失联超时收窄：1.2s 的空闲窗口必然跨越 TTL（500ms）数倍，
-    # 放大缺陷窗口；starvation 给足预算，修复后任务必然在窗口内路由成功。
+    # 放大缺陷窗口；starvation 给足预算，任务必然在窗口内路由成功。
     return _ActantConfig(
         payload_signing_key="",
         network=_NetworkConfig(preset="none"),
@@ -32,11 +31,10 @@ def _config(*, max_concurrent: int, labels: dict[str, str] | None) -> _ActantCon
         max_concurrent_tasks=max_concurrent,
         starvation_timeout_ms=8000,
         node_labels=labels,
-        num_worker_processes=1,
     )
 
 
-@task(tags=["engine=worker"])
+@task(where={"engine": "worker"})
 def _echo(x: int) -> int:
     return x
 

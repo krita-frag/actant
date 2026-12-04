@@ -106,9 +106,9 @@ class EventLoopDriver:
 
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
     ) -> None:
         self.close()
 
@@ -122,7 +122,13 @@ class EventLoopDriver:
         with self._lock:
             if workflow_id in self._active:
                 return False
-            future = asyncio.run_coroutine_threadsafe(run(), loop)
+            coro = run()
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, loop)
+            except BaseException:
+                # loop 已关闭等投递失败：关闭未启动的协程，避免 "never awaited"。
+                coro.close()
+                raise
             self._active[workflow_id] = future
         future.add_done_callback(partial(self._on_done, workflow_id))
         return True
@@ -241,18 +247,7 @@ class EventLoopDriver:
             loop.close()
 
 
-def shutdown_driver(driver: FlowDriver) -> None:
-    """收尾驱动：统一走 ``close()``。
-
-    自定义驱动需实现 ``FlowDriver.close``；``EventLoopDriver`` 的实现为
-    “等在飞重放结束、停止 loop”。``host_flows`` 与 CLI worker 关停共用本单点，
-    不再靠 isinstance 分支决定收尾方法。
-    """
-    driver.close()
-
-
 __all__ = [
     "EventLoopDriver",
     "FlowDriver",
-    "shutdown_driver",
 ]

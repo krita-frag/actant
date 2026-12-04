@@ -144,7 +144,6 @@ class FakeBackend:
                 FaultKind.THAW,
                 FaultKind.PARTITION,
                 FaultKind.HEAL,
-                FaultKind.SPLIT,
                 FaultKind.ISOLATE,
                 FaultKind.PAUSE_HEARTBEAT,
             }

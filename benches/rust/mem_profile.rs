@@ -33,9 +33,8 @@ fn build_chain_dag(n: usize) -> Dag {
             retry_policy: Some(RetryPolicy::default()),
             timeout_ms: Some(30_000),
             priority: 0,
-
-            tags: Vec::new(),
-            quota: None,
+            placement: Default::default(),
+            inputs: Vec::new(),
         })
         .unwrap();
     }
@@ -65,9 +64,7 @@ fn make_task(idx: usize) -> TaskDefinition {
         target_endpoint_addr: None,
         origin_endpoint_addr: None,
         lease_deadline_ms: 0,
-
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
         pinned_target: false,
     }
 }

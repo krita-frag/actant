@@ -3,21 +3,20 @@
 Actant 的分布式 / P2P 测试台：把「故障是常态」变成可复现的测试流程。
 
 - 编排同进程或独立进程的多节点集群，每个节点有独立 `data_dir`、`TMPDIR` 与 iroh endpoint；
-- 确定性注入分区、崩溃、冻结、心跳静默、时钟漂移；
+- 确定性注入分区、崩溃、冻结、心跳静默；
 - 在 Linux（`tc`）与 macOS（`dummynet`）上做真实 UDP 弱网，不需要 Docker；
 - 用 trace + 不变量断言检查唯一终态、无重复执行与收敛；
 - 提供 pytest 插件与本机多进程 soak（夜间长稳压测）。
 
-包元数据中 `dependencies = []`，Actant 是可选 extra `actant`；但顶层
-`import act_ext_testkit` 会加载内置 Actant 后端，因此实际使用时需要安装 Actant。
-其他 P2P 运行时可以通过后端注册表接入同一套编排与断言。
+包元数据把 Actant 声明为必需依赖；顶层 `import act_ext_testkit` 会加载内置
+Actant 后端。其他 P2P 运行时可以通过后端注册表接入同一套编排与断言。
 
 ## 安装
 
 在本仓库内开发（推荐）：
 
 ```bash
-uv pip install -e "extensions/act-ext-testkit[actant,dev]"
+uv pip install -e "extensions/act-ext-testkit[dev]"
 ```
 
 只跑测试、不做安装时，用 `PYTHONPATH` 即可：
@@ -29,7 +28,7 @@ PYTHONPATH=extensions/act-ext-testkit uv run pytest extensions/act-ext-testkit/t
 独立安装：
 
 ```bash
-pip install "act-ext-testkit[actant]"
+pip install act-ext-testkit
 ```
 
 ## 快速开始
@@ -45,7 +44,7 @@ with TestCluster("demo", seed=7) as cluster:
     cluster.add_node("w1", labels={"engine": "worker"})
     cluster.start(topology="mesh")
 
-    @task(tags=["engine=worker"], timeout_ms=20_000)
+    @task(where=lambda n: n.engine == "worker", timeout_ms=20_000)
     def add(x: int, y: int) -> int:
         return x + y
 
@@ -62,7 +61,7 @@ with TestCluster("demo", seed=7) as cluster:
 ### 后端与能力协商
 
 `Backend` 负责「如何拉起节点、如何解码事件、支持哪些故障」，编排逻辑只依赖
-`NodeHandle` 控制面。内置 `actant` 后端有三种模式：
+`NodeHandle` 控制面。内置 `actant` 后端有两种模式：
 
 | 模式 | 隔离 | 用途 |
 | --- | --- | --- |
@@ -78,14 +77,11 @@ with TestCluster("demo", seed=7) as cluster:
 | --- | --- |
 | `none` | 同进程 |
 | `process` | 独立进程/进程组 |
-| `container` | 容器 |
-| `netns` | 网络命名空间（需 Linux） |
 
 | `NetworkFidelity` | 含义 |
 | --- | --- |
 | `none` | 不模拟 |
 | `semantic` | 控制面语义近似（心跳暂停/逻辑分区） |
-| `proxy` | 代理层 |
 | `kernel` | 内核级（`tc` / dummynet） |
 
 ### Profile 预设
@@ -152,8 +148,7 @@ print(script.fingerprint())  # 计划指纹，可写进报告
 from act_ext_testkit import (
     TraceRecorder,
     assert_all_terminal,
-    assert_lifecycle_valid,
-    assert_no_duplicate_execution,
+    assert_invariants,
 )
 
 trace = TraceRecorder(partial=True)
@@ -162,13 +157,12 @@ trace.attach_cluster(cluster)
 # ... 执行任务 ...
 
 assert_all_terminal(trace)
-assert_lifecycle_valid(trace)
-assert_no_duplicate_execution(trace)
+assert_invariants(trace)
 ```
 
-其余断言：`assert_eventually`、`assert_converged`、`assert_trace_order`、
-`assert_single_execution`、`assert_invariants`。trace 只记录生命周期事件，
-不承载任务 payload。
+其余断言：`assert_trace_order`、`assert_single_execution`（跨节点）、
+`check_trace`（返回违规列表而非抛错）。等待原语用 `cluster.wait_until` /
+`trace.wait_for`。trace 只记录生命周期事件，不承载任务 payload。
 
 ## 弱网与网络故障
 
@@ -246,7 +240,6 @@ Fixtures：
 | Fixture | 说明 |
 | --- | --- |
 | `testkit_seed` | 本次测试的确定性种子 |
-| `sandbox` | 函数级隔离目录，失败时按需保留 |
 | `cluster_factory` | 创建并自动清理 `TestCluster`，失败时落盘报告 |
 
 命令行选项：
@@ -319,7 +312,7 @@ stop/kill/freeze/thaw 等控制操作；负载与业务语义留在被测系统�
 | `sandbox.py` | 文件系统/环境/临时目录隔离 |
 | `topology.py` | 有向拓扑与动态变更 |
 | `faults.py` | 确定性故障脚本与 `ChaosPlan` |
-| `trace.py` / `invariants.py` / `assertions.py` | 追踪、不变量与断言 |
+| `trace.py` / `invariants.py` | 追踪、不变量与断言 |
 | `netem.py` / `fabric.py` | 控制面弱网、`tc` / dummynet / 自定义命令 |
 | `nat.py` / `adversary.py` | NAT 门禁与信任域/对抗场景 |
 | `soak.py` | 本机多进程 soak |

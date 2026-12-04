@@ -1,14 +1,18 @@
 """``actant._internal.tasks.helpers`` 单元测试（不依赖 Runtime）。"""
 from __future__ import annotations
 
+import re
 import threading
 import time
+from pathlib import Path
 
 import cloudpickle
 import pytest
 
+from actant._internal.base import REF_INLINE_THRESHOLD
 from actant._internal.tasks.context import TaskContext, _task_context_scope
 from actant._internal.tasks.helpers import (
+    RETRY_BACKOFF_MULTIPLIER,
     RETRY_MAX_DELAY_MS,
     _emit_task_event,
     _execute_with_cancellation,
@@ -36,6 +40,72 @@ def test_retry_delay_saturates_at_extreme_index() -> None:
     """极大重试序号不得让指数溢出为 inf（会抛 OverflowError 中断重试）。"""
     assert _retry_delay_ms(100, 10_000) == RETRY_MAX_DELAY_MS
     assert _retry_delay_ms(0, 10_000) == 0
+
+
+def test_retry_backoff_constants_match_rust_defaults() -> None:
+    """退避倍率/上限必须与 Rust ``RetryPolicy`` 默认常量一致。
+
+    Python 侧的常量是 Rust 权威（``crates/actant-common/src/common/model.rs``）
+    的镜像；直接读 Rust 源码抽取字面量比对，Rust 改值而未同步镜像时本测试
+    立即失败（单靠退避表自洽测试发现不了手抄漂移）。
+    """
+    model_rs = (
+        Path(__file__).resolve().parents[3]
+        / "crates"
+        / "actant-common"
+        / "src"
+        / "common"
+        / "model.rs"
+    )
+    text = model_rs.read_text(encoding="utf-8")
+    multiplier = re.search(r"DEFAULT_BACKOFF_MULTIPLIER:\s*f64\s*=\s*([0-9.]+)", text)
+    max_delay = re.search(r"DEFAULT_MAX_DELAY_MS:\s*u64\s*=\s*(\d+)", text)
+    assert multiplier is not None, "model.rs 中找不到 DEFAULT_BACKOFF_MULTIPLIER"
+    assert max_delay is not None, "model.rs 中找不到 DEFAULT_MAX_DELAY_MS"
+    assert float(multiplier.group(1)) == RETRY_BACKOFF_MULTIPLIER
+    assert int(max_delay.group(1)) == RETRY_MAX_DELAY_MS
+
+
+def test_retry_delay_matches_default_policy_table() -> None:
+    """默认策略退避表与 Rust `retry_delay_ms` 的镜像测试（同一张表）。"""
+    expected = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+    assert [
+        _retry_delay_ms(1_000, index) for index in range(len(expected))
+    ] == expected
+
+
+def _eval_int_product_sum(expr: str) -> int:
+    """只解析 ``a * b + c`` 形式的整数字面量表达式（不接受名称/调用）。"""
+    total = 0
+    for term in expr.split("+"):
+        product = 1
+        for factor in term.split("*"):
+            product *= int(factor.strip())
+        total += product
+    return total
+
+
+def test_result_inline_threshold_matches_rust() -> None:
+    """Python 与 Rust 的「结果内联」阈值必须同源。
+
+    ``REF_INLINE_THRESHOLD``（提交侧是否把结果包成 Ref）与
+    ``RESULT_REF_THRESHOLD``（结算侧是否落 blob）描述同一个边界；直接读 Rust
+    源码抽取字面量，任一侧单独调值时本测试立即失败。
+    """
+    completion_rs = (
+        Path(__file__).resolve().parents[3]
+        / "crates"
+        / "actant-core"
+        / "src"
+        / "runtime"
+        / "workflow"
+        / "worker"
+        / "completion.rs"
+    )
+    text = completion_rs.read_text(encoding="utf-8")
+    found = re.search(r"const RESULT_REF_THRESHOLD: usize = ([0-9*\s+]+);", text)
+    assert found is not None, "completion.rs 中找不到 RESULT_REF_THRESHOLD"
+    assert _eval_int_product_sum(found.group(1)) == REF_INLINE_THRESHOLD
 
 
 def test_interruptible_sleep_returns_on_cancel() -> None:
@@ -227,7 +297,7 @@ def test_emit_task_event_on_error_collect_returns(monkeypatch: pytest.MonkeyPatc
     assert result is exc
 
 
-# ───────────────────────── EventBatcher.close() 显式 join 测试 ─────────────────────────
+# ───────────────────────── _EventTaskGrouper.close() 显式 join 测试 ─────────────────────────
 
 
 def _render_via_emit(
@@ -239,32 +309,32 @@ def _render_via_emit(
 
 
 
-def test_event_batcher_close_joins_flush_thread() -> None:
+def test_event_task_grouper_close_joins_flush_thread() -> None:
     """close() 应显式 join 后台 flush 线程，避免线程泄漏。"""
-    from actant._internal.tasks.helpers import _EventBatcher
+    from actant._internal.tasks.helpers import _EventTaskGrouper
 
-    batcher = _EventBatcher(render=_render_via_emit, flush_interval_ms=1, flush_threshold=100)
-    flush_thread = batcher._flush_thread
+    grouper = _EventTaskGrouper(render=_render_via_emit, flush_interval_ms=1, flush_threshold=100)
+    flush_thread = grouper._flush_thread
     assert flush_thread is not None
     assert flush_thread.is_alive()
 
-    batcher.close()
+    grouper.close()
 
     # flush 线程应已退出（不再是 alive）。
     assert not flush_thread.is_alive(), "flush thread should be joined after close()"
     # 重复 close 应为 no-op（不阻塞、不抛异常）。
-    batcher.close()
-    assert batcher._flush_thread is None
+    grouper.close()
+    assert grouper._flush_thread is None
 
 
-def test_event_batcher_flush_serializes_concurrent_batches() -> None:
+def test_event_task_grouper_flush_serializes_concurrent_batches() -> None:
     """并发 flush 不得交错派发：后一批必须等前一批派发完。
 
     ``buffer`` 的锁只保护「取批」，不保护「派发」。两个 flush 并发时，各自取走
     一批后交错执行 ``_render``，订阅者看到的事件顺序就与入队顺序相反。
     ``_flush_lock`` 把「取批 + 派发」串成一整段，本用例守住这条不变量。
     """
-    from actant._internal.tasks.helpers import _EventBatcher
+    from actant._internal.tasks.helpers import _EventTaskGrouper
 
     rendered: list[str] = []
     first_started = threading.Event()
@@ -276,30 +346,30 @@ def test_event_batcher_flush_serializes_concurrent_batches() -> None:
             release_first.wait(timeout=5.0)
         rendered.append(task_id)
 
-    batcher = _EventBatcher(render=_render, flush_interval_ms=0, flush_threshold=100)
-    batcher.add("started", "first", "wf1")
+    grouper = _EventTaskGrouper(render=_render, flush_interval_ms=0, flush_threshold=100)
+    grouper.add("started", "first", "wf1")
 
-    first_flush = threading.Thread(target=batcher.flush)
+    first_flush = threading.Thread(target=grouper.flush)
     first_flush.start()
-    assert first_started.wait(timeout=2.0), "first batch should have entered render"
+    assert first_started.wait(timeout=2.0), "first group should have entered render"
 
-    batcher.add("started", "second", "wf1")
-    second_flush = threading.Thread(target=batcher.flush)
+    grouper.add("started", "second", "wf1")
+    second_flush = threading.Thread(target=grouper.flush)
     second_flush.start()
     # 第一批仍卡在 render 上：第二批必须被 _flush_lock 挡住。
     time.sleep(0.2)
-    assert rendered == [], "second flush interleaved with the in-flight batch"
+    assert rendered == [], "second flush interleaved with the in-flight group"
 
     release_first.set()
     first_flush.join(timeout=5.0)
     second_flush.join(timeout=5.0)
     assert rendered == ["first", "second"], "batches must dispatch in admission order"
-    batcher.close()
+    grouper.close()
 
 
-def test_event_batcher_close_flushes_pending_events(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_event_task_grouper_close_flushes_pending_events(monkeypatch: pytest.MonkeyPatch) -> None:
     """close() 应派发 close 前入队但未被后台线程处理的事件。"""
-    from actant._internal.tasks.helpers import _EventBatcher
+    from actant._internal.tasks.helpers import _EventTaskGrouper
 
     emitted: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -308,20 +378,38 @@ def test_event_batcher_close_flushes_pending_events(monkeypatch: pytest.MonkeyPa
     )
 
     # 仅按 threshold flush（interval=0 不启动后台线程），确保事件滞留 buffer。
-    batcher = _EventBatcher(render=_render_via_emit, flush_interval_ms=0, flush_threshold=100)
-    batcher.add("started", "t1", "wf1")
-    batcher.add("completed", "t1", "wf1")
+    grouper = _EventTaskGrouper(render=_render_via_emit, flush_interval_ms=0, flush_threshold=100)
+    grouper.add("started", "t1", "wf1")
+    grouper.add("completed", "t1", "wf1")
     assert emitted == [], "no threshold flush should have fired yet"
 
-    batcher.close()
+    grouper.close()
     # close 应派发所有滞留事件。
     assert len(emitted) == 2, f"expected 2 events flushed on close, got {len(emitted)}"
 
 
-def test_event_batcher_close_aborts_join_on_stuck_flush(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_event_task_grouper_drops_oldest_when_buffer_exceeds_limit() -> None:
+    """慢 handler 下 buffer 必须有界：超限丢最旧，保留最近事件。"""
+    from actant._internal.tasks.helpers import _EventTaskGrouper
+
+    grouper = _EventTaskGrouper(
+        render=lambda *_args, **_kwargs: None,
+        flush_interval_ms=0,
+        flush_threshold=1_000,
+        max_buffer_size=3,
+    )
+    for index in range(5):
+        grouper.add("started", f"t{index}", "wf1")
+
+    assert [event[1] for event in grouper._buffer] == ["t2", "t3", "t4"]
+    assert grouper.dropped == 2
+    grouper.close()
+
+
+def test_event_task_grouper_close_aborts_join_on_stuck_flush(monkeypatch: pytest.MonkeyPatch) -> None:
     """close() 在 flush 线程卡死时应放弃 join 并记录 warning（按 join 超时）。"""
     from actant._internal.tasks import helpers as helpers_module
-    from actant._internal.tasks.helpers import _EventBatcher
+    from actant._internal.tasks.helpers import _EventTaskGrouper
 
     # 缩短 join 超时到 0.3s，使测试快速验证超时分支。
     monkeypatch.setattr(
@@ -338,16 +426,16 @@ def test_event_batcher_close_aborts_join_on_stuck_flush(monkeypatch: pytest.Monk
 
     monkeypatch.setattr("actant.effects.emit", _stuck_emit)
 
-    batcher = _EventBatcher(render=_render_via_emit, flush_interval_ms=1, flush_threshold=100)
-    flush_thread = batcher._flush_thread
+    grouper = _EventTaskGrouper(render=_render_via_emit, flush_interval_ms=1, flush_threshold=100)
+    flush_thread = grouper._flush_thread
     assert flush_thread is not None
     # 等待后台线程进入第一次 flush（卡在 emit 上）。
-    batcher.add("started", "t1", "wf1")
+    grouper.add("started", "t1", "wf1")
     time.sleep(0.05)
 
     # close 应在 ~0.3s 超时后放弃 join 并返回（不抛异常）。
     start = time.monotonic()
-    batcher.close()
+    grouper.close()
     elapsed = time.monotonic() - start
     # 实际等待应接近 0.3s（join 超时）；放宽下限避免抖动。
     assert elapsed >= 0.25, f"close should wait ~0.3s for stuck flush, got {elapsed:.2f}s"
@@ -358,7 +446,7 @@ def test_event_batcher_close_aborts_join_on_stuck_flush(monkeypatch: pytest.Monk
     flush_thread.join(timeout=2.0)
 
 
-def test_event_batcher_flush_failure_is_logged_at_warning(
+def test_event_task_grouper_flush_failure_is_logged_at_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """渲染失败会丢事件，至少必须在 WARNING 级别可见。
@@ -368,17 +456,58 @@ def test_event_batcher_flush_failure_is_logged_at_warning(
     """
     import logging
 
-    from actant._internal.tasks.helpers import _EventBatcher
+    from actant._internal.tasks.helpers import _EventTaskGrouper
 
     def _boom(*args: object, **kwargs: object) -> None:
         raise RuntimeError("render failed")
 
-    batcher = _EventBatcher(render=_boom, flush_interval_ms=0, flush_threshold=100)
-    batcher.add("started", "t-batcher", "wf1")
+    grouper = _EventTaskGrouper(render=_boom, flush_interval_ms=0, flush_threshold=100)
+    grouper.add("started", "t-grouper", "wf1")
     with caplog.at_level(logging.WARNING, logger="actant.tasks"):
-        batcher.flush()
+        grouper.flush()
 
     assert any(
-        r.levelno >= logging.WARNING and "EventBatcher" in r.getMessage()
+        r.levelno >= logging.WARNING and "EventTaskGrouper" in r.getMessage()
         for r in caplog.records
     ), "渲染失败必须留下 WARNING 级记录，否则事件是无声丢失"
+
+
+def test_attach_worker_traceback_keeps_type_and_appends_stack() -> None:
+    """跨进程回传的异常必须带上 worker 侧调用栈。
+
+    异常对象只序列化类型与 args（traceback 不可 pickle），不附加的话提交方
+    只看得到自己的 raise 点。单消息异常追加进消息，类型保持不变。
+    """
+    from actant._internal.tasks.helpers import _attach_worker_traceback
+
+    def inner() -> None:
+        raise ValueError("boom")
+
+    try:
+        inner()
+    except ValueError as exc:
+        attached = _attach_worker_traceback(exc)
+
+    assert isinstance(attached, ValueError)
+    text = str(attached)
+    assert text.startswith("boom")
+    assert "--- worker traceback ---" in text
+    assert "in inner" in text
+
+
+def test_attach_worker_traceback_uses_notes_for_multi_arg() -> None:
+    """``OSError(errno, strerror)`` 这类多参数异常不改写 args（保留 errno）."""
+    from actant._internal.tasks.helpers import _attach_worker_traceback
+
+    try:
+        raise OSError(2, "no such file")
+    except OSError as exc:
+        attached = _attach_worker_traceback(exc)
+
+    assert isinstance(attached, OSError)
+    assert attached.errno == 2
+    assert attached.strerror == "no such file"
+    if hasattr(attached, "add_note"):  # 3.11+
+        assert any("worker traceback" in note for note in attached.__notes__)
+    else:  # 3.10：退回追加参数
+        assert any("worker traceback" in str(arg) for arg in attached.args)

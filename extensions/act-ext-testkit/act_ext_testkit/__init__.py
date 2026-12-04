@@ -1,7 +1,7 @@
 """act-ext-testkit：面向分布式 P2P 系统（Actant 及其衍生项目）的测试台。
 
 定位：**故障是常态**。测试不是"验证正常路径"，而是在确定性、可复现的
-前提下持续注入分区、崩溃、冻结、时钟漂移与弱网，观察系统是否仍然收敛、
+前提下持续注入分区、崩溃、冻结、心跳静默与弱网，观察系统是否仍然收敛、
 是否只执行一次、能否在故障恢复后继续推进。``actant`` 是默认后端；其他
 P2P 系统或衍生运行时可通过后端注册表接入同一套编排与断言。
 
@@ -10,9 +10,9 @@ P2P 系统或衍生运行时可通过后端注册表接入同一套编排与断�
 - **契约**：``Backend`` / ``NodeHandle`` / ``EventCodec`` / ``NodeSpec`` /
   ``BackendCapabilities`` / ``Profile``（被测系统无关）；
 - **隔离**：``Sandbox``（目录/环境/临时目录）+ ``ProcessNode``（真进程
-  崩溃/冻结/资源限制）+ ``ActantBackend`` 的容器模式；
+  崩溃/冻结/资源限制）；
 - **确定性模拟**：``Topology``、``FaultScript``/``ChaosPlan``（seed 可复现）；
-- **混沌故障注入**：分区、崩溃、冻结、心跳静默、时钟漂移，按后端能力协商；
+- **混沌故障注入**：分区、崩溃、冻结、心跳静默，按后端能力协商；
 - **弱网 / NAT**：``SemanticNetem``（控制面语义）+ ``CommandFabric`` /
   ``DnctlFabric``（代理/内核级）；``nat`` 模块提供真实 NAT/relay 门禁；
 - **追踪驱动断言**：``TraceRecorder`` + ``invariants`` + ``TracePolicy``，
@@ -31,20 +31,11 @@ P2P 系统或衍生运行时可通过后端注册表接入同一套编排与断�
 from .adversary import (
     AdversaryError,
     TrustDomain,
-    assert_peer_absent,
-    assert_peer_visible,
     assert_rejected,
     generate_signing_key,
     key_fingerprint,
     mismatched_domains,
     restricted_domain,
-)
-from .assertions import (
-    assert_all_terminal,
-    assert_converged,
-    assert_lifecycle_valid,
-    assert_no_duplicate_execution,
-    assert_trace_order,
 )
 from .backends import get_backend, list_backends, register_backend, reset_backends
 from .cluster import (
@@ -75,6 +66,10 @@ from .contract import (
     TestkitError,
     resolve_profile,
 )
+from .extension import (
+    assert_definition_provider_contract,
+    assert_placement_policy_contract,
+)
 from .fabric import CommandFabric, DnctlFabric, FabricError
 from .faults import (
     ChaosPlan,
@@ -97,8 +92,10 @@ from .faults import (
 from .invariants import (
     InvariantViolation,
     Violation,
+    assert_all_terminal,
     assert_invariants,
     assert_single_execution,
+    assert_trace_order,
     check_cross_node_duplicates,
     check_duplicate_execution,
     check_trace,
@@ -222,12 +219,9 @@ __all__ = [
     "Violation",
     "apply_fault",
     "assert_all_terminal",
-    "assert_converged",
+    "assert_definition_provider_contract",
     "assert_invariants",
-    "assert_lifecycle_valid",
-    "assert_no_duplicate_execution",
-    "assert_peer_absent",
-    "assert_peer_visible",
+    "assert_placement_policy_contract",
     "assert_rejected",
     "assert_single_execution",
     "assert_trace_order",

@@ -46,7 +46,7 @@ from actant.actant import get_version as _get_version
 from actant.actant import metrics_text
 from actant.effects import ask, emit, perform, perform_batch
 from actant.exceptions import ActantError
-from actant.tasks import AsyncResult, Ref, gather, task
+from actant.tasks import Future, Ref, gather, task
 
 __version__ = _get_version()
 
@@ -62,8 +62,8 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "ActantError",
-    "AsyncResult",
     "FlowHandle",
+    "Future",
     "Ref",
     "Runtime",
     "__version__",

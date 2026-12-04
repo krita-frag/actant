@@ -290,6 +290,9 @@ class NetemRun:
         self._cluster = cluster
         self._nodes = nodes
         self._restored = False
+        # 后台守护线程（restore_when_finished）里的 restore 异常只能进
+        # threading excepthook——调用方无法感知恢复失败。存到句柄上供查询。
+        self.restore_error: BaseException | None = None
 
     @property
     def applied(self) -> list[Any]:
@@ -351,11 +354,18 @@ class NetemRun:
             raise NetemError(f"failed to restore netem on {len(errors)} target(s): {errors[0]}")
 
     def restore_when_finished(self) -> None:
-        """阻塞等待 FaultRun 自然结束后自动恢复（供后台守护线程调用）。"""
+        """阻塞等待 FaultRun 自然结束后自动恢复（供后台守护线程调用）。
+
+        恢复失败不抛出（daemon 线程里抛出只剩 excepthook 打 stderr），记入
+        :attr:`restore_error` 供调用方在 ``wait`` / 收尾断言时检查。
+        """
         try:
             self._run.wait()
         finally:
-            self.restore()
+            try:
+                self.restore()
+            except BaseException as exc:
+                self.restore_error = exc
 
 
 def shaping_supported() -> tuple[bool, str]:

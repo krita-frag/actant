@@ -7,8 +7,7 @@ use crate::runtime::workflow::TaskQueue;
 
 fn make_task(name: &str, priority: i32) -> TaskDefinition {
     TaskDefinition {
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
         pinned_target: false,
         id: TaskId::generate(),
         name: name.to_string(),
@@ -101,15 +100,34 @@ async fn enqueue_batch_respects_queue_soft_limit() {
         .await
         .expect_err("超出软上限的批次必须被拒绝");
     assert!(
-        matches!(err, crate::common::ActantError::Worker(_)),
+        matches!(err.error, crate::common::ActantError::Worker(_)),
         "队列满应返回 Worker 错误，实际: {err:?}"
     );
+    assert_eq!(err.unconsumed.len(), 1, "整批被拒时必须报告全部任务未入队");
     assert!(
         queue
             .enqueue(make_task("over-limit-single", 0))
             .await
             .is_err(),
         "单条入队必须与批量共用同一上限"
+    );
+
+    // 契约：返回 Err 时整批都不得入队。拒绝后队列仍应恰好是填满的那一批，
+    // 不能留下被拒批次的任何前缀——否则调用方重试会重复入队。
+    let drained = queue
+        .dequeue_batch(DEFAULT_MAX_QUEUED_TASKS + 1)
+        .await
+        .expect("dequeue must succeed");
+    assert_eq!(drained.len(), DEFAULT_MAX_QUEUED_TASKS);
+    assert!(
+        drained.iter().all(|task| task.name.starts_with("cap-")),
+        "rejected batch must not leave partial entries in the queue"
+    );
+    assert!(
+        drained
+            .iter()
+            .all(|task| !task.name.starts_with("over-limit")),
+        "rejected single task must not be queued"
     );
 }
 
@@ -128,7 +146,10 @@ async fn external_scheduler_awaits_without_blocking_runtime() {
             Ok(())
         }
 
-        async fn enqueue_batch(&self, _tasks: Vec<TaskDefinition>) -> Result<()> {
+        async fn enqueue_batch(
+            &self,
+            _tasks: Vec<TaskDefinition>,
+        ) -> std::result::Result<(), EnqueueFailure> {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             Ok(())
         }
@@ -187,7 +208,10 @@ async fn injected_scheduler_signals_shared_notify_on_enqueue() {
         async fn enqueue(&self, _task: TaskDefinition) -> Result<()> {
             Ok(())
         }
-        async fn enqueue_batch(&self, _tasks: Vec<TaskDefinition>) -> Result<()> {
+        async fn enqueue_batch(
+            &self,
+            _tasks: Vec<TaskDefinition>,
+        ) -> std::result::Result<(), EnqueueFailure> {
             Ok(())
         }
         async fn try_dequeue(&self) -> Result<Option<TaskDefinition>> {
@@ -258,4 +282,139 @@ async fn remove_workflow_tasks_filters_only_target_workflow() {
 
     // 再撤一次：已无该工作流任务，返回 0 且不误删。
     assert_eq!(queue.remove_workflow_tasks(&wf_a).await, 0);
+}
+
+/// 未消费任务必须逐个结算为 Failed 终态。
+///
+/// 后台提交泵（单条 / 批量）在入队失败时只记日志会让提交方句柄永久 Pending；
+/// 结算出口由 `settle_unconsumed` 单点提供，本用例钉住它的可观测结果。
+#[test]
+fn settle_unconsumed_emits_failed_terminal_per_task() {
+    use crate::common::{ActantError, TaskCompletion, WorkflowId};
+    use crate::runtime::events::{TaskLifecycleEvent, TaskResultFeed};
+
+    let (feed, mut rx) = TaskResultFeed::new();
+    let mut with_workflow = make_task("wf-task", 0);
+    with_workflow.workflow_id = Some(WorkflowId::from("wf-1".to_string()));
+    let standalone = make_task("solo-task", 0);
+    let failure = EnqueueFailure::new(
+        ActantError::Worker("scheduler queue full (10000/10000)".into()),
+        vec![with_workflow, standalone],
+    );
+
+    assert_eq!(settle_unconsumed(failure, &feed), 2);
+
+    let mut names = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            TaskLifecycleEvent::Terminal(TaskCompletion::Failed {
+                workflow_id,
+                task_name,
+                error,
+                ..
+            }) => {
+                assert!(
+                    error.contains("scheduler queue full"),
+                    "结算错误必须携带入队失败原因，实际: {error}"
+                );
+                if task_name == "solo-task" {
+                    assert!(
+                        workflow_id.as_str().is_empty(),
+                        "无工作流任务应以空 workflow_id 承载"
+                    );
+                }
+                names.push(task_name);
+            }
+            other => panic!("未消费任务只能结算为 Failed 终态，实际: {other:?}"),
+        }
+    }
+    names.sort();
+    assert_eq!(names, vec!["solo-task".to_string(), "wf-task".to_string()]);
+}
+
+// ───────────────────────── 多池 lane ─────────────────────────
+
+use crate::runtime::pool::{PoolLayout, DEFAULT_POOL_NAME};
+use std::collections::BTreeMap;
+
+fn pooled_layout() -> std::sync::Arc<PoolLayout> {
+    std::sync::Arc::new(
+        PoolLayout::new(
+            DEFAULT_POOL_NAME,
+            BTreeMap::from([(DEFAULT_POOL_NAME.to_string(), 1), ("gpu".to_string(), 1)]),
+        )
+        .unwrap(),
+    )
+}
+
+fn task_with_claim(name: &str, pool: Option<&str>) -> TaskDefinition {
+    let mut task = make_task(name, 0);
+    if let Some(pool) = pool {
+        task.placement.claim.insert(pool.to_string(), 1);
+    }
+    task
+}
+
+#[tokio::test]
+async fn pooled_queue_isolates_lanes_by_pool_claim() {
+    let queue = TaskQueue::pooled(
+        pooled_layout(),
+        crate::common::scheduler_kind::FIFO,
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    )
+    .unwrap();
+    queue
+        .enqueue_batch(vec![
+            task_with_claim("plain", None),
+            task_with_claim("gpu-a", Some("gpu")),
+            task_with_claim("gpu-b", Some("gpu")),
+        ])
+        .await
+        .unwrap();
+
+    let gpu = queue.dequeue_batch_for_pool("gpu", 10).await.unwrap();
+    assert_eq!(
+        gpu.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        vec!["gpu-a", "gpu-b"],
+        "gpu lane 只能返回 gpu 任务"
+    );
+    let default = queue
+        .dequeue_batch_for_pool(DEFAULT_POOL_NAME, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        default.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        vec!["plain"],
+        "default lane 只能返回未声明池的任务"
+    );
+    assert!(
+        queue.dequeue_batch_for_pool("missing", 1).await.is_err(),
+        "未知 lane 必须报错，而不是返回空集合"
+    );
+}
+
+#[tokio::test]
+async fn pooled_queue_rejects_batch_claiming_multiple_pools() {
+    let queue = TaskQueue::pooled(
+        pooled_layout(),
+        crate::common::scheduler_kind::FIFO,
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    )
+    .unwrap();
+    let mut conflict = task_with_claim("conflict", Some(DEFAULT_POOL_NAME));
+    conflict.placement.claim.insert("gpu".to_string(), 1);
+    let ok = task_with_claim("ok", None);
+
+    let failure = queue.enqueue_batch(vec![ok, conflict]).await.unwrap_err();
+    assert_eq!(
+        failure.unconsumed.len(),
+        2,
+        "任一任务非法时整批未入队，unconsumed 必须覆盖全批"
+    );
+    // 整批未入队：各 lane 仍为空。
+    assert!(queue
+        .dequeue_batch_for_pool(DEFAULT_POOL_NAME, 10)
+        .await
+        .unwrap()
+        .is_empty());
 }

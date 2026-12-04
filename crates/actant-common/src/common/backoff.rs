@@ -1,7 +1,7 @@
 //! 指数退避策略的统一实现。
 //!
 //! 项目中多处需要"失败后重试 + 退避"语义：
-//! - 远端任务结果投递重试（`result_delivery`）
+//! - 远端任务结果投递重试（`delivery`）
 //! - Gossip 广播重试（`workflow/gossip.rs::broadcast_with_retry`）
 //!
 //! 本模块提供统一的 [`ExponentialBackoff`] 退避计算器，让框架内部的重试

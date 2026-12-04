@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from actant.exceptions import InvalidStateError
-from actant.tasks import AsyncResult, Task, task
+from actant.tasks import Future, Task, task
 
 
 class _CapturingCore:
@@ -18,9 +18,9 @@ class _CapturingCore:
 class _FakeRuntime:
     def __init__(self) -> None:
         self._rust_core = _CapturingCore()
-        self.registered: dict[str, AsyncResult] = {}
+        self.registered: dict[str, Future] = {}
 
-    def _register_task(self, task_id: str, handle: AsyncResult) -> None:
+    def _register_task(self, task_id: str, handle: Future) -> None:
         self.registered[task_id] = handle
 
     def _unregister_task(self, task_id: str) -> None:
@@ -81,7 +81,7 @@ def test_task_submit_requires_runtime() -> None:
         sample.submit()
 
 
-def test_task_submit_to_sets_remote_target(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_task_submit_sets_remote_target(monkeypatch: pytest.MonkeyPatch) -> None:
     import actant._internal.runtime
 
     fake_runtime = _FakeRuntime()
@@ -91,16 +91,16 @@ def test_task_submit_to_sets_remote_target(monkeypatch: pytest.MonkeyPatch) -> N
     def add(a: int, b: int) -> int:
         return a + b
 
-    handle = add.submit_to("worker-node", 1, 2, endpoint_addr="peer-id")
+    handle = add.submit(1, 2, target="worker-node", target_endpoint="peer-id")
     submitted = fake_runtime._rust_core.submitted
 
-    assert isinstance(handle, AsyncResult)
+    assert isinstance(handle, Future)
     assert submitted is not None
     assert submitted.target_node == "worker-node"
     assert submitted.target_endpoint_addr == "peer-id"
 
 
-def test_task_submit_to_inside_flow_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_task_submit_inside_flow_rejects_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """flow 节点没有 pin 字段：静默忽略 target 会给出错误的放置保证。"""
     import actant._internal.runtime
     from actant._internal import flow as flow_mod
@@ -112,17 +112,31 @@ def test_task_submit_to_inside_flow_is_rejected(monkeypatch: pytest.MonkeyPatch)
     def add(a: int, b: int) -> int:
         return a + b
 
-    with pytest.raises(InvalidStateError, match="submit_to"):
-        add.submit_to("worker-node", 1, 2)
+    with pytest.raises(InvalidStateError, match="submit\\(target"):
+        add.submit(1, 2, target="worker-node")
+
+
+def test_target_endpoint_requires_target() -> None:
+    @task
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    with pytest.raises(ValueError, match="target_endpoint requires target"):
+        add.submit(1, 2, target_endpoint="peer-id")
+
+    with pytest.raises(ValueError, match="target_endpoint requires target"):
+        add.map([1], target_endpoint="peer-id")
 
 
 def test_task_options_preserved() -> None:
-    @task(timeout_ms=1000, retries=2, retry_delay_ms=500, tags=["io"], priority=5)  # type: ignore[untyped-decorator]
+    @task(timeout_ms=1000, retries=2, retry_delay_ms=500, where={"io": ''}, priority=5)  # type: ignore[untyped-decorator]
     def sample() -> None:
         return None
 
     assert sample._timeout_ms == 1000
     assert sample._retries == 2
     assert sample._retry_delay_ms == 500
-    assert sample._tags == ["io"]
+    # 字典形态是等值语义：{"io": ""} 即标签为空或不存在（缺失读作 ""）。
+    assert sample._where_expr == ["=", ["label", "io"], ""]
+    assert sample._needs is None
     assert sample._priority == 5

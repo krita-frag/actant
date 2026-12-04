@@ -241,7 +241,7 @@ async fn async_store_scan_prefix_last_returns_last() {
 
 #[test]
 fn hlc_timestamp_zero_is_smallest() {
-    let zero = HlcTimestamp::zero();
+    let zero = HlcTimestamp::from_parts(0, 0);
     let other = HlcTimestamp::from_parts(1, 0);
     assert!(zero < other);
     assert_eq!(zero.wall_time(), 0);
@@ -385,6 +385,20 @@ fn store_rejects_oversized_key() {
 }
 
 #[test]
+fn store_opens_and_round_trips_with_no_meta_sync() {
+    let dir = tempdir().unwrap();
+    let config = StoreConfig {
+        data_dir: None,
+        map_size: 8 * 1024 * 1024,
+        max_dbs: 4,
+        sync_mode: crate::common::SyncMode::NoMetaSync,
+    };
+    let store = LmdbStore::open_with_config(dir.path(), &config).unwrap();
+    store.put("k", b"v").unwrap();
+    assert_eq!(store.get("k").unwrap(), Some(b"v".to_vec()));
+}
+
+#[test]
 fn store_map_full_reports_actionable_error() {
     let dir = tempdir().unwrap();
     let config = StoreConfig {
@@ -491,6 +505,33 @@ fn store_scan_prefix_page_walks_in_order() {
 }
 
 #[test]
+fn store_scan_prefix_keys_page_walks_in_order_without_values() {
+    let dir = tempdir().unwrap();
+    let store = LmdbStore::open(dir.path()).unwrap();
+    for i in 1..=3 {
+        store.put(&format!("r:{i}"), &vec![7u8; 1024]).unwrap();
+    }
+    store.put("s:1", b"other").unwrap();
+
+    assert_eq!(
+        store.scan_prefix_keys("r:").unwrap(),
+        vec!["r:1", "r:2", "r:3"]
+    );
+    assert_eq!(
+        store.scan_prefix_keys_page("r:", None, 2).unwrap(),
+        vec!["r:1", "r:2"]
+    );
+    assert_eq!(
+        store.scan_prefix_keys_page("r:", Some("r:2"), 2).unwrap(),
+        vec!["r:3"]
+    );
+    assert!(store
+        .scan_prefix_keys_page("r:", Some("r:3"), 2)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn store_scan_prefix_last_does_not_leak_adjacent_prefixes() {
     let dir = tempdir().unwrap();
     let store = LmdbStore::open(dir.path()).unwrap();
@@ -532,6 +573,9 @@ async fn async_store_scan_prefix_page_and_delete_range() {
 
     let page = store.scan_prefix_page("p:", None, 2).await.unwrap();
     assert_eq!(page.len(), 2);
+
+    let keys = store.scan_prefix_keys_page("p:", None, 2).await.unwrap();
+    assert_eq!(keys, vec!["p:1", "p:2"]);
 
     let removed = store.delete_range("p:", "p:2").await.unwrap();
     assert_eq!(removed, 2);

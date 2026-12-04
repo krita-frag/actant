@@ -19,10 +19,6 @@ pub enum ActantError {
     #[error("storage I/O error: {0}")]
     StorageIo(#[from] std::io::Error),
 
-    /// 包装 `heed::Error` 并保留错误链。
-    #[error("storage backend error: {0}")]
-    Heed(#[from] heed::Error),
-
     #[error("network error: {0}")]
     Network(String),
 

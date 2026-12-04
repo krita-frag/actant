@@ -7,10 +7,9 @@ name = "act-ext-testkit"
 version = "0.2.0"
 description = "Actant 分布式/P2P 测试台：隔离、混沌故障注入、弱网、追踪断言、NAT/对抗场景"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["actant-engine>=0.3.0"]
 
 [project.optional-dependencies]
-actant = ["actant-engine>=0.3.0"]
 dev = ["pytest>=8", "pytest-timeout>=2"]
 
 [project.entry-points.pytest11]

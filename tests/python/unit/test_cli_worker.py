@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from actant.cli import cmd_worker
+from actant.cli import _build_parser, cmd_worker
 
 
 def _worker_namespace(**overrides: Any) -> argparse.Namespace:
@@ -25,9 +25,13 @@ def _worker_namespace(**overrides: Any) -> argparse.Namespace:
         "listen_port": None,
         "payload_signing_key": None,
         "metrics_port": None,
-        "resume": False,
         "host_flows": False,
         "role": None,
+        "imports": [],
+        "service_host": None,
+        "service_port": 8000,
+        "service_auth_key_file": None,
+        "service_allow_insecure": False,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -68,15 +72,77 @@ def test_cmd_worker_starts_and_stops(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert len(created) == 1
     assert created[0][0] == "test-worker"
-    mock_rt.start.assert_called_once_with(auto_resume=False)
+    mock_rt.start.assert_called_once_with()
     # start() 内部已经调用 serve()；CLI 再调一次会 spawn 第二个执行循环。
     mock_rt.serve.assert_not_called()
     mock_rt.stop.assert_called_once()
 
 
+def test_cmd_worker_starts_embedded_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--service-host`` 应在 worker 内启动 act-service 并在关停时停止。"""
+    mock_rt = MagicMock()
+    mock_rt.node_id = "worker-service-node"
+    monkeypatch.setattr("actant.Runtime", lambda **_: mock_rt)
+
+    event = MagicMock()
+
+    def _wait() -> None:
+        event.is_set.return_value = True
+
+    event.wait.side_effect = _wait
+    monkeypatch.setattr("threading.Event", lambda: event)
+    monkeypatch.setattr("signal.signal", lambda _sig, _handler: None)
+    monkeypatch.delenv("ACT_SERVICE_AUTH_KEY", raising=False)
+    monkeypatch.delenv("ACT_SERVICE_AUTH_KEY_FILE", raising=False)
+
+    started: list[dict[str, Any]] = []
+    stopped: list[bool] = []
+
+    class _Server:
+        base_url = "http://127.0.0.1:9000"
+
+        def __init__(self, runtime: Any, **kwargs: Any) -> None:
+            started.append({"runtime": runtime, **kwargs})
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            stopped.append(True)
+
+    monkeypatch.setattr("actant.cli._service_server_cls", lambda: _Server)
+
+    assert cmd_worker(
+        _worker_namespace(service_host="127.0.0.1", service_port=9000)
+    ) == 0
+    assert len(started) == 1
+    assert started[0]["runtime"] is mock_rt
+    assert started[0]["host"] == "127.0.0.1"
+    assert started[0]["port"] == 9000
+    assert stopped == [True]
+    mock_rt.stop.assert_called_once()
+
+
+def test_worker_parser_accepts_service_flags() -> None:
+    args = _build_parser().parse_args(
+        [
+            "worker",
+            "--service-host",
+            "0.0.0.0",
+            "--service-port",
+            "9000",
+            "--import",
+            "my_flows",
+        ]
+    )
+    assert args.service_host == "0.0.0.0"
+    assert args.service_port == 9000
+    assert args.imports == ["my_flows"]
+
+
 def test_cmd_worker_rejects_host_flows_on_worker_role() -> None:
-    """``--role worker`` 与 ``--host-flows`` 互斥，直接返回错误。"""
-    assert cmd_worker(_worker_namespace(role="worker", host_flows=True)) == 1
+    """``--role worker`` 与 ``--host-flows`` 互斥，按参数错误退出。"""
+    assert cmd_worker(_worker_namespace(role="worker", host_flows=True)) == 2
 
 
 def test_cmd_worker_host_flows_starts_flow_host(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -104,21 +170,15 @@ def test_cmd_worker_host_flows_starts_flow_host(monkeypatch: pytest.MonkeyPatch)
 
     assert cmd_worker(_worker_namespace(host_flows=True)) == 0
 
-    mock_rt.start.assert_called_once_with(auto_resume=False)
+    mock_rt.start.assert_called_once_with()
     assert host_calls == [mock_rt]
     host_thread.join.assert_called_once()
 
 
-def test_cmd_worker_rejects_resume_with_host_flows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``--resume`` 与 ``--host-flows`` 互斥：不应启动 Runtime。"""
-    monkeypatch.setattr(
-        "actant.Runtime",
-        lambda **_: pytest.fail("互斥参数不应启动 Runtime"),
-    )
-
-    assert cmd_worker(_worker_namespace(resume=True, host_flows=True)) == 1
+def test_worker_parser_no_longer_accepts_resume_flag() -> None:
+    """启动恢复只有一个入口（--host-flows）；旧 --resume 不再注册。"""
+    with pytest.raises(SystemExit):
+        _build_parser().parse_args(["worker", "--resume"])
 
 
 def test_host_flows_continuous_survives_round_failure(monkeypatch: pytest.MonkeyPatch) -> None:

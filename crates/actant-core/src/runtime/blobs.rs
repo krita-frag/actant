@@ -124,26 +124,117 @@ impl BlobStore {
     }
 }
 
-/// 流式拉取句柄：逐 leaf 产出已通过 bao/blake3 校验的数据块。
+/// 分块数据源：任何传输都能提供的「逐块读」能力。
 ///
-/// [`Drop`] 与 [`close`](Self::close) 均显式关闭底层 QUIC 连接（取消语义见
-/// 模块文档）。传输中途数据损坏表现为 `Err` 块（hash mismatch），不会静默
-/// 产出未校验数据。
+/// 存在的理由与 [`crate::runtime::network::DirectResponseChannel::from_sink`]
+/// 同型：`BlobFetch` 若只能由 iroh 构造，`Transport::blob_fetch` 就成了
+/// 「能编译、不能实现」的假缝——crate 外的 fabric 永远返回不了拉取句柄，
+/// 大结果只能关闭 blob 腿走内联，受 4 MiB 解码上限约束。实现方只需按块
+/// 交付已校验数据；块大小、来源（QUIC / 内存 / 对象存储）都自定。
+///
+/// 契约：
+/// - 返回 `Ok(None)` 表示流已结束；结束后再次调用仍返回 `Ok(None)`。
+/// - 返回 `Err` 后必须置为结束态（后续调用返回 `Ok(None)`），避免调用方
+///   在错误上死循环。
+/// - 数据损坏必须表现为 `Err`，不得静默交付未校验块。
+#[async_trait::async_trait]
+pub trait BlobStream: Send + Sync + 'static {
+    /// 下一块数据；`Ok(None)` 表示结束。
+    ///
+    /// # Errors
+    ///
+    /// 传输失败、校验失败或停滞超时时返回错误。
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>>;
+
+    /// provider 宣告的内容总字节数；未知（或不适用的后端）返回 0。
+    fn total_size(&self) -> u64 {
+        0
+    }
+
+    /// 显式取消并释放底层资源（默认 no-op）。
+    fn close(&mut self) {}
+}
+
+/// 流式拉取句柄：逐块产出已校验数据。
+///
+/// [`Drop`] 与 [`close`](Self::close) 均显式取消底层拉取（取消语义见模块
+/// 文档）。传输中途数据损坏表现为 `Err` 块（hash mismatch），不会静默产出
+/// 未校验数据。
+///
+/// 构造：iroh 传输用 [`BlobFetch::start`]；其他 fabric 用
+/// [`BlobFetch::from_stream`] 交出自己的 [`BlobStream`]。
 ///
 /// ## 停滞防护
 ///
-/// [`next_chunk`](Self::next_chunk) 的单次等待受 `start` 的 `idle_timeout`
-/// 约束：provider 在 size 头之后停滞不发也不 FIN 时，调用方拿到
-/// `Err(Timeout)` 而不是依赖 QUIC idle timeout 兜底（时长不可配置且远大于
-/// 请求超时，恢复流程的取值路径会被拖住）。
-#[derive(Debug)]
+/// [`next_chunk`](Self::next_chunk) 的单次等待受实现自身的停滞上界约束
+/// （iroh 实现取 `start` 的 `idle_timeout`）：provider 在 size 头之后停滞
+/// 不发也不 FIN 时，调用方拿到 `Err(Timeout)` 而不是依赖 QUIC idle timeout
+/// 兜底（时长不可配置且远大于请求超时，恢复流程的取值路径会被拖住）。
 pub struct BlobFetch {
-    rx: mpsc::Receiver<Result<Bytes>>,
-    conn: Option<iroh::endpoint::Connection>,
-    idle_timeout: Duration,
+    inner: Option<Box<dyn BlobStream>>,
     /// provider 在 size 头里宣告的内容总字节数；供调用方预分配缓冲，
     /// 避免 `Vec` 逐块增长到峰值 2× blob 大小。未知时为 0。
     total_size: u64,
+}
+
+impl std::fmt::Debug for BlobFetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobFetch")
+            .field("total_size", &self.total_size)
+            .field("finished", &self.inner.is_none())
+            .finish()
+    }
+}
+
+/// iroh 的 blob 拉取流：把 fsm 驱动任务的通道包装成 [`BlobStream`]。
+struct IrohBlobStream {
+    rx: mpsc::Receiver<Result<Bytes>>,
+    conn: Option<iroh::endpoint::Connection>,
+    idle_timeout: Duration,
+    total_size: u64,
+    /// 已交付 `Err` 或 EOF：后续调用必须返回 `Ok(None)`。
+    finished: bool,
+}
+
+#[async_trait::async_trait]
+impl BlobStream for IrohBlobStream {
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>> {
+        if self.finished {
+            return Ok(None);
+        }
+        match tokio::time::timeout(self.idle_timeout, self.rx.recv()).await {
+            // 正常交付（数据块或错误块）。
+            Ok(Some(Ok(bytes))) => Ok(Some(bytes)),
+            Ok(Some(Err(e))) => {
+                self.finished = true;
+                self.close();
+                Err(e)
+            }
+            Ok(None) => {
+                self.finished = true;
+                Ok(None)
+            }
+            // provider 停滞：发不出 Err 块，就在等待边界显式失败并关连接。
+            Err(_elapsed) => {
+                self.finished = true;
+                self.close();
+                Err(ActantError::Timeout(format!(
+                    "blob fetch stalled: no chunk within {:?}",
+                    self.idle_timeout
+                )))
+            }
+        }
+    }
+
+    fn total_size(&self) -> u64 {
+        self.total_size
+    }
+
+    fn close(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            conn.close(VarInt::from_u32(0), b"actant blob fetch cancelled");
+        }
+    }
 }
 
 impl BlobFetch {
@@ -242,14 +333,27 @@ impl BlobFetch {
         };
 
         let (tx, rx) = mpsc::channel(FETCH_CHANNEL_CAPACITY);
-        // 连接克隆留在句柄中供 Drop/close 显式关闭；驱动任务仅持有 fsm 状态。
+        // 连接克隆留在流句柄中供 Drop/close 显式关闭；驱动任务仅持有 fsm 状态。
         tokio::spawn(drive_content(content, tx));
-        Ok(Self {
+        Ok(Self::from_stream(Box::new(IrohBlobStream {
             rx,
             conn: Some(conn),
             idle_timeout,
             total_size: _size,
-        })
+            finished: false,
+        })))
+    }
+
+    /// 用任意 [`BlobStream`] 构造拉取句柄。
+    ///
+    /// fabric 实现 `Transport::blob_fetch` 时用它返回自有数据源；`total_size`
+    /// 取自 `stream.total_size()`。
+    pub fn from_stream(stream: Box<dyn BlobStream>) -> Self {
+        let total_size = stream.total_size();
+        Self {
+            inner: Some(stream),
+            total_size,
+        }
     }
 
     /// provider 宣告的内容总字节数（未知为 0）。调用方可用它预分配缓冲。
@@ -259,34 +363,34 @@ impl BlobFetch {
 
     /// 接收下一个已校验数据块；流结束（传输完成或已出错）返回 `None`。
     ///
-    /// 单次等待受 `idle_timeout` 约束（见结构体文档「停滞防护」）：provider
+    /// 单次等待受实现自身的停滞上界约束（见结构体文档「停滞防护」）：provider
     /// 停滞时产出 `Err(Timeout)`，调用方应 close/drop 句柄结束拉取。
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes>> {
-        match tokio::time::timeout(self.idle_timeout, self.rx.recv()).await {
-            // 正常交付（数据块或错误块）。
-            Ok(item) => item,
-            // provider 停滞：发不出 Err 块，就在等待边界显式失败。
-            Err(_elapsed) => Some(Err(ActantError::Timeout(format!(
-                "blob fetch stalled: no chunk within {:?}",
-                self.idle_timeout
-            )))),
+        let stream = self.inner.as_mut()?;
+        match stream.next_chunk().await {
+            Ok(Some(bytes)) => Some(Ok(bytes)),
+            Ok(None) => {
+                self.inner = None;
+                None
+            }
+            Err(e) => {
+                self.inner = None;
+                Some(Err(e))
+            }
         }
     }
 
-    /// 显式取消拉取并立即关闭底层连接。
+    /// 显式取消拉取并立即释放底层资源。幂等。
     pub fn close(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            conn.close(VarInt::from_u32(0), b"actant blob fetch cancelled");
+        if let Some(mut stream) = self.inner.take() {
+            stream.close();
         }
     }
 }
 
 impl Drop for BlobFetch {
     fn drop(&mut self) {
-        // 取消语义：句柄 drop 时显式关闭连接，不依赖 QUIC idle timeout。
-        if let Some(conn) = self.conn.take() {
-            conn.close(VarInt::from_u32(0), b"actant blob fetch dropped");
-        }
+        self.close();
     }
 }
 
@@ -321,6 +425,81 @@ async fn drive_content(mut content: fsm::AtBlobContent, tx: mpsc::Sender<Result<
                 return;
             }
         }
+    }
+}
+
+/// 按 [`crate::common::BlobRef`] 取回值字节。
+///
+/// 解析顺序：先本地 blob store（内容寻址下本地命中即为真，零网络），未命中
+/// 再按 `r.node` 跨节点流式拉取。本地查询/读取失败只降级不中断——值可能在
+/// 远端——但故障经 warn 可见。
+///
+/// 该函数是「引用 → 字节」的**唯一**实现：Rust 嵌入方与 Python 绑定共用它，
+/// 避免两侧各自拼一遍「本地优先 + 远端兜底」而语义漂移。
+///
+/// # Errors
+///
+/// 远端不可达、hash 不存在、流式传输失败或校验失败时返回错误。
+pub async fn fetch_blob_bytes(
+    transport: &dyn crate::runtime::network::Transport,
+    r: &crate::common::BlobRef,
+) -> Result<Vec<u8>> {
+    if let Some(store) = transport.blobs() {
+        match store.has(&r.hash).await {
+            Ok(true) => match store.get_bytes(&r.hash).await {
+                Ok(data) => return Ok(data),
+                Err(e) => tracing::warn!(
+                    hash = %r.hash,
+                    error = %e,
+                    "local blob read failed; falling back to remote fetch"
+                ),
+            },
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                hash = %r.hash,
+                error = %e,
+                "local blob presence query failed; falling back to remote fetch"
+            ),
+        }
+    }
+    let mut fetch = transport.blob_fetch(&r.node, r.hash).await?;
+    // size 头已随握手返回：预分配避免逐块 extend 的峰值 2× 分配。宣告值来自
+    // 远端（开放模式下可伪造），按上限钳制——超大宣告不再触发 capacity
+    // overflow / 巨量预分配 abort 进程；真实超限数据仍可经 extend 增长，内容
+    // 校验在流式侧逐块进行。
+    const BLOB_PREALLOC_CAP: usize = 64 * 1024 * 1024;
+    let declared = usize::try_from(fetch.total_size()).unwrap_or(0);
+    let mut data = Vec::with_capacity(declared.min(BLOB_PREALLOC_CAP));
+    while let Some(chunk) = fetch.next_chunk().await {
+        match chunk {
+            Ok(bytes) => data.extend_from_slice(&bytes),
+            Err(e) => {
+                fetch.close();
+                return Err(e);
+            }
+        }
+    }
+    fetch.close();
+    Ok(data)
+}
+
+/// 把结果帧解析为内联字节。
+///
+/// 引用帧（`[0x02][BlobRef]`）按引用取回真实值；内联帧原样返回。Rust 嵌入方
+/// 读完 `tasks[*].result` 后应当经此函数取值——超过
+/// `RESULT_REF_THRESHOLD` 的结果在控制面上只传引用，直接当 pickle 解析必然
+/// 失败。
+///
+/// # Errors
+///
+/// 引用帧正文损坏，或取回失败时返回错误。
+pub async fn resolve_result_frame(
+    transport: &dyn crate::runtime::network::Transport,
+    frame: &[u8],
+) -> Result<Vec<u8>> {
+    match crate::common::decode_result_ref(frame)? {
+        Some(r) => fetch_blob_bytes(transport, &r).await,
+        None => Ok(frame.to_vec()),
     }
 }
 

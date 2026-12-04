@@ -1,4 +1,4 @@
-"""P2 拓扑角色集成测试。
+"""节点拓扑角色集成测试。
 
 覆盖：
 - 角色默认值 ``both``（P2P 行为不变）；
@@ -20,7 +20,6 @@ def _config(role: str) -> _ActantConfig:
         payload_signing_key="",
         network=_NetworkConfig(preset="none"),
         max_concurrent_tasks=2,
-        num_worker_processes=2,
         starvation_timeout_ms=50,
         role=role,
     )

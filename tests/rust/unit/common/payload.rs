@@ -468,3 +468,118 @@ fn wire_mac_len_is_32() {
     let m = wire_mac(KEY, b"data").unwrap();
     assert_eq!(m.len(), WIRE_MAC_LEN);
 }
+
+// ───────────────────────── 上游结果前缀（声明式图的数据依赖） ─────────────────────────
+
+/// 没有输入时字节完全不变：绝大多数任务（含全部 flow 路径）走这条分支，
+/// 多一个字节就会让既有签名的载荷全部失配。
+#[test]
+fn wrap_inputs_without_inputs_is_identity() {
+    let payload = vec![0x02, 1, 2, 3];
+    assert_eq!(wrap_inputs(payload.clone(), &[]).unwrap(), payload);
+}
+
+/// 前缀布局与 worker 侧 `_split_inputs` 是同一契约：`0x03` + count + (len, data)。
+#[test]
+fn wrap_inputs_encodes_count_and_lengths() {
+    let payload = vec![0x02, 0xAA];
+    let wrapped = wrap_inputs(payload.clone(), &[b"one".to_vec(), b"two!".to_vec()]).unwrap();
+    assert_eq!(wrapped[0], INPUTS_FRAME_VERSION);
+    assert_eq!(&wrapped[1..5], &2u32.to_le_bytes());
+    assert_eq!(&wrapped[5..9], &3u32.to_le_bytes());
+    assert_eq!(&wrapped[9..12], b"one");
+    assert_eq!(&wrapped[12..16], &4u32.to_le_bytes());
+    assert_eq!(&wrapped[16..20], b"two!");
+    assert_eq!(&wrapped[20..], payload.as_slice());
+}
+
+/// 超限在派发期报错：结果随载荷内联，超过解码上限就算能构造出来，远端也
+/// 会在解码处丢弃——那是一个只在多节点显现、且日志里没有载荷线索的故障。
+#[test]
+fn wrap_inputs_rejects_payload_over_decode_limit() {
+    let big = vec![0u8; crate::common::MAX_DECODE_SIZE];
+    let err = wrap_inputs(Vec::new(), &[big]).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("decode limit"), "{msg}");
+    assert!(msg.contains("Ref"), "错误要给出替代路径: {msg}");
+}
+
+// ───────────────────── 结果帧的引用标记（`[0x02][BlobRef]`）─────────────────────
+
+use crate::common::{decode_result_ref, encode_result_ref, RESULT_REF_TAG};
+
+#[test]
+fn result_ref_roundtrip_carries_tag_then_ref() {
+    let r = BlobRef {
+        hash: crate::common::model::BlobHash::from_bytes([9u8; 32]),
+        node: crate::common::model::NodeId::new("node-r".into()),
+    };
+    let frame = encode_result_ref(&r).unwrap();
+    assert_eq!(
+        frame[0], RESULT_REF_TAG,
+        "frame must start with the ref tag"
+    );
+    assert_eq!(decode_result_ref(&frame).unwrap(), Some(r));
+}
+
+/// 内联结果帧（成功 `0x01` / 失败 `0x00`）不得被误判为引用帧。
+#[test]
+fn inline_result_frames_are_not_refs() {
+    for tag in [0x01u8, 0x00, 0x04, 0xFF] {
+        let frame = vec![tag, 1, 2, 3];
+        assert_eq!(
+            decode_result_ref(&frame).unwrap(),
+            None,
+            "tag 0x{tag:02x} must not decode as a BlobRef"
+        );
+    }
+    // 空帧无法区分「内联」与「引用」，按协议错误显式失败。
+    assert!(decode_result_ref(&[]).is_err());
+}
+
+/// 引用帧正文被截断必须报错，不能退化成「内联帧」。
+#[test]
+fn truncated_result_ref_is_an_error() {
+    let r = BlobRef {
+        hash: crate::common::model::BlobHash::from_bytes([4u8; 32]),
+        node: crate::common::model::NodeId::new("node-t".into()),
+    };
+    let frame = encode_result_ref(&r).unwrap();
+    for len in 1..frame.len() {
+        assert!(
+            decode_result_ref(&frame[..len]).is_err(),
+            "truncated ref frame of {len} bytes must be rejected"
+        );
+    }
+}
+
+/// `verify_borrowed` 与 `verify` 的语义一致性：签名往返、未签名拒绝、
+/// 空密钥直通——dispatcher 派发热路径现在依赖借用形态。
+#[test]
+fn verify_borrowed_roundtrip_matches_owned_verify() {
+    let key = b"shared-key";
+    let payload = b"hello payload".to_vec();
+    let signed = sign(key, payload.clone());
+
+    let borrowed = verify_borrowed(key, &signed).expect("合法签名应通过借用校验");
+    assert_eq!(borrowed, payload.as_slice());
+
+    let owned = verify(key, signed.clone()).expect("合法签名应通过按值校验");
+    assert_eq!(borrowed, owned.as_slice());
+}
+
+#[test]
+fn verify_borrowed_rejects_unsigned_when_signing_enabled() {
+    let key = b"shared-key";
+    let err = verify_borrowed(key, b"unsigned bytes").expect_err("未签名载荷必须拒绝");
+    assert!(err.to_string().contains("MAC"), "{err}");
+}
+
+#[test]
+fn verify_borrowed_empty_key_passthrough_and_signed_reject() {
+    let signed = sign(b"some-key", b"body".to_vec());
+    let err = verify_borrowed(b"", &signed).expect_err("空密钥下带 MAC 头的载荷必须拒绝");
+    assert!(err.to_string().contains("signing disabled"), "{err}");
+    let passthrough = verify_borrowed(b"", b"plain").expect("空密钥下未签名载荷原样返回");
+    assert_eq!(passthrough, b"plain");
+}

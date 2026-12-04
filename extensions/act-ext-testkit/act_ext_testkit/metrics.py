@@ -84,6 +84,8 @@ class PerformanceSampler:
         if sys.platform != "darwin":
             rss *= 1024
         with self._lock:
+            # ru_maxrss 是进程生命周期的高水位峰值：`_rss_samples` 是单调
+            # 不降的峰值序列，不是逐次采样的时序 RSS（子进程样本才是）。
             self._rss_samples.append(rss)
             processes = dict(self._processes)
         for pid, label in processes.items():

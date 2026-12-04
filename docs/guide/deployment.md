@@ -2,7 +2,7 @@
 
 ## 节点身份
 
-节点身份 = iroh endpoint keypair，随 `data_dir/identity.key` 持久化（权限 0600）。endpoint id 跨重启稳定。
+节点身份 = iroh endpoint keypair，随 `data_dir/identity.key` 持久化（权限 0600）。endpoint id 跨重启稳定（自定义 fabric 不经 iroh，节点 id 由嵌入方指定，`identity.key` 不参与其成员信任）。
 
 不显式给 `data_dir` 时使用临时目录，节点身份不持久；生产部署应显式指定。
 
@@ -42,19 +42,25 @@
   `actant_workers_process_lost_total`、`actant_workers_replacement_failed_total`、
   `actant_route_policy_python_decisions_total`。
 - 健康检查：`Runtime.health()` 返回当前快照
-  `{started, ready, worker_state, draining, peer_count, store, store_error}`。
-  未启动时 `started=False`；`ready` 由 worker 为 `healthy`、未 draining、主 Store
-  可读共同决定，不依赖可丢的 lifecycle 事件。
+  `{node_id, started, ready, worker_state, draining, peer_count, store,
+  store_error, lifecycle_dropped}`。未启动时 `started=False`；`ready` 由
+  worker 为 `healthy`、未 draining、主 Store 可读共同决定，不依赖可丢的
+  lifecycle 事件；`lifecycle_dropped` 是事件批处理器超限丢弃的累计计数。
 - 建议告警：`actant.store.capacity_errors` / `actant.workers.replacement_failed`
   / `actant.actors.failed` / `actant.workflows.recovered_corrupt` 任意增长；
   `actant.workers.process_lost` 速率超过基线；
   `actant.route_policy.python_decisions{outcome="error"|"gil_unavailable"}` 任意
   增长；`actant.tap.lagged` 持续增长；`data_dir` 磁盘使用率超过 80%。
-- 保留策略：`max_history_events` 默认 `0` 表示不裁剪，长期运行建议设有限值；
-  `completed_retention_count` 按业务保留期设置，避免终态工作流无限累积。
-- 备份：`Runtime.backup_to(path)` 备份主 Store；`Runtime.backup_data_dir(dest)`
-  在线备份主 Store 与 orchestrator Store（两份 LMDB，带 compaction）。
+- 保留策略：`max_history_events` 默认 `10000`（`0` 显式表示不裁剪，journal 会
+  随工作流无限增长，仅限可重建数据的场景）；`completed_retention_count` 按业务
+  保留期设置，避免终态工作流无限累积。
+- 备份：`Runtime.backup_data_dir(dest)` 在线备份主 Store 与 orchestrator Store
+  （两份 LMDB，带 compaction）。
   `data_dir/blobs` 需停机后做文件系统快照，不能在线逐文件复制。
+- 校验 / 恢复：`actant backup verify <dir>` 用临时 Runtime 实际打开备份；
+  恢复前先停止节点，再执行
+  `actant backup restore <dir> --data-dir <data_dir> --yes`
+  （保留 `identity.key`，旧 store 目录改名为 `store.bak-<时间>`）。
 
 ## 发现 preset
 
@@ -66,7 +72,7 @@
 | `local` | 互联网节点通用模式（默认） | iroh N0 preset：DNS Pkarr 发现 + relay 兜底 |
 | `dns` | 有公网出站的内网 | 自定义 DNS 查询域；自定义域下不向 n0 Pkarr 发布，TXT 记录由运维侧维护 |
 
-`Runtime()` 的默认 preset 取决于 `data_dir`：**未显式传 `data_dir` 时为 `none`**，**显式给了 `data_dir` 时为 `local`**。
+`Runtime()` 的默认 preset 取决于 `data_dir` 的解析结果：**由 Runtime 自动生成临时 `data_dir` 时为 `none`**，**其余（显式参数或 `config.store.data_dir` 提供）为 `local`**。
 
 !!! note "内置 preset"
     内置 preset 只有 `none` / `local` / `dns`；需要自定义 relay 时使用 `relay_endpoints` 配置项。
@@ -213,7 +219,7 @@ endpoint id）；心跳里的 direct 地址跨子网不可达时仍需 relay。
 rt = Runtime(route_policy="label_affinity")
 ```
 
-**高级参数**通过 `config=_ActantConfig(...)` 传入，仅在明确需要调优时使用：`store`（`_StoreConfig`）、`prefetch_*`、`state_poll_interval_ms`、`pending_result_channel_capacity`、`completed_retention_count`、`max_history_events`、`num_worker_processes`、`node_quotas` 等。字段与默认值见 [配置项](../reference/configuration.md)。
+**高级参数**通过 `config=_ActantConfig(...)` 传入，仅在明确需要调优时使用：`store`（`_StoreConfig`）、`prefetch_*`、`state_poll_interval_ms`、`pending_result_channel_capacity`、`completed_retention_count`、`max_history_events`、`worker_pools`、`node_quotas` 等。字段与默认值见 [配置项](../reference/configuration.md)。
 
 ## 信任与生产模式
 
@@ -231,13 +237,16 @@ rt = Runtime(route_policy="label_affinity")
   全部邻居——恶意对端加入 swarm 后经诚实成员中继的伪造帧不会被白名单拦截。
   **gossip 面的真实防线是 wire MAC**（随 `payload_signing_key` 自动启用）；
   "白名单 + 空密钥"的组合对能连上集群的对端实际不设防，生产部署必须配置
-  签名密钥。元素必须是 iroh endpoint id（如 `rt.peer_id`），写成完整
-  `endpoint_addr` 会在启动期报 `Config` 错误。
-- `require_signed_records=True` 时拒绝缺签/坏签心跳，并要求 `node_id` 等于
-  endpoint id：`name` 留空即自动采用持久身份，友好展示名请用 `node_labels`。
-  `False`（默认）时**任何能注入 gossip 消息的对端可伪造心跳/claim**（劫持
-  路由容量视图、抢接管）——多节点部署应视为必开项。
-- 心跳时间戳按 `failure_timeout_ms` 双向校验：签名覆盖 `timestamp_ms`，接收方
+  签名密钥。元素是**节点身份字符串**（iroh 传输下即 endpoint id，`rt.peer_id`；
+  自定义 fabric 下为 fabric 的节点名）；空条目或含空白的条目会在启动期报
+  `Config` 错误。
+- `require_signed_records=True` 时拒绝缺 MAC/坏 MAC 的心跳与 claim：记录以
+  集群共享密钥（`payload_signing_key`）计算 BLAKE3 keyed MAC，与数据面同一
+  信任边界——持有密钥即成员。failover 层不要求 `node_id` 等于传输层身份；
+  iroh 生产部署中两者天然相等（`node_id` 取自持久身份），友好展示名请用
+  `node_labels`。`False`（默认）时**任何能注入 gossip 消息的对端可伪造
+  心跳/claim**（劫持路由容量视图、抢接管）——多节点部署应视为必开项。
+- 心跳时间戳按 `failure_timeout_ms` 双向校验：MAC 覆盖 `timestamp_ms`，接收方
   比较它与本地时钟，过旧与过新都拒绝。容差必须双向——只拒过去时间戳时，
   一条签了「远未来」时间戳的心跳可被反复重放且每次都被判新鲜（每次重放都
   刷新本地 `last_heartbeat_ms`），等于绕开整套重放防御。
@@ -255,8 +264,8 @@ uv run actant worker --log-level info
 # 自定义参数
 uv run actant worker --max-concurrent-tasks 8 --scheduler priority
 
-# 启动时恢复未完成工作流
-uv run actant worker --resume
+# 常驻重放未完成工作流（崩溃恢复）
+uv run actant worker --host-flows
 ```
 
 显式指定 `--data-dir` 后节点使用上文表格中 `local` 的默认 preset；内网部署请加
@@ -268,12 +277,63 @@ uv run actant worker --resume
 ```python
 cfg = _ActantConfig(
     payload_signing_key="secret",
+    role="worker",
     node_labels={"region": "cn", "gpu": "a100"},
     node_quotas={"gpu": 2},
 )
 ```
 
-任务通过 `tags` 与 `node_labels` 匹配后才允许放置；`quota` 由执行节点本地原子扣减，剩余容量随心跳广播。
+任务放置读取的节点侧数据都在这里声明：标签、命名配额与角色。字段与读法的
+对应关系、配额扣减与广播语义见 [任务 · 数据来源](tasks.md#placement-sources)。
+
+## 执行池与进程隔离
+
+一个节点可以有多个本地执行池：每个池独立的 worker 容量与启动规格，任务用
+`pool=` 选中。池名同时是节点配额键，声明池即同时声明了该池的放置容量。
+
+```python
+from actant import task
+from actant.ext import Pool, runtime_config
+
+cfg = (
+    runtime_config()
+    .pools(
+        Pool.default(workers=4),                       # 未声明 pool= 的任务
+        Pool.gpu(0, workers=1, env={"CUDA_VISIBLE_DEVICES": "0"}),
+    )
+    .build()
+)
+
+@task(pool="gpu0")
+def train(model): ...
+```
+
+池的 `launcher` 在「解释器 + 模块入口」前加一段受信任的启动前缀，用于
+namespace / 容器隔离：
+
+```python
+Pool.cpu("sandbox", workers=2, launcher=("/usr/bin/nsjail", "-Mo", "--"))
+```
+
+实际命令为 `<launcher...> <python> -m actant._internal.tasks.worker`，因此
+launcher 必须把 stdin/stdout/stderr 原样透传给 Python worker，并透传退出码与
+信号（取消/强杀依赖它）。容器示例：
+
+```python
+Pool.cpu("container", launcher=("docker", "run", "--rm", "-i", "my-actant-worker:latest"))
+```
+
+限制与注意：
+
+- 容器内必须有 Python 与已安装的 `actant`（镜像内置或挂载 venv）；`PYTHONPATH`
+  已由绑定层注入，但路径必须在容器内可见；
+- `docker run` 用 `-i`，不要加 `-t`，否则 stdout 会被伪终端改写；
+- 前缀只改变 exec 命令，**不是安全边界**：真正的隔离由 nsjail / 容器 /
+  systemd 单元提供；`payload_signing_key` 只保证载荷完整性，不隔离代码；
+- launcher 吞掉信号或自行退出会让取消与 crash failover 语义退化，部署前需验证
+  强杀路径。
+
+字段与默认值见[配置项](../reference/configuration.md)。
 
 ## 可观测性
 

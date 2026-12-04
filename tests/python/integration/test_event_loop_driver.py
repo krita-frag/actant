@@ -65,6 +65,17 @@ def test_event_loop_driver_runs_sync_flow_in_executor() -> None:
         assert rt.get_workflow_result(handle.workflow_id) == 42
 
 
+def test_flow_start_submits_detached_without_string_name() -> None:
+    """``flow.start(...)`` 与 ``start_flow(name, ...)`` 等价，但不依赖字符串名。"""
+    with Runtime(config=_config()) as rt, use_runtime(rt):
+        handle = _sync_flow.start(41)
+        assert handle.workflow_id.startswith("event-loop-driver-sync-flow-")
+        with EventLoopDriver() as driver:
+            host_flows(runtime=rt, once=True, driver=driver)
+            driver.join()
+        assert rt.get_workflow_result(handle.workflow_id) == 42
+
+
 def test_event_loop_driver_close_cleans_up_after_failure() -> None:
     """``close()`` 在 join 重抛失败后仍停止 loop。"""
     with Runtime(config=_config()) as rt, use_runtime(rt):

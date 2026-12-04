@@ -5,7 +5,7 @@
 //!
 //! - [`TaskResultFeed`]：任务生命周期事件的 **correctness 通道**——mpsc 无界
 //!   队列、单接收端（绑定层结果泵）、FIFO 保序（Started 与终态同通道，天然
-//!   有序）、永不丢弃。终态事件承载 `AsyncResult` 结算 / batch 归零 / flow
+//!   有序）、永不丢弃。终态事件承载 `Future` 结算 / submission 归零 / flow
 //!   推进 / orchestrator 回灌，丢失即句柄永久悬挂。无界是安全取舍：在途
 //!   事件数受任务并发上界约束；若绑定层泵所在进程停摆（如 GIL 被长期
 //!   占用），那是进程级故障，通道丢弃只会静默吞掉终态。
@@ -21,11 +21,11 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
 
-use crate::common::{ActorId, NodeId, TaskCompletion, TaskId, WorkflowId};
+use crate::common::{NodeId, TaskCompletion, TaskId, WorkflowId};
 
 /// 任务生命周期事件（correctness 通道载荷）。
 ///
-/// Started 与三种终态共用一条 FIFO 通道：接收端不会观察到终态先于 Started
+/// Started 与终态共用一条 FIFO 通道：接收端不会观察到终态先于 Started
 /// 的乱序（旧总线四通道并发投递无此保证）。
 #[derive(Debug, Clone)]
 pub enum TaskLifecycleEvent {
@@ -33,32 +33,23 @@ pub enum TaskLifecycleEvent {
     TaskStarted {
         workflow_id: WorkflowId,
         task_id: TaskId,
+        /// 任务展示名（派发时已知）。与终态事件携带同名字段：同一任务
+        /// started / terminal 两个事件的字段集合一致，消费方无需按事件
+        /// 类型区别处理。
+        task_name: String,
         /// 本次执行的派发代数，与随后的终态事件一致。
         attempt: u32,
     },
-    TaskCompleted(TaskCompletion),
-    TaskFailed(TaskCompletion),
-    TaskCancelled(TaskCompletion),
+    /// 任务终态；结局已由 `TaskCompletion` 的变体表达。
+    Terminal(TaskCompletion),
 }
 
 impl TaskLifecycleEvent {
-    /// 从终态 [`TaskCompletion`] 构造对应的生命周期事件。
-    ///
-    /// 本地结算（`completion.rs`）与远端结算（`network_router.rs`）共用：
-    /// match 与变体一一对应，两处各写一份会在新增终态变体时漂移。
-    pub fn terminal_from_completion(completion: TaskCompletion) -> Self {
-        match completion {
-            TaskCompletion::Failed { .. } => Self::TaskFailed(completion),
-            TaskCompletion::Cancelled { .. } => Self::TaskCancelled(completion),
-            TaskCompletion::Completed { .. } => Self::TaskCompleted(completion),
-        }
-    }
-
     /// 事件所属任务。
     pub fn task_id(&self) -> &TaskId {
         match self {
             Self::TaskStarted { task_id, .. } => task_id,
-            Self::TaskCompleted(c) | Self::TaskFailed(c) | Self::TaskCancelled(c) => c.task_id(),
+            Self::Terminal(completion) => completion.task_id(),
         }
     }
 }
@@ -106,26 +97,12 @@ pub enum TapEvent {
         level: Arc<str>,
         message: Arc<str>,
     },
-    /// 对端连接 / 断开（网络事件循环）。
-    PeerConnected(NodeId),
-    PeerDisconnected(NodeId),
-    /// Actor 生命周期中的不可恢复错误（panic / 状态机非法转换）。
-    ActorLifecycleError {
-        actor_id: ActorId,
-        error: Arc<str>,
-    },
     /// Worker 进入排空模式 — 不再接受新任务。
-    WorkerDraining {
-        node_id: NodeId,
-    },
+    WorkerDraining { node_id: NodeId },
     /// Worker 已完成排空 — 所有运行中任务结束。
-    WorkerDrained {
-        node_id: NodeId,
-    },
+    WorkerDrained { node_id: NodeId },
     /// Worker 已完全停止。
-    WorkerStopped {
-        node_id: NodeId,
-    },
+    WorkerStopped { node_id: NodeId },
 }
 
 /// broadcast 容量：只需覆盖消费者一个处理周期的突发（日志泵逐条回调
@@ -145,7 +122,8 @@ const LIFECYCLE_CAPACITY: usize = 16;
 /// stopped 有 Python 侧等待者，不可丢。
 ///
 /// `Clone` 廉价；无订阅者时 publish 为零开销 no-op（未注册任何观测回调
-/// 是合法常态）。默认构造即可用，ActorSystem 等低频持有者无需注入。
+/// 是合法常态）。构造入口是 [`EventTap::new`] / [`Default`]（等价，后者
+/// 为满足 `clippy::new_without_default` 而保留）。
 #[derive(Debug, Clone)]
 pub struct EventTap {
     tx: broadcast::Sender<TapEvent>,

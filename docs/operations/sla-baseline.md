@@ -122,14 +122,15 @@
   与任务是否 I/O 密集无关——I/O 等待期间整个 worker 进程闲置。后果：I/O 密集 fan-out 的
   墙钟时间 ≥ ⌈任务数 / 进程数⌉ × 单任务 I/O 时长（例：200 个 1s I/O 任务在 10 进程上
   ≥ 20s，无论 CPU 多空闲）。这是"硬超时精确杀单任务"身份的直接代价（杀进程即杀任务，
-  一进程多任务会把强杀扩大化）。缓解：加大 `num_worker_processes`、批量 gather 提交；
+  一进程多任务会把强杀扩大化）。缓解：加大执行池容量（`max_concurrent_tasks` 或
+  `Pool.default(workers=...)`）、批量 `map` 提交；
   Ref 值引用已生效（大结果自动降级为引用，`Ref` 参数由提交方代取后内联交付）。放宽此上限的"密集 worker 模式"仅在出现真实
   I/O 密集用户时再裁决。
 - **分区语义（诚实声明）**：网络分区下故障转移依赖租约 + gossip 最终一致；旧主与新主存在
   有限的双执行窗口（结果接受侧 attempt fencing 丢弃过期代际的结果，但副作用可能已发生）——
   与所有无中心系统一样，任务函数需要幂等。完整信任边界见[框架契约](../architecture/framework-contract.md)。
 - **在途直提任务按租约重投**：执行节点被强杀后，存活 origin 上的直提任务
-  （`submit_to`，非工作流节点）登记条目立即到期，Worker 递增 `attempt` 后重投到
+  （`submit(target=...)`，非工作流节点）登记条目立即到期，Worker 递增 `attempt` 后重投到
   存活节点；旧执行的迟到结果按 attempt fencing 丢弃。语义为 at-least-once
   （重投会重新执行任务体，副作用可能发生两次），重投预算复用
   `crash_failover_max_attempts`（场景配置值，契约以可执行断言为准），耗尽后以 `WorkerError` 终结。可执行记录：
@@ -143,14 +144,16 @@
   持续脏的工作流做全量 rkyv 重编码（结果字节已分槽共享，成本集中在
   exec/pending 表；DAG 快照同批写入以维持「快照 ⊇ 水位」恢复闭合不变量）。
   ≤1k 任务（<0.5MB、<3ms/tick）无感；≥10k 任务的长跑 workflow 每轮 10-30ms
-  且持分片读锁，累计 O(N²) CPU——出现该规模场景时再裁决分片快照/增量编码，
-  当前以文档明示。
-- **flow 提交的逐节点同步快照（规模化边界）**：`add_node` 每节点同步重编码
-  全量快照 + fsync，N 节点 flow 提交累计 O(N²) 字节与 ~3N 次 fsync
-  （1k 节点 ≈ 数秒，10k 节点不可用）。改为"仅 journal + 后台 flush"的方案
-  曾试验过，但快照缺失时的补建/水位重放存在未闭环缺陷（已完成节点在恢复时
-  重跑，RecoveryClosure 测试钉住该契约）——修复该缺陷前保留同步写入；
-  大 flow 场景待该缺陷闭环后再裁决。
+  且持目标工作流读锁（同分片其它工作流不被阻塞），累计 O(N²) CPU——出现该规模
+  场景时再裁决分片快照/增量编码，当前以文档明示。
+- **flow 提交的持久化成本（已消除逐节点全量快照）**：`add_node` 只追加
+  `NodeAdded`（一次事件 fsync）并把工作流标脏，N 节点 flow 的提交为 O(N) 次追加；
+  快照由后台 flush 合并写入。扇出提交（`map`）改走
+  `ADD_NODES`：同一批节点合并为一次 `append_events`（`Sync` 模式下该批一次
+  fsync），逐节点 `submit` 仍为每节点一次。崩溃点落在「事件已写、快照未写」
+  之间时，恢复从当前代起点重放重建节点集（
+  `recover_rebuilds_dag_from_journal_when_dag_snapshot_missing` 钉住）。残留边界
+  是后台 flush 本身仍全量重编码，规模影响见上一条。
 
 - **gossip 引导集随成员历史增长（规模化边界）**：`known_gossip_peers` / 各话题订阅
   只增不减——节点退出后其端点仍留在运行期新建话题的引导集里（iroh 的 `subscribe`

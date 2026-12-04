@@ -36,7 +36,7 @@ def test_flow_run_state_projection() -> None:
     assert all(state.type == "completed" for state in node_states.values())
 
 
-def test_async_result_run_state() -> None:
+def test_future_run_state() -> None:
     """执行中的句柄终态可投影为 RunState。"""
     with Runtime():
         handle = _double.submit(4)

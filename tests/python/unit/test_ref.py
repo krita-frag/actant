@@ -1,4 +1,4 @@
-"""值引用单元测试：ValueStore capability、Ref、AsyncResult 双态、await 桥。
+"""值引用单元测试：ValueStore capability、Ref、Future 双态、await 桥。
 
 不依赖子进程 / 跨节点网络；Rust blob 桥经本地 ``Runtime()``（test 配置，临时
 data_dir）真实往返。跨节点 blob 传输由 e2e 覆盖。
@@ -15,7 +15,6 @@ import cloudpickle
 import pytest
 
 from actant import Runtime, gather
-from actant._internal.tasks.async_result import AsyncResult, _collect_dep_ids
 from actant._internal.tasks.helpers import RESULT_FLAG_SUCCESS
 from actant._internal.tasks.ref import (
     Ref,
@@ -23,6 +22,7 @@ from actant._internal.tasks.ref import (
     _RefArg,
     _resolve_ref_arg,
 )
+from actant._internal.tasks.result import Future, _collect_dep_ids
 from actant.capabilities import (
     BUILTIN_CAPABILITIES,
     PYTHON_ONLY_CAPABILITIES,
@@ -161,12 +161,12 @@ def test_materialize_refs_fetches_in_parent() -> None:
     assert out["b"] == ("keep",)
 
 
-# ───────────────────────── AsyncResult 双态统一 ─────────────────────────
+# ───────────────────────── Future 双态统一 ─────────────────────────
 
 
 def test_small_result_inline_state() -> None:
     """小结果：对象缓存态，ref() 返回 None，result() 直接返回对象（含 bytes）。"""
-    h = AsyncResult("t1")
+    h = Future("t1")
     h._set_result(b"echo-bytes")  # bytes 返回值不被误当作序列化结果
     assert h.result(timeout=0) == b"echo-bytes"
     assert h.ref() is None
@@ -174,7 +174,7 @@ def test_small_result_inline_state() -> None:
 
 def test_large_result_ref_state() -> None:
     """大结果：Ref 态，ref() 可用、result() 透明反序列化、回灌引用字节。"""
-    h = AsyncResult("t1")
+    h = Future("t1")
     value = {"big": list(range(1000))}
     ref_bytes = RESULT_FLAG_SUCCESS + cloudpickle.dumps(value)
     h._set_result_ref(ref_bytes)
@@ -198,9 +198,9 @@ def test_large_result_ref_state() -> None:
 
 def test_collect_dep_ids_keeps_ref_for_large_result() -> None:
     """大结果 handle 作为依赖：保留 Ref 不取值，依赖 id 仍收集（等待完成）。"""
-    h = AsyncResult("up-1")
+    h = Future("up-1")
     h._set_result_ref(b"ref-1")
-    small = AsyncResult("up-2")
+    small = Future("up-2")
     small._set_result(42)
     ids: list[str] = []
     resolved = _collect_dep_ids({"big": h, "n": small}, set(), ids)
@@ -216,7 +216,7 @@ def test_collect_dep_ids_pending_large_result_keeps_ref(monkeypatch) -> None:
     那会把大值整体反序列化进提交方。此处令 ``Ref.result`` 抛错——解析路径
     一旦触碰对象级反序列化即失败。
     """
-    h = AsyncResult("up-pending")
+    h = Future("up-pending")
 
     def _boom(self: Ref, timeout: float | None = None) -> Any:
         raise AssertionError("Ref.result() must not be called during dep resolution")
@@ -236,7 +236,7 @@ def test_collect_dep_ids_pending_large_result_keeps_ref(monkeypatch) -> None:
 
 def test_collect_dep_ids_pending_failure_propagates() -> None:
     """pending 上游失败：等待后经 result() 抛出原异常（与既有小结果语义一致）。"""
-    h = AsyncResult("up-fail")
+    h = Future("up-fail")
 
     def _fail_later() -> None:
         h._set_error(ValueError("upstream boom"))
@@ -260,7 +260,7 @@ def _no_await_threads() -> None:
 
 def test_await_completed_handle() -> None:
     async def _main() -> None:
-        h = AsyncResult("t1")
+        h = Future("t1")
         h._set_result(42)
         assert await h == 42
 
@@ -272,8 +272,8 @@ def test_await_pending_handle_via_done_callback() -> None:
     """未完成 handle：完成回调直通 event loop，结果与异常均正确投递。"""
 
     async def _main() -> None:
-        h_ok = AsyncResult("ok")
-        h_err = AsyncResult("err")
+        h_ok = Future("ok")
+        h_err = Future("err")
 
         def _complete_later() -> None:
             h_ok._set_result("value")
@@ -294,7 +294,7 @@ def test_await_pending_handle_via_done_callback() -> None:
 
 def test_await_cancelled_handle() -> None:
     async def _main() -> None:
-        h = AsyncResult("t1")
+        h = Future("t1")
         h._set_cancelled()  # 终态取消（等价 _on_task_result 收到 CANCELLED）
         with pytest.raises(Exception):  # noqa: B017 —— TaskCancelledError 镜像
             await h
@@ -306,11 +306,11 @@ def test_gather_timeout_and_exceptions() -> None:
     """actant.gather：桥接 future 等待，超时抛 ActantTimeoutError；return_exceptions 语义不变。"""
 
     async def _main() -> None:
-        done_h = AsyncResult("done")
+        done_h = Future("done")
         done_h._set_result(1)
-        fail_h = AsyncResult("fail")
+        fail_h = Future("fail")
         fail_h._set_error(ValueError("bad"))
-        pending_h = AsyncResult("pending")
+        pending_h = Future("pending")
 
         # 全部完成 + return_exceptions=True：失败结果为异常对象。
         results = await gather(done_h, fail_h, timeout=1.0, return_exceptions=True)
@@ -331,7 +331,7 @@ def test_gather_none_result_value() -> None:
     """await / gather 对 None 结果（对象缓存态初值）同样正确投递。"""
 
     async def _main() -> None:
-        h = AsyncResult("t1")
+        h = Future("t1")
         h._set_result(None)
         assert await h is None
         results = await gather(h, timeout=1.0)

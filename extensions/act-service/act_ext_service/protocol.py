@@ -3,7 +3,8 @@
 这是 L2 服务层的传输形态，只做「协议 ↔ Runtime 调用」的映射，不引入新的
 执行语义。端点为：
 
-- ``POST /v1/workflows``：按 :class:`DefinitionRef` 提交 flow；
+- ``POST /v1/workflows``：按 :class:`DefinitionRef` 提交 flow；可选
+  ``idempotency_key``（同键重试返回首次的 ``workflow_id``，不重复执行）；
 - ``GET  /v1/workflows``：列出工作流；``expand=summary`` 时附带每个 id 的
   状态摘要（``get_workflow_state_summary``，不含任务结果），供面板类客户端
   免去逐 id 询问；
@@ -12,9 +13,18 @@
 - ``POST /v1/workflows/{id}/cancel``：取消工作流；
 - ``POST /v1/workflows/{id}/signal``：递交等待点信号；
 - ``GET  /v1/workflows/{id}/journal``：读取稳定 journal；``raw=1`` 读取底层
-  事件历史（``get_workflow_journal(raw=True)``：``sequence`` / PascalCase
+  事件历史（``get_workflow_history``：``sequence`` / PascalCase
   ``kind``，事实源审计出口）；
+- ``GET  /v1/workflows/{id}/pending``：尚未开始的节点与阻塞原因
+  （``Runtime.pending_nodes``：上游依赖 / 放置延后）；
 - ``GET  /v1/workflows/{id}/events``：SSE 订阅 journal 增量；
+- ``GET  /v1/nodes``：集群视图（本节点快照 + 在线 peer 列表）；
+- ``PATCH /v1/nodes/self``：更新本节点运行状态（draining），返回更新后快照；
+- ``GET  /v1/health``：本节点健康 / 就绪快照（``Runtime.health``）；
+- ``GET  /v1/deferred``：本节点放置 / 配额延后任务（``Runtime.deferred_tasks``）；
+- ``GET  /v1/why?task_id=<id>``：单任务最近一次延后原因（``Runtime.why_pending``）；
+- ``GET  /v1/bundle?workflows=<n>&events=<n>``：有界诊断包（health / store /
+  peers / deferred / metrics / 工作流摘要与 journal 尾部）；
 - ``GET  /v1/definitions``：列出宿主已登记定义的 :class:`DefinitionRef`
   （供提交方远端构造引用，无需本地导入 flow 代码）。
 
@@ -28,8 +38,10 @@ method/path?query/body-hash），时间窗 + nonce 防重放；未设置则无�
 表达的 Python 对象编码为 ``{"$pickle": "<base64>"}``。
 
 .. warning::
-   协议 v1 **没有鉴权**，且会 ``cloudpickle.loads`` 客户端提交的载荷（等价于
-    执行任意代码）。只允许在可信网络内暴露；鉴权、租户隔离与审计属于第 3 层。
+   协议 v1 **默认无鉴权**（设置 ``auth_key`` 后启用 HMAC 请求签名），且会
+   ``cloudpickle.loads`` 客户端提交的载荷（等价于执行任意代码）。默认配置
+   只允许在可信网络内暴露；启用签名后该攻击面收敛为持密钥者，租户隔离与
+   审计仍属于第 3 层。
 """
 
 from __future__ import annotations
@@ -44,8 +56,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -58,6 +72,7 @@ from act_ext_service.auth import (
     AuthSigner,
     AuthVerifier,
 )
+from act_ext_service.contracts import is_terminal
 from act_ext_service.definitions import (
     DefinitionError,
     DefinitionHashMismatchError,
@@ -66,6 +81,7 @@ from act_ext_service.definitions import (
     DefinitionResolver,
     DefinitionVersionMismatchError,
 )
+from actant.actant import metrics_text
 from actant.exceptions import (
     ActantTimeoutError,
     AlreadyExistsError,
@@ -87,9 +103,17 @@ _logger = logging.getLogger("act_ext_service")
 PROTOCOL_VERSION = "v1"
 
 _PREFIX = f"/{PROTOCOL_VERSION}"
-_TERMINAL_STATES = frozenset({"Completed", "Failed", "Cancelled"})
 _SSE_HEARTBEAT_S = 5.0
+
+#: 诊断包 schema 与有界默认值（与 CLI 的 `--limit` / `--events` 默认保持一致）。
+BUNDLE_SCHEMA_VERSION = 1
+BUNDLE_DEFAULT_WORKFLOWS = 20
+BUNDLE_MAX_WORKFLOWS = 200
+BUNDLE_DEFAULT_EVENTS = 50
+BUNDLE_MAX_EVENTS = 1000
 _MAX_BODY_BYTES = 64 * 1024 * 1024
+#: 幂等提交账本容量上限。键由客户端提供，必须有界；超限逐出最旧键。
+_MAX_IDEMPOTENCY_ENTRIES = 10_000
 
 
 def _is_loopback(host: str) -> bool:
@@ -109,6 +133,68 @@ _DEFINITION_ERRORS: dict[str, type[DefinitionError]] = {
 }
 
 
+def _local_tasks(runtime: Runtime) -> list[dict[str, Any]]:
+    """本节点在途任务快照（不含终态），附本节点记录的延后原因。
+
+    Peer 没有跨节点任务读面：远端只能从心跳看到 slot 占用，任务级明细仅
+    本节点可见。``reason`` / ``waited_ms`` 与 :meth:`Runtime.deferred_tasks`
+    同源；未延后的任务为 ``None``。
+    """
+    deferred = {
+        str(item.get("task_id")): item
+        for item in runtime.deferred_tasks()
+        if isinstance(item, dict)
+    }
+    tasks: list[dict[str, Any]] = []
+    for task_id in runtime.list_tasks():
+        handle = runtime.get_task(task_id)
+        if handle is None:
+            continue
+        state = handle.run_state()
+        wait = deferred.get(task_id)
+        tasks.append(
+            {
+                "task_id": task_id,
+                "workflow_id": handle.workflow_id,
+                "state": state.type,
+                "name": state.name,
+                "attempt": state.attempt,
+                "reason": wait.get("reason") if wait is not None else None,
+                "waited_ms": wait.get("waited_ms") if wait is not None else None,
+            }
+        )
+    return sorted(tasks, key=lambda item: item["task_id"])
+
+
+def _self_node_snapshot(runtime: Runtime) -> dict[str, Any]:
+    """本节点快照：身份 + 健康/容量视图 + 在途任务。
+
+    只组装公共 API 可读字段；``labels`` / ``quotas`` 当前没有运行时读面，
+    不在此处从配置私读，避免同一事实两个来源。
+    """
+    health = runtime.health()
+    return cast(
+        "dict[str, Any]",
+        _jsonable(
+            {
+                "node_id": runtime.node_id,
+                "peer_id": runtime.peer_id,
+                "name": runtime.name,
+                "role": runtime.role,
+                "worker_state": health.get("worker_state"),
+                "ready": bool(health.get("ready")),
+                "draining": bool(health.get("draining")),
+                "peer_count": health.get("peer_count", 0),
+                "max_concurrent_tasks": runtime.max_concurrent_tasks,
+                "listen_addresses": runtime.listen_addresses(),
+                "store": health.get("store"),
+                "store_error": health.get("store_error"),
+                "tasks": _local_tasks(runtime),
+            }
+        ),
+    )
+
+
 class _HTTPError(Exception):
     """协议层直接回写的 HTTP 错误。"""
 
@@ -125,6 +211,11 @@ class _ServiceContext:
     poll_interval_s: float
     stop_event: threading.Event
     auth: AuthVerifier | None
+    # 幂等提交账本：``idempotency_key -> workflow_id``。提交方请求超时后重试
+    # 时返回同一个工作流，而不是再开一个。容量有界，超过后逐出最旧键（逐出
+    # 后同键重试会重新提交，与「从未见过该键」等价）。
+    submit_ledger: OrderedDict[str, str] = field(default_factory=OrderedDict)
+    submit_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class _ServiceHTTPServer(ThreadingHTTPServer):
@@ -154,6 +245,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._dispatch("POST")
 
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
+
     def log_message(self, format: str, *args: Any) -> None:
         _logger.debug("service %s - %s", self.address_string(), format % args)
 
@@ -167,20 +261,32 @@ class _RequestHandler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             parts = [unquote(part) for part in parsed.path.strip("/").split("/") if part]
             query = parse_qs(parsed.query)
-            body = self._read_raw_body()
             auth = self._context().auth
+            if auth is not None and not auth.has_credentials(self.headers):
+                # 未携带凭据的请求不得触发请求体分配（Content-Length 可达
+                # 64 MiB）。关闭连接，避免未读 body 被当作下一个请求解析。
+                self.close_connection = True
+                raise _HTTPError(401, "auth_failed", "missing auth headers")
+            body = self._read_raw_body()
             if auth is not None:
                 try:
                     auth.verify(method, self.path, self.headers, body)
                 except AuthRejected as exc:
                     raise _HTTPError(exc.status, exc.kind, exc.message) from exc
             payload: dict[str, Any] = json.loads(body) if body else {}
+            if not isinstance(payload, dict):
+                # 合法 JSON 但不是 object（如 `[1,2]` / `5`）是客户端协议错误：
+                # 必须在路由前 400 拒绝，否则首个 `.get()` 抛 AttributeError
+                # 被兜底分类为 500 internal，污染服务端错误日志。
+                raise _HTTPError(400, "bad_request", "request body must be a JSON object")
             self._route(method, parts, query, payload)
         except _HTTPError as exc:
             self._safe_send_json(
                 exc.status, {"error": {"kind": exc.kind, "message": str(exc)}}
             )
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            # TimeoutError 来自 handler socket 超时（停滞客户端的写阻塞），
+            # 与断连同语义：关连接退出，不穿透到 socketserver 的裸 traceback。
             self.close_connection = True
         except Exception as exc:  # 边界处统一转为协议错误
             status, kind = _status_for(exc)
@@ -202,6 +308,43 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if parts[:2] == [PROTOCOL_VERSION, "definitions"]:
             if method == "GET":
                 self._handle_definitions()
+                return
+            raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
+
+        if parts[:2] == [PROTOCOL_VERSION, "nodes"]:
+            if len(parts) == 2:
+                if method == "GET":
+                    self._handle_nodes()
+                    return
+                raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
+            if len(parts) == 3 and parts[2] == "self":
+                if method == "PATCH":
+                    self._handle_update_self(payload)
+                    return
+                raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
+            raise _HTTPError(404, "not_found", f"unknown endpoint {self.path!r}")
+
+        if parts[:2] == [PROTOCOL_VERSION, "health"]:
+            if method == "GET":
+                self._handle_health()
+                return
+            raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
+
+        if parts[:2] == [PROTOCOL_VERSION, "deferred"]:
+            if method == "GET":
+                self._handle_deferred()
+                return
+            raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
+
+        if parts[:2] == [PROTOCOL_VERSION, "why"]:
+            if method == "GET":
+                self._handle_why(query)
+                return
+            raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
+
+        if parts[:2] == [PROTOCOL_VERSION, "bundle"]:
+            if method == "GET":
+                self._handle_bundle(query)
                 return
             raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
 
@@ -233,9 +376,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self._handle_signal(workflow_id, payload)
         elif action == "journal" and method == "GET":
             self._handle_journal(workflow_id, query)
+        elif action == "pending" and method == "GET":
+            self._handle_pending(workflow_id)
         elif action == "events" and method == "GET":
             self._handle_events(workflow_id, query)
-        elif action in {"result", "cancel", "signal", "journal", "events"}:
+        elif action in {"result", "cancel", "signal", "journal", "events", "pending"}:
             raise _HTTPError(405, "method_not_allowed", f"{method} not allowed")
         else:
             raise _HTTPError(404, "not_found", f"unknown workflow action {action!r}")
@@ -269,10 +414,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if not isinstance(raw_ref, dict):
             raise ValueError("field 'definition' must be an object")
         ref = DefinitionRef.from_dict(raw_ref)
-        payload = body.get("payload")
-        if not isinstance(payload, str):
+        raw_payload = body.get("payload")
+        if not isinstance(raw_payload, str):
             raise ValueError("field 'payload' must be a base64 string")
-        args, kwargs = _decode_invocation(payload)
+        args, kwargs = _decode_invocation(raw_payload)
         timeout_ms = body.get("timeout_ms")
         if timeout_ms is not None and (
             not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool)
@@ -281,18 +426,49 @@ class _RequestHandler(BaseHTTPRequestHandler):
         failure_strategy = body.get("failure_strategy")
         if failure_strategy is not None and not isinstance(failure_strategy, str):
             raise ValueError("field 'failure_strategy' must be a string")
+        idempotency_key = body.get("idempotency_key")
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str) or not idempotency_key
+        ):
+            raise ValueError("field 'idempotency_key' must be a non-empty string")
 
         context = self._context()
         context.resolver.resolve(ref)
-        handle = context.runtime.start_flow(
-            ref.name,
-            *args,
-            version=ref.version,
-            timeout_ms=timeout_ms,
-            failure_strategy=failure_strategy,
-            **kwargs,
-        )
-        self._send_json(200, {"workflow_id": handle.workflow_id})
+
+        def start() -> str:
+            handle = context.runtime.start_flow(
+                ref.name,
+                *args,
+                version=ref.version,
+                timeout_ms=timeout_ms,
+                failure_strategy=failure_strategy,
+                provider=context.resolver.provider,
+                **kwargs,
+            )
+            return handle.workflow_id
+
+        if idempotency_key is None:
+            self._send_json(200, {"workflow_id": start()})
+            return
+
+        # 幂等提交：同键并发/重试只创建一次。持锁覆盖「查询 + 创建 + 记账」，
+        # 否则两个并发重试仍会各建一个工作流。创建失败不记账，重试可再试。
+        # 响应在锁外发送：慢客户端写 socket 不应阻塞其它键的提交。
+        replayed = False
+        with context.submit_lock:
+            existing = context.submit_ledger.get(idempotency_key)
+            if existing is not None:
+                workflow_id = existing
+                replayed = True
+            else:
+                workflow_id = start()
+                while len(context.submit_ledger) >= _MAX_IDEMPOTENCY_ENTRIES:
+                    context.submit_ledger.popitem(last=False)
+                context.submit_ledger[idempotency_key] = workflow_id
+        reply: dict[str, Any] = {"workflow_id": workflow_id}
+        if replayed:
+            reply["idempotent_replay"] = True
+        self._send_json(200, reply)
 
     def _handle_state(self, workflow_id: str) -> None:
         state = self._context().runtime.get_workflow_state(workflow_id)
@@ -301,6 +477,116 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def _handle_result(self, workflow_id: str) -> None:
         result = self._context().runtime.get_workflow_result(workflow_id)
         self._send_json(200, {"result": _jsonable(result)})
+
+    def _handle_nodes(self) -> None:
+        runtime = self._context().runtime
+        self._send_json(
+            200,
+            {
+                "self": _self_node_snapshot(runtime),
+                "peers": _jsonable(runtime.peers()),
+            },
+        )
+
+    def _handle_health(self) -> None:
+        self._send_json(
+            200, {"health": _jsonable(self._context().runtime.health())}
+        )
+
+    def _handle_deferred(self) -> None:
+        self._send_json(
+            200,
+            {"deferred": _jsonable(self._context().runtime.deferred_tasks())},
+        )
+
+    def _handle_why(self, query: dict[str, list[str]]) -> None:
+        task_id = _query_value(query, "task_id")
+        if not task_id:
+            raise ValueError("query parameter 'task_id' is required")
+        reason = self._context().runtime.why_pending(task_id)
+        self._send_json(200, {"task_id": task_id, "reason": reason})
+
+    def _handle_bundle(self, query: dict[str, list[str]]) -> None:
+        """生成有界诊断包；只读快照，不触发重放或任务执行。"""
+        workflows_limit = _query_int(
+            query, "workflows", default=BUNDLE_DEFAULT_WORKFLOWS,
+            minimum=1, maximum=BUNDLE_MAX_WORKFLOWS,
+        )
+        events_limit = _query_int(
+            query, "events", default=BUNDLE_DEFAULT_EVENTS,
+            minimum=0, maximum=BUNDLE_MAX_EVENTS,
+        )
+        runtime = self._context().runtime
+        workflow_ids = runtime.list_workflows(include_archived=True)
+        selected = workflow_ids[:workflows_limit]
+        workflows: list[dict[str, Any]] = []
+        for workflow_id in selected:
+            try:
+                # 只读「尾部 + 1」判定截断标志：整包对最多 workflows_limit 个
+                # 工作流各读一次，全量读会让诊断请求自身制造内存/时延尖峰。
+                if events_limit:
+                    events = runtime.get_workflow_journal(
+                        workflow_id, limit=events_limit + 1
+                    )
+                    truncated = len(events) > events_limit
+                    tail = events[-events_limit:]
+                else:
+                    events = runtime.get_workflow_journal(workflow_id, limit=1)
+                    truncated = len(events) > 0
+                    tail = []
+                workflows.append(
+                    {
+                        "workflow_id": workflow_id,
+                        "summary": _jsonable(
+                            runtime.get_workflow_state_summary(workflow_id)
+                        ),
+                        "journal_tail": [_jsonable(event) for event in tail],
+                        "journal_truncated": truncated,
+                    }
+                )
+            except Exception as exc:  # 单个工作流不可读不应让整包失败
+                workflows.append(
+                    {"workflow_id": workflow_id, "error": str(exc)}
+                )
+        stats = runtime.storage_stats()
+        bundle = {
+            "schema_version": BUNDLE_SCHEMA_VERSION,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "manifest": {
+                "node_id": runtime.node_id,
+                "workflow_count": len(workflow_ids),
+                "workflows_included": len(workflows),
+                "event_limit_per_workflow": events_limit,
+                "truncated": len(workflow_ids) > len(selected),
+                "limitations": [
+                    "process stderr logs are not captured",
+                    "content-addressed blobs are not included",
+                ],
+            },
+            "health": _jsonable(runtime.health()),
+            "store": {
+                "map_size": stats.map_size,
+                "used_bytes": stats.used_bytes,
+                "file_bytes": stats.file_bytes,
+                "entries": stats.entries,
+                "readers": stats.readers,
+                "max_readers": stats.max_readers,
+                "utilization_ratio": stats.utilization_ratio,
+            },
+            "peers": _jsonable(runtime.peers()),
+            "deferred": _jsonable(runtime.deferred_tasks()),
+            "metrics": metrics_text(),
+            "workflows": workflows,
+        }
+        self._send_json(200, {"bundle": _redact_secrets(bundle)})
+
+    def _handle_update_self(self, payload: dict[str, Any]) -> None:
+        draining = payload.get("draining")
+        if not isinstance(draining, bool):
+            raise ValueError("field 'draining' must be a boolean")
+        runtime = self._context().runtime
+        runtime.update_node_state(draining=draining)
+        self._send_json(200, {"node": _self_node_snapshot(runtime)})
 
     def _handle_cancel(self, workflow_id: str) -> None:
         self._context().runtime.cancel_workflow(workflow_id)
@@ -326,13 +612,46 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
     def _handle_journal(self, workflow_id: str, query: dict[str, list[str]]) -> None:
         raw = _query_flag(query, "raw")
+        after = _after_cursor(query)
+        limit = _query_limit(query)
         runtime = self._context().runtime
+        # 与 pending / events 同口径：先确认工作流存在。journal 对不存在的工作流
+        # 返回空页会让客户端无法区分「新工作流还没有事件」和「根本不存在」。
+        if runtime.get_workflow_state_summary(workflow_id) is None:
+            raise _HTTPError(404, "not_found", f"workflow {workflow_id!r} not found")
         if raw:
-            events = runtime.get_workflow_journal(workflow_id, raw=True)
-            self._send_json(200, {"events": [_jsonable(e) for e in events], "raw": True})
+            events = runtime.get_workflow_history(workflow_id, after=after)
+            self._send_json(
+                200,
+                {
+                    "events": [_jsonable(e) for e in events],
+                    "raw": True,
+                    "next_cursor": _cursor_string(events[-1], "sequence")
+                    if events
+                    else _format_cursor(after),
+                },
+            )
         else:
-            events = runtime.get_workflow_journal(workflow_id)
-            self._send_json(200, {"events": [_jsonable(event) for event in events]})
+            # limit 只取最近 n 条（列表/诊断面的读放大防护）；游标分页与
+            # limit 互斥使用——带游标的增量消费不截尾。
+            events = runtime.get_workflow_journal(
+                workflow_id, after=after, limit=None if after else limit
+            )
+            self._send_json(
+                200,
+                {
+                    "events": [_jsonable(event) for event in events],
+                    "next_cursor": _cursor_string(events[-1], "seq")
+                    if events
+                    else _format_cursor(after),
+                },
+            )
+
+    def _handle_pending(self, workflow_id: str) -> None:
+        rows = self._context().runtime.pending_nodes(workflow_id)
+        if rows is None:
+            raise _HTTPError(404, "not_found", f"workflow {workflow_id!r} not found")
+        self._send_json(200, {"pending": _jsonable(rows)})
 
     def _handle_events(
         self, workflow_id: str, query: dict[str, list[str]]
@@ -351,22 +670,30 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
         last_seq = after_seq
+        # 精确游标：seq 单独不够（同一 wall_time 下 logical 区分先后）。首轮
+        # 无游标时全量读一次并按 after_seq 过滤；之后只取增量。
+        cursor: tuple[int, int, int] | None = None
         last_write = time.monotonic()
         try:
             while not context.stop_event.is_set():
-                events = context.runtime.get_workflow_journal(workflow_id)
-                last_seq, emitted = self._emit_events(events, last_seq)
+                events = context.runtime.get_workflow_journal(
+                    workflow_id, after=cursor
+                )
+                last_seq, emitted, cursor = self._emit_events(events, last_seq, cursor)
                 if emitted:
                     last_write = time.monotonic()
 
                 # 终态判定用 summary（避免每 200ms 克隆全部任务结果的全量
-                # 快照——Runtime 文档明示的反模式）；终态确认后的一次全量
-                # journal 读取承载收尾事件。
+                # 快照——Runtime 文档明示的反模式）；终态确认后按游标再读一次，
+                # 承载与终态同批写入的收尾事件。
                 state = context.runtime.get_workflow_state_summary(workflow_id)
-                if state is None or state.get("state") in _TERMINAL_STATES:
-                    # 终态可能和最后一条 journal 事件同一批写入，再读一次确认。
-                    last_seq, emitted = self._emit_events(
-                        context.runtime.get_workflow_journal(workflow_id), last_seq
+                if state is None or is_terminal(state.get("state")):
+                    last_seq, emitted, cursor = self._emit_events(
+                        context.runtime.get_workflow_journal(
+                            workflow_id, after=cursor
+                        ),
+                        last_seq,
+                        cursor,
                     )
                     if emitted:
                         last_write = time.monotonic()
@@ -382,24 +709,33 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     last_write = time.monotonic()
                 time.sleep(context.poll_interval_s)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             _logger.debug("service: client disconnected from events for %s", workflow_id)
 
     def _emit_events(
-        self, events: list[dict[str, Any]], last_seq: int
-    ) -> tuple[int, bool]:
+        self,
+        events: list[dict[str, Any]],
+        last_seq: int,
+        cursor: tuple[int, int, int] | None,
+    ) -> tuple[int, bool, tuple[int, int, int] | None]:
         emitted = False
         for event in events:
             seq = _event_seq(event)
             if seq <= last_seq:
                 continue
             last_seq = seq
+            cursor = _journal_cursor(event, cursor)
             data = json.dumps(_jsonable(event), ensure_ascii=False, separators=(",", ":"))
             self.wfile.write(f"id: {seq}\ndata: {data}\n\n".encode())
             emitted = True
         if emitted:
             self.wfile.flush()
-        return last_seq, emitted
+        # 游标跟随本批扫描到的最后一条事件推进——与是否实际下发无关。被
+        # `last_seq` 跳过的重连重复项也必须推过游标：否则 head 处重连的订阅者
+        # 每个轮询周期都从头全量重读 journal（读放大 O(journal)×轮询频率）。
+        if events:
+            cursor = _journal_cursor(events[-1], cursor)
+        return last_seq, emitted, cursor
 
     # ------------------------------------------------------------------
     # 请求/响应辅助
@@ -441,12 +777,14 @@ class _RequestHandler(BaseHTTPRequestHandler):
             return
         try:
             self._send_json(status, body)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
 
 
 class ServiceServer:
     """在已启动的 Runtime 上暴露服务协议 v1。"""
+
+    name = "act-service"
 
     def __init__(
         self,
@@ -466,7 +804,9 @@ class ServiceServer:
             host: 监听地址。默认仅本机；非 loopback 地址需要
                 ``allow_insecure=True`` 显式确认。
             port: 监听端口；``0`` 表示由内核分配。
-            resolver: 定义解析器；默认使用进程级 ``FLOW_REGISTRY``。
+            resolver: 定义解析器；默认使用目标 Runtime 的 ``definition_provider``
+                （默认进程级 ``FLOW_REGISTRY``），使 service 校验与 host 重放
+                共用同一作用域。
             poll_interval_ms: SSE 轮询和事件检查间隔。
             allow_insecure: 允许监听非 loopback 地址。协议会
                 ``cloudpickle.loads`` 客户端载荷，只应在可信网络内开启。
@@ -496,7 +836,11 @@ class ServiceServer:
             )
         self._context = _ServiceContext(
             runtime=runtime,
-            resolver=DefinitionResolver() if resolver is None else resolver,
+            resolver=(
+                DefinitionResolver(runtime.definition_provider)
+                if resolver is None
+                else resolver
+            ),
             poll_interval_s=poll_interval_ms / 1000.0,
             stop_event=threading.Event(),
             auth=(AuthVerifier(auth_key, window_s=auth_window_s) if auth_key else None),
@@ -515,6 +859,25 @@ class ServiceServer:
         """客户端可用的基础 URL。"""
         host, port = self.address
         return f"http://{host}:{port}"
+
+    @property
+    def running(self) -> bool:
+        """服务线程是否已启动。"""
+        return self._thread is not None
+
+    def install(self, runtime: Any) -> None:
+        """作为 ``Runtime.install`` 扩展启动服务。
+
+        Raises:
+            ValueError: 传入的 Runtime 不是构造时的目标。
+        """
+        if runtime is not self._context.runtime:
+            raise ValueError("ServiceServer.install: runtime mismatch")
+        self.start()
+
+    def close(self) -> None:
+        """``Runtime.stop()`` 时的扩展收尾：等价于 :meth:`stop`。"""
+        self.stop()
 
     def start(self) -> None:
         """在后台线程开始服务。
@@ -572,9 +935,14 @@ class ServiceClient:
         *args: Any,
         timeout_ms: int | None = None,
         failure_strategy: str | None = None,
+        idempotency_key: str | None = None,
         **kwargs: Any,
     ) -> str:
-        """提交一次 flow 调用，返回 ``workflow_id``。"""
+        """提交一次 flow 调用，返回 ``workflow_id``。
+
+        ``idempotency_key`` 非空时，服务端对同键提交只创建一次工作流：请求超时
+        后的重试返回首次的 ``workflow_id``，不会重复执行。
+        """
         body: dict[str, Any] = {
             "definition": definition.to_dict(),
             "payload": _encode_invocation(args, kwargs),
@@ -583,6 +951,8 @@ class ServiceClient:
             body["timeout_ms"] = timeout_ms
         if failure_strategy is not None:
             body["failure_strategy"] = failure_strategy
+        if idempotency_key is not None:
+            body["idempotency_key"] = idempotency_key
         response = self._request("POST", f"{_PREFIX}/workflows", body)
         workflow_id = response.get("workflow_id")
         if not isinstance(workflow_id, str) or not workflow_id:
@@ -609,6 +979,66 @@ class ServiceClient:
         if not isinstance(raw_definitions, list):
             raise InternalError("service response has invalid 'definitions'")
         return [DefinitionRef.from_dict(item) for item in raw_definitions]
+
+    def resubmit(self, workflow_id: str) -> str:
+        """按原 invocation 克隆并重跑工作流，返回新 ``workflow_id``。"""
+        return self.resubmit_with_definition(workflow_id)[0]
+
+    def resubmit_with_definition(
+        self, workflow_id: str
+    ) -> tuple[str, DefinitionRef]:
+        """按原 invocation 重跑，返回 ``(新 workflow_id, 解析后的定义引用)``。
+
+        入参来自 journal 首条 ``submitted`` 事件的 ``invocation.args``；定义
+        按宿主当前登记的同名同版本引用解析。无 invocation 抛
+        ``NotFoundError``，定义缺失抛 ``DefinitionNotFoundError``，参数不可
+        还原抛 ``SerializationError``。
+        """
+        invocation: Mapping[str, Any] | None = None
+        for event in self.journal(workflow_id):
+            if event.get("kind") == "submitted" and isinstance(
+                event.get("invocation"), Mapping
+            ):
+                candidate = event["invocation"]
+                if isinstance(candidate.get("name"), str) and isinstance(
+                    candidate.get("version"), int
+                ):
+                    invocation = candidate
+                break
+        if invocation is None:
+            raise NotFoundError(f"workflow {workflow_id!r} has no invocation record")
+        try:
+            loaded = cloudpickle.loads(invocation.get("args"))
+        except Exception as e:  # 反序列化边界：入参字节不可还原
+            raise SerializationError(
+                f"failed to decode invocation args: {e}"
+            ) from e
+        if not (
+            isinstance(loaded, tuple)
+            and len(loaded) == 2
+            and isinstance(loaded[0], tuple)
+            and isinstance(loaded[1], dict)
+        ):
+            raise SerializationError(
+                "invocation args payload has unexpected shape"
+            )
+        positional, keywords = loaded
+        ref = next(
+            (
+                item
+                for item in self.definitions()
+                if item.name == invocation["name"]
+                and item.version == invocation["version"]
+            ),
+            None,
+        )
+        if ref is None:
+            raise DefinitionNotFoundError(
+                f"host has not registered {invocation['name']!r}"
+                f"@{invocation['version']}"
+            )
+        return self.submit(ref, *positional, **keywords), ref
+
 
     def list_workflows_summaries(
         self, *, include_archived: bool = False
@@ -650,6 +1080,74 @@ class ServiceClient:
         )
         return _from_jsonable(response.get("result"))
 
+    def nodes(self) -> dict[str, Any]:
+        """读取集群视图：``{"self": {...}, "peers": [...]}``。
+
+        本节点快照含身份、worker 状态、draining、容量、监听地址与本节点在途
+        任务；``peers`` 为心跳新鲜的在线成员（不含本节点，无任务级明细）。
+        """
+        response = self._request("GET", f"{_PREFIX}/nodes")
+        self_node = _from_jsonable(response.get("self"))
+        peers = _from_jsonable(response.get("peers"))
+        if not isinstance(self_node, dict) or not isinstance(peers, list):
+            raise InternalError("service response has invalid 'self'/'peers'")
+        return {"self": self_node, "peers": peers}
+
+    def health(self) -> dict[str, Any]:
+        """读取本节点健康 / 就绪快照（``Runtime.health``）。"""
+        response = self._request("GET", f"{_PREFIX}/health")
+        health = _from_jsonable(response.get("health"))
+        if not isinstance(health, dict):
+            raise InternalError("service response has invalid 'health'")
+        return cast("dict[str, Any]", health)
+
+    def deferred(self) -> list[dict[str, Any]]:
+        """读取本节点放置 / 配额延后的任务快照。"""
+        response = self._request("GET", f"{_PREFIX}/deferred")
+        rows = _from_jsonable(response.get("deferred"))
+        if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+            raise InternalError("service response has invalid 'deferred'")
+        return cast("list[dict[str, Any]]", rows)
+
+    def why(self, task_id: str) -> str | None:
+        """读取单任务最近一次延后原因；无记录时返回 ``None``。"""
+        if not task_id:
+            raise ValueError("task_id must not be empty")
+        response = self._request(
+            "GET", f"{_PREFIX}/why?task_id={quote(task_id, safe='')}"
+        )
+        reason = response.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise InternalError("service response has invalid 'reason'")
+        return reason
+
+    def bundle(
+        self,
+        *,
+        workflows: int = BUNDLE_DEFAULT_WORKFLOWS,
+        events: int = BUNDLE_DEFAULT_EVENTS,
+    ) -> dict[str, Any]:
+        """获取有界诊断包（health / store / peers / deferred / metrics / workflows）。"""
+        if workflows <= 0 or events < 0:
+            raise ValueError("workflows must be > 0 and events must be >= 0")
+        response = self._request(
+            "GET", f"{_PREFIX}/bundle?workflows={workflows}&events={events}"
+        )
+        bundle = _from_jsonable(response.get("bundle"))
+        if not isinstance(bundle, dict):
+            raise InternalError("service response has invalid 'bundle'")
+        return cast("dict[str, Any]", bundle)
+
+    def set_draining(self, draining: bool) -> dict[str, Any]:
+        """排空（``True``）或恢复（``False``）本节点，返回更新后的本节点快照。"""
+        response = self._request(
+            "PATCH", f"{_PREFIX}/nodes/self", {"draining": draining}
+        )
+        node = _from_jsonable(response.get("node"))
+        if not isinstance(node, dict):
+            raise InternalError("service response has invalid 'node'")
+        return cast("dict[str, Any]", node)
+
     def cancel(self, workflow_id: str) -> None:
         """取消工作流。"""
         self._request(
@@ -679,13 +1177,44 @@ class ServiceClient:
             raise InternalError("service response has invalid 'payload'")
         return _decode_bytes(raw)
 
-    def journal(self, workflow_id: str, *, raw: bool = False) -> list[dict[str, Any]]:
-        """读取工作流稳定 journal；``raw=True`` 读取底层事件历史。"""
+    def journal(
+        self,
+        workflow_id: str,
+        *,
+        raw: bool = False,
+        after: tuple[int, int, int] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """读取工作流稳定 journal；``raw=True`` 读取底层事件历史。
+
+        ``after`` 是精确游标 ``(seq, timestamp_ns, logical)``，取自上一批最后
+        一条事件的对应字段（``raw=True`` 时首项为 ``sequence``）；只返回其后的
+        增量。``limit`` 只取最近 n 条（与 ``after`` 互斥使用，服务端带游标的
+        增量消费不截尾），供列表/诊断面避免全量读放大。工作流被裁剪到游标
+        之后时，应重新读取状态建立基线。
+        """
         path = f"{_PREFIX}/workflows/{_path_id(workflow_id)}/journal"
+        params: list[str] = []
         if raw:
-            path += "?raw=1"
+            params.append("raw=1")
+        if after is not None:
+            params.append(f"after={after[0]}:{after[1]}:{after[2]}")
+        if after is None and limit is not None:
+            params.append(f"limit={limit}")
+        if params:
+            path += "?" + "&".join(params)
         response = self._request("GET", path)
         return _decode_events(response.get("events"))
+
+    def pending(self, workflow_id: str) -> list[dict[str, Any]]:
+        """列出尚未开始的节点与阻塞原因（工作流不存在抛 ``NotFoundError``）。"""
+        response = self._request(
+            "GET", f"{_PREFIX}/workflows/{_path_id(workflow_id)}/pending"
+        )
+        rows = _from_jsonable(response.get("pending"))
+        if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+            raise InternalError("service response has invalid 'pending'")
+        return cast("list[dict[str, Any]]", rows)
 
     def subscribe(
         self,
@@ -693,28 +1222,32 @@ class ServiceClient:
         *,
         after_seq: int = 0,
         stop_event: threading.Event | None = None,
-        poll_s: float = 4.0,
     ) -> Iterator[dict[str, Any]]:
         """订阅 journal 增量，工作流终态后迭代结束。
 
         ``stop_event`` 置位后迭代尽快返回。事件流是 ``Connection: close``
-        语义（服务端每订阅一条独立连接），socket 无法按 ``poll_s`` 细粒度
-        超时；退出延迟的实际上界是服务端 keep-alive 周期（5s）：空闲流的
-        keep-alive 字节会唤醒读循环并检查 stop_event。没有该轮询检查时
-        纯阻塞读永不返回，消费线程随流永久泄漏。
+        语义（服务端每订阅一条独立连接），读超时取 ``ServiceClient`` 的请求
+        超时（``timeout_s``）；退出延迟的实际上界是服务端 keep-alive 周期
+        （5s）：空闲流的 keep-alive 字节会唤醒读循环并检查 stop_event。没有
+        该轮询检查时纯阻塞读永不返回，消费线程随流永久泄漏。
         """
         parsed = urllib.parse.urlsplit(self._base)
-        conn = http.client.HTTPConnection(
-            parsed.hostname, parsed.port, timeout=self._timeout_s
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"invalid service base URL {self._base!r}")
+        path = (
+            f"{_PREFIX}/workflows/{_path_id(workflow_id)}/events"
+            f"?after_seq={after_seq}"
         )
+        headers = {"Accept": "text/event-stream"}
+        if self._signer is not None:
+            headers.update(self._signer.headers("GET", path, b""))
+        conn = http.client.HTTPConnection(host, parsed.port, timeout=self._timeout_s)
         try:
-            conn.request(
-                "GET",
-                f"{_PREFIX}/workflows/{_path_id(workflow_id)}/events"
-                f"?after_seq={after_seq}",
-                headers={"Accept": "text/event-stream"},
-            )
+            conn.request("GET", path, headers=headers)
             response = conn.getresponse()
+            if response.status == 401:
+                raise _auth_error_from_body(response.read())
             if response.status != 200:
                 raw = response.read()
                 kind = "internal"
@@ -814,13 +1347,7 @@ class ServiceClient:
         kind = "internal"
         message = f"service request failed with HTTP {exc.code}"
         if exc.code == 401:
-            try:
-                error = json.loads(raw).get("error")
-                if isinstance(error, dict) and isinstance(error.get("message"), str):
-                    message = str(error["message"])
-            except ValueError:
-                pass
-            raise AuthError(f"鉴权失败：{message}") from None
+            raise _auth_error_from_body(raw) from None
         try:
             parsed = json.loads(raw)
         except ValueError:
@@ -837,6 +1364,18 @@ class ServiceClient:
         _raise_service_error(kind, message)
 
 
+def _auth_error_from_body(raw: bytes) -> AuthError:
+    """把 401 响应体还原为 ``AuthError``（请求与 SSE 两条路径共用）。"""
+    message = "unauthorized"
+    try:
+        error = json.loads(raw).get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            message = str(error["message"])
+    except ValueError:
+        pass
+    return AuthError(f"鉴权失败：{message}")
+
+
 def _raise_service_error(kind: str, message: str) -> NoReturn:
     definition_error = _DEFINITION_ERRORS.get(kind)
     if definition_error is not None:
@@ -849,10 +1388,13 @@ def _status_for(exc: Exception) -> tuple[int, str]:
     kind = cast("str", getattr(exc, "kind", "internal"))
     if isinstance(exc, (DefinitionNotFoundError, NotFoundError)):
         return 404, kind
-    if isinstance(
-        exc, (DefinitionVersionMismatchError, DefinitionHashMismatchError, ValueError, TypeError)
-    ):
+    if isinstance(exc, (DefinitionVersionMismatchError, DefinitionHashMismatchError)):
         return 400, kind
+    # 请求体字段校验使用裸 ``ValueError``；kind 必须归一到 ``bad_request``，
+    # 否则 ``getattr(exc, "kind", "internal")`` 会把它报成 ``internal``，
+    # 客户端拿到「This is likely a bug in Actant」——畸形输入不是服务端 bug。
+    if isinstance(exc, (ValueError, TypeError)):
+        return 400, "bad_request"
     if isinstance(exc, (AlreadyExistsError, InvalidStateError)):
         return 409, kind
     if isinstance(exc, ActantTimeoutError):
@@ -871,11 +1413,46 @@ def _query_value(query: dict[str, list[str]], key: str) -> str:
     return values[0] if values else ""
 
 
+def _query_int(
+    query: dict[str, list[str]],
+    key: str,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    """解析有界整数查询参数；缺省取默认值，越界或非整数直接 400。"""
+    raw = _query_value(query, key)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"query parameter '{key}' must be an integer") from exc
+    if value < minimum or value > maximum:
+        raise ValueError(
+            f"query parameter '{key}' must be between {minimum} and {maximum}"
+        )
+    return value
+
+
 def _query_flag(query: dict[str, list[str]], key: str) -> bool:
     values = query.get(key)
     if not values:
         return False
     return values[0].lower() in {"1", "true", "yes", "on"}
+
+
+def _query_limit(query: dict[str, list[str]]) -> int | None:
+    """解析 ``limit`` 查询参数；缺省或非法值返回 ``None``（全量语义）。"""
+    values = query.get("limit")
+    if not values:
+        return None
+    try:
+        limit = int(values[0])
+    except ValueError:
+        return None
+    return limit if limit > 0 else None
 
 
 def _after_seq(query: dict[str, list[str]], header: str | None) -> int:
@@ -895,6 +1472,83 @@ def _after_seq(query: dict[str, list[str]], header: str | None) -> int:
 def _event_seq(event: Mapping[str, Any]) -> int:
     value = event.get("seq")
     return value if isinstance(value, int) else 0
+
+
+_U64_MAX = 2**64 - 1
+_U32_MAX = 2**32 - 1
+
+
+def _after_cursor(query: dict[str, list[str]]) -> tuple[int, int, int] | None:
+    """解析 ``?after=<seq>:<timestamp_ns>:<logical>``；缺省或空串表示从头读取。
+
+    非法格式或超出 Rust 侧 ``(u64, u64, u32)`` 范围时以 ``400 invalid_cursor``
+    拒绝，避免 PyO3 的 ``OverflowError`` 逃逸成 500。
+    """
+    values = query.get("after")
+    if not values or values[0] == "":
+        return None
+    raw = values[0]
+    parts = raw.split(":")
+    try:
+        if len(parts) != 3:
+            raise ValueError
+        cursor = (int(parts[0]), int(parts[1]), int(parts[2]))
+    except ValueError:
+        raise _HTTPError(
+            400,
+            "invalid_cursor",
+            f"invalid cursor {raw!r}: expected <seq>:<timestamp_ns>:<logical>",
+        ) from None
+    if any(part < 0 for part in cursor):
+        raise _HTTPError(
+            400, "invalid_cursor", f"invalid cursor {raw!r}: values must be >= 0"
+        )
+    if cursor[0] > _U64_MAX or cursor[1] > _U64_MAX or cursor[2] > _U32_MAX:
+        raise _HTTPError(
+            400, "invalid_cursor", f"invalid cursor {raw!r}: value out of range"
+        )
+    return cursor
+
+
+def _format_cursor(cursor: tuple[int, int, int] | None) -> str | None:
+    """把游标格式化为协议字符串；``None`` 保持 ``None``。"""
+    if cursor is None:
+        return None
+    return f"{cursor[0]}:{cursor[1]}:{cursor[2]}"
+
+
+def _cursor_string(event: Mapping[str, Any], seq_key: str) -> str | None:
+    """从事件取下一轮游标字符串；字段缺失（旧服务端 / 解码异常）时返回 ``None``。"""
+    seq = event.get(seq_key)
+    timestamp_ns = event.get("timestamp_ns")
+    logical = event.get("logical")
+    if (
+        isinstance(seq, int)
+        and isinstance(timestamp_ns, int)
+        and isinstance(logical, int)
+    ):
+        return f"{seq}:{timestamp_ns}:{logical}"
+    return None
+
+
+def _journal_cursor(
+    event: Mapping[str, Any],
+    fallback: tuple[int, int, int] | None,
+) -> tuple[int, int, int] | None:
+    """从 journal 事件取精确游标 ``(seq, timestamp_ns, logical)``。
+
+    缺字段（旧服务端 / 解码异常）时保留上一游标，避免把"未知"当成"从头"。
+    """
+    seq = event.get("seq")
+    timestamp_ns = event.get("timestamp_ns")
+    logical = event.get("logical")
+    if (
+        isinstance(seq, int)
+        and isinstance(timestamp_ns, int)
+        and isinstance(logical, int)
+    ):
+        return (seq, timestamp_ns, logical)
+    return fallback
 
 
 def _encode_invocation(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
@@ -930,6 +1584,25 @@ def _decode_bytes(data: str) -> bytes:
         return base64.b64decode(data.encode("ascii"), validate=True)
     except (ValueError, UnicodeEncodeError) as exc:
         raise ValueError("invalid base64 payload") from exc
+
+
+_SECRET_KEY_MARKERS = ("password", "secret", "token", "auth_key", "signing_key")
+
+
+def _redact_secrets(value: Any) -> Any:
+    """递归替换敏感键的值；诊断包不携带凭据。"""
+    if isinstance(value, Mapping):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            key_str = str(key)
+            if any(marker in key_str.lower() for marker in _SECRET_KEY_MARKERS):
+                redacted[key_str] = "[redacted]"
+            else:
+                redacted[key_str] = _redact_secrets(item)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [_redact_secrets(item) for item in value]
+    return value
 
 
 def _jsonable(value: Any) -> Any:

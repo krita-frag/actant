@@ -8,7 +8,10 @@
 - 没有 ``retried`` 事件时，同一任务不得出现多次 ``started``（重复执行）；
 - ``retried.next_attempt > attempt``。
 
-跨节点因果顺序无法从接收时间推断，因此顺序检查限制在同一节点内。
+跨节点因果顺序无法从接收时间推断，因此 ``check_trace`` 内的顺序检查限制在
+同一节点内；``assert_trace_order`` 是独立的补充断言——它只检查「同一任务的
+终态不得早于任一 started 的**接收序**」（观察顺序，非因果），且观察者视角
+（``allow_partial``）下远端任务只有终态不算违规。
 """
 
 from __future__ import annotations
@@ -18,7 +21,13 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from .trace import DEFAULT_TRACE_POLICY, TraceEvent, TracePolicy, TraceRecorder
+from .trace import (
+    DEFAULT_TRACE_POLICY,
+    TERMINAL_KINDS,
+    TraceEvent,
+    TracePolicy,
+    TraceRecorder,
+)
 
 
 @dataclass(frozen=True)
@@ -270,3 +279,89 @@ def assert_invariants(
     )
     if violations:
         raise InvariantViolation(violations)
+
+
+def assert_all_terminal(
+    trace: TraceRecorder | Iterable[TraceEvent],
+    task_ids: Iterable[str] | None = None,
+    *,
+    kinds: frozenset[str] = TERMINAL_KINDS,
+    policy: TracePolicy = DEFAULT_TRACE_POLICY,
+) -> None:
+    """断言指定任务（默认全部）恰好有一个终态事件。"""
+    events = trace.events if isinstance(trace, TraceRecorder) else list(trace)
+    ids = list(task_ids) if task_ids is not None else _task_ids(events, policy)
+    problems: list[str] = []
+    for task_id in ids:
+        terminals = [e for e in events if e.task_id == task_id and e.kind in kinds]
+        if len(terminals) == 0:
+            problems.append(f"{task_id}: no terminal event")
+        elif len(terminals) > 1:
+            problems.append(
+                f"{task_id}: {len(terminals)} terminal events "
+                f"({', '.join(e.kind for e in terminals)})"
+            )
+    if problems:
+        raise AssertionError("terminal state assertions failed:\n  - " + "\n  - ".join(problems))
+
+
+def assert_trace_order(
+    trace: TraceRecorder | Iterable[TraceEvent],
+    *,
+    allow_partial: bool | None = None,
+    policy: TracePolicy = DEFAULT_TRACE_POLICY,
+) -> None:
+    """断言同一任务至少有一个 started 早于终态（全局 seq 顺序）。
+
+    ``allow_partial`` 省略时沿用 ``TraceRecorder.partial``：观察者视角下
+    远端任务只有终态，缺少 started 不算顺序违规。
+    """
+    if allow_partial is None:
+        allow_partial = trace.partial if isinstance(trace, TraceRecorder) else False
+    events = trace.events if isinstance(trace, TraceRecorder) else list(trace)
+    violations: list[Violation] = []
+    for task_id in _task_ids(events, policy):
+        task_events = [e for e in events if e.task_id == task_id]
+        starts = [e for e in task_events if e.kind == "started"]
+        terminals = [e for e in task_events if e.kind in policy.terminal_kinds]
+        if not terminals:
+            continue
+        if not starts:
+            if allow_partial:
+                continue
+            terminal = terminals[0]
+            violations.append(
+                Violation(
+                    "terminal_without_start",
+                    "terminal before any started",
+                    task_id=task_id,
+                    node=terminal.node,
+                    seq=terminal.seq,
+                )
+            )
+            continue
+        first_start = min(e.seq for e in starts)
+        for terminal in terminals:
+            if terminal.seq < first_start:
+                violations.append(
+                    Violation(
+                        "terminal_before_start",
+                        "terminal observed before first started",
+                        task_id=task_id,
+                        node=terminal.node,
+                        seq=terminal.seq,
+                    )
+                )
+    if violations:
+        raise InvariantViolation(violations)
+
+
+def _task_ids(
+    events: Iterable[TraceEvent],
+    policy: TracePolicy = DEFAULT_TRACE_POLICY,
+) -> list[str]:
+    seen: dict[str, None] = {}
+    for event in events:
+        if event.kind in policy.lifecycle_kinds and event.task_id:
+            seen.setdefault(event.task_id, None)
+    return list(seen)

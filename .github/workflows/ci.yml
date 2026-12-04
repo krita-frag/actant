@@ -65,19 +65,42 @@ jobs:
       - name: cargo test --no-default-features（框架构建一等公民）
         run: cargo test -p actant-core -p actant-common --no-default-features
 
+      # feature 矩阵盲区门禁：tokio-console（observability 的 console layer
+      # bound）与 dhat-heap bench（DagNode 字段）不在默认构建内，编译失败容易
+      # 潜伏；此处同时覆盖 benches 目标的字段同步。
+      - name: cargo check --all-features --benches（feature 矩阵盲区）
+        run: cargo check -p actant-core --all-features --benches
+
       # TaskDispatcher 注入缝的行为验收：ClosureDispatcher 真实跑通
       # 提交 → DAG → 执行 → 聚合，而不只是被编译过。
       - name: Rust 嵌入示例（TaskDispatcher 注入缝行为验收）
         run: cargo run --no-default-features --example rust_embed
 
+      # 图语义注入缝的行为验收：同一张声明图跑三种语义（all_of/any_of/quorum），
+      # 断言合流节点的存亡与工作流结局随语义改变——只编译不算数。
+      - name: 图语义示例（GraphSemantics 注入缝行为验收）
+        run: cargo run --no-default-features --example graph_semantics
+
+      # 扩展缝契约：第三方实现 Scheduler/Transport 后可直接调用框架自带契约
+      # 测试。这一步同时证明 `test-support` 的公开面在发布形态下可用
+      # （源文件必须在 src/ 下，随包分发）。
+      - name: 扩展缝契约示例（test-support 公开面可用性）
+        run: cargo run -p actant-core --no-default-features --features test-support --example seam_contract
+
+      # 整层通信替换的行为验收：两个 Runtime 跑在进程内 fabric 上，任务经
+      # RoutePolicy 转发到对端执行、结果经直连请求回到提交节点。只编译不算数——
+      # 直连应答腿（ResponseSink）断了这里会超时。
+      - name: 内存 fabric 示例（整层通信替换行为验收）
+        run: cargo run -p actant-core --no-default-features --features test-support --example memory_fabric
+
       # 框架构建是一等公民：纯 Rust（无 PyO3）构建的告警必须为零。
       # 与上面的默认特性 clippy 分开跑——后者开启 python feature，覆盖不到本路径
-      # （历史上正是此盲区让 AddNodeOutcome 的 cfg 泄漏以告警形式潜伏）。
+      # （本路径的 cfg 泄漏会以告警形式潜伏，例如 AddNodeOutcome）。
       - name: cargo clippy --no-default-features（框架构建零告警）
         run: cargo clippy -p actant-core -p actant-common --no-default-features --all-targets -- -D warnings
 
       # test-support 是「显式开启才导出测试假件」的公开 feature，默认构建覆盖不到。
-      # 单独编译该组合，防止 feature 组合漏编译（失效模式见审查卡 S16）。
+      # 单独编译该组合，防止 feature 组合漏编译。
       - name: cargo check --features test-support（框架测试假件导出）
         run: cargo check -p actant-core --features test-support
 

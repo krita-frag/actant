@@ -134,7 +134,7 @@
 `handle_claim` 按顺序过滤，任一不过即丢弃并 warn：
 
 1. **角色**：claimant 在 `peers` 里且只有 Worker 角色时拒绝——Worker 永不接管。
-2. **身份**：`require_signed_records` 开启时，claimant 必须已通过签名心跳进入
+2. **身份**：`require_signed_records` 开启时，claimant 必须已通过 MAC 心跳进入
    `peers` 且心跳仍在 `failure_timeout_ms` 窗口内，防止未知节点凭一条裸 claim
    移除本地 active workflow。
 3. **时间戳上界**：`timestamp_ms` 超前本地时钟超过 `failure_timeout_ms` 拒绝。

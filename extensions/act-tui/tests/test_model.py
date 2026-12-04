@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import time
+from typing import Any
+
 import pytest
 from act_ext_tui.model import (
     JournalLine,
+    NodeRow,
     TaskRow,
     WorkflowRow,
+    cluster_node_rows,
     compute_anchor_index,
     decode_signal_payload,
     discover_wait_points,
@@ -206,6 +211,92 @@ class TestTaskRow:
         assert row.state == "Unknown" and row.attempt == 0
 
 
+class TestNodeRow:
+    def test_self_node_projection_and_detail_rows(self) -> None:
+        node = {
+            "node_id": "n1",
+            "peer_id": "p1",
+            "name": "n1",
+            "role": "both",
+            "worker_state": "healthy",
+            "ready": True,
+            "draining": False,
+            "peer_count": 2,
+            "max_concurrent_tasks": 8,
+            "tasks": [
+                {
+                    "task_id": "t1",
+                    "workflow_id": "w1",
+                    "state": "running",
+                    "name": "Running",
+                    "attempt": 1,
+                }
+            ],
+            "listen_addresses": {
+                "endpoint_id": "ep",
+                "relay_url": None,
+                "direct_addrs": ["1.2.3.4:1"],
+            },
+            "store": {"entries": 3, "used_bytes": 1024, "map_size": 2048},
+        }
+        row = NodeRow.from_node(node, is_self=True)
+        assert row.state == "Ready" and row.capacity == "8"
+        assert row.tasks == "1"
+        assert row.heartbeat == "self" and row.glyph == "●"
+        assert row.style == "green"
+
+        rows = dict(cluster_node_rows(node, is_self=True))
+        assert rows["peer_id"] == "p1" and rows["peer_count"] == "2"
+        assert rows["capacity"] == "8"
+        assert "entries=3" in rows["store"]
+        assert rows["endpoint_id"] == "ep"
+        assert rows["direct_addrs"] == "1.2.3.4:1"
+        assert rows["relay_url"] == "—"
+
+    def test_peer_projection_and_draining_state(self) -> None:
+        peer = {
+            "node_id": "n2",
+            "role": "worker",
+            "available_slots": 3,
+            "max_slots": 5,
+            "draining": False,
+            "last_heartbeat_ms": int(time.time() * 1000) - 1500,
+            "labels": {"os": "linux"},
+            "platform": {
+                "os": "linux",
+                "arch": "arm64",
+                "actant_version": "0.5.0",
+                "host_runtime": "docker",
+            },
+            "available_quotas": {"gpu": 1},
+        }
+        row = NodeRow.from_node(peer, is_self=False)
+        assert row.state == "Ready" and row.capacity == "3/5"
+        assert row.tasks == "—"
+        assert row.heartbeat.endswith("s")
+        assert row.labels == "os=linux" and row.quotas == "gpu=1"
+        assert row.platform == "linux/arm64 · 0.5.0 · docker"
+        assert row.glyph == "○" and row.style == "cyan"
+
+        peer_rows = dict(
+            cluster_node_rows({**peer, "endpoint": "addr-1"}, is_self=False)
+        )
+        assert peer_rows["endpoint"] == "addr-1"
+        assert peer_rows["capacity"] == "3/5"
+
+        drained = NodeRow.from_node({**peer, "draining": True}, is_self=False)
+        assert drained.state == "Draining"
+        assert drained.glyph == "⊘" and drained.style == "yellow"
+
+    def test_missing_fields_degrade_without_raising(self) -> None:
+        row = NodeRow.from_node({}, is_self=False)
+        assert row.node_id == "—" and row.state == "Ready"
+        assert row.capacity == "?/?" and row.heartbeat == "—"
+        assert row.labels == "—" and row.platform == "—"
+        assert row.tasks == "—"
+        assert len(row.cells()) == 10
+
+
 class TestAnchor:
     def test_keeps_selected_id_position(self) -> None:
         assert compute_anchor_index(["a", "b", "c"], ["x", "b", "y"], "b") == 1
@@ -249,3 +340,77 @@ class TestWorkflowRowCells:
         row = WorkflowRow(id="wf_2", fetch_error="connect refused")
         cells = row.cells()
         assert cells[3] == "Unknown" and cells[6] == "connect refused"
+
+
+class TestPendingReason:
+    """详情页 ``why`` 列的投影：延后原因优先，其次上游依赖。"""
+
+    def test_projection(self) -> None:
+        from act_ext_tui.screens.detail import _pending_reason
+
+        assert _pending_reason(None) == "—"
+        assert (
+            _pending_reason({"reason": "needs gpu=1, 0 available", "waited_ms": 1200})
+            == "needs gpu=1, 0 available (1200ms)"
+        )
+        assert (
+            _pending_reason({"waiting_on": [{"task_id": "a"}, {"task_id": "b"}]})
+            == "waiting on a, b"
+        )
+        assert _pending_reason({"waiting_on": []}) == "—"
+
+
+class TestClusterDelta:
+    """nodes 屏的本地快照/签名/差分：纯协议客户端不依赖核心进程内视图。"""
+
+    def _peer(self, node_id: str, **overrides: Any) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "node_id": node_id,
+            "available_slots": 2,
+            "max_slots": 4,
+            "draining": False,
+            "role": "orchestrator",
+            "endpoint": f"addr-{node_id}",
+            "labels": {"zone": "a"},
+            "available_quotas": {"gpu": 1},
+        }
+        base.update(overrides)
+        return base
+
+    def test_delta_counts_joined_left_changed(self) -> None:
+        from act_ext_tui.screens.nodes import _cluster_delta, _cluster_snapshot
+
+        old = _cluster_snapshot([self._peer("a"), self._peer("b")])
+        new = _cluster_snapshot(
+            [
+                self._peer("a", available_slots=1),  # changed
+                self._peer("c"),  # joined
+            ]
+        )
+        joined, left, changed = _cluster_delta(new, old)
+        assert (joined, left, changed) == (1, 1, 1)
+
+    def test_signature_field_set_matches_route_visibility(self) -> None:
+        """签名只比较影响路由/展示的字段：改 labels/quotas/draining/role/
+        endpoint/容量算 changed；改 last_heartbeat_ms 不算。"""
+        from act_ext_tui.screens.nodes import _node_signature
+
+        base = self._peer("a")
+        sig0 = _node_signature(base)
+        assert _node_signature(self._peer("a", last_heartbeat_ms=12345)) == sig0
+        for field, value in (
+            ("available_slots", 3),
+            ("max_slots", 8),
+            ("draining", True),
+            ("role", "worker"),
+            ("endpoint", "addr-x"),
+            ("labels", {"zone": "b"}),
+            ("available_quotas", {"gpu": 9}),
+        ):
+            assert _node_signature(self._peer("a", **{field: value})) != sig0, field
+
+    def test_snapshot_ignores_malformed_entries(self) -> None:
+        from act_ext_tui.screens.nodes import _cluster_snapshot
+
+        view = _cluster_snapshot([self._peer("a"), "not-a-dict", 42])
+        assert set(view) == {"a"}

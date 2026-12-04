@@ -167,3 +167,20 @@ def test_get_task_context_outside_scope_returns_none() -> None:
     from actant._internal.tasks.context import get_task_context
 
     assert get_task_context() is None
+
+
+def test_cancel_after_close_returns_false_without_callbacks() -> None:
+    """终态收尾后迟到的取消不得再触发清理钩子。
+
+    `_closed` 判定与 `_cancelled` 置位在同一临界区：与 close() 并发时拆开的
+    检查会让取消在终态之后仍执行回调。
+    """
+    ctx = TaskContext("t-1", "wf-1")
+    calls: list[str] = []
+    ctx.on_cancel(lambda: calls.append("hook"))
+    ctx.close()
+    assert ctx._cancel() is False
+    assert calls == []
+    # close 之后再 force 取消同样被拒。
+    assert ctx._cancel(force_after=1.0) is False
+    assert calls == []

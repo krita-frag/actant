@@ -135,7 +135,6 @@ class Dialer:
         # stop() 持锁 join 时，后台线程仍需要 ``_lock`` 完成 _tick。
         self._lifecycle_lock = threading.Lock()
         self._book: dict[str, _Entry] = {}
-        self._queue: list[tuple[str, str, str]] = []
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_probe = 0.0
@@ -145,19 +144,28 @@ class Dialer:
 
         已存在的条目按状态处理：已连接且地址未变时只刷新时间戳（信标会
         周期性重发同一地址，重置拨号会造成无谓重拨）；地址漂移或曾拨号
-        失败时重新激活拨号。
+        失败时重新激活拨号。地址簿在锁内直接更新，不经过中间队列——信标
+        可能高频重复投递，队列会无界增长。
         """
         if not endpoint_id or not endpoint_addr:
             raise ValueError("endpoint_id and endpoint_addr must be non-empty")
+        now = time.monotonic()
         with self._lock:
-            # is_new 以「地址簿 ∪ 未消费队列」为准：后台线程尚未 tick 时
-            # 连续两次 announce 必须仍判重。
-            is_new = (
-                endpoint_id not in self._book
-                and all(eid != endpoint_id for eid, _, _ in self._queue)
-            )
-            self._queue.append((endpoint_id, endpoint_addr, name))
-        return is_new
+            entry = self._book.get(endpoint_id)
+            if entry is None:
+                self._book[endpoint_id] = _Entry(
+                    endpoint_addr=endpoint_addr, name=name, next_try=now
+                )
+                return True
+            addr_changed = entry.endpoint_addr != endpoint_addr
+            entry.endpoint_addr = endpoint_addr
+            entry.name = name or entry.name
+            entry.updated = now
+            if entry.state == _FAILED or addr_changed:
+                entry.state = _PENDING
+                entry.attempts = 0
+                entry.next_try = now
+            return False
 
     def start(self) -> None:
         """启动后台拨号线程（daemon）。重复调用无效果。"""
@@ -201,25 +209,6 @@ class Dialer:
     def _tick(self) -> None:
         now = time.monotonic()
         with self._lock:
-            queued, self._queue = self._queue, []
-            for endpoint_id, addr, name in queued:
-                entry = self._book.get(endpoint_id)
-                if entry is None:
-                    self._book[endpoint_id] = _Entry(
-                        endpoint_addr=addr, name=name, next_try=now
-                    )
-                    continue
-                addr_changed = entry.endpoint_addr != addr
-                entry.endpoint_addr = addr
-                entry.name = name or entry.name
-                entry.updated = now
-                # 已连接且地址未变：仅刷新时间戳（beacon 每个广播间隔都会
-                # 重发同一地址，重置拨号会造成周期性无谓重拨）。
-                # 地址漂移或曾失败：重新激活拨号。
-                if entry.state == _FAILED or addr_changed:
-                    entry.state = _PENDING
-                    entry.attempts = 0
-                    entry.next_try = now
             due = [
                 (peer_id, entry)
                 for peer_id, entry in self._book.items()
@@ -228,12 +217,12 @@ class Dialer:
                 and entry.next_try <= now
             ]
         for peer_id, entry in due:
-            self._dial(peer_id, entry, now)
+            self._dial(peer_id, entry)
         if self._reconnect and now - self._last_probe >= self._reconnect_interval:
             self._last_probe = now
             self._probe(now)
 
-    def _dial(self, endpoint_id: str, entry: _Entry, now: float) -> None:
+    def _dial(self, endpoint_id: str, entry: _Entry) -> None:
         # dial 网络动作留在锁外：网络往返不应持有锁。状态回写（attempts/
         # updated）在 dial 返回后于锁内完成——_tick 在锁内读取 state/attempts
         # 圈定 due 列表，锁外回写会与 beacon 线程的 announce 状态迁移交错
@@ -241,14 +230,17 @@ class Dialer:
         try:
             self._runtime.dial(entry.endpoint_addr)
         except Exception as exc:
+            # 以失败落定时刻而非拨号开始时刻计算退避：长耗时 dial 不应让
+            # next_try 落在过去，导致立即重试。
+            completed_at = time.monotonic()
             with self._lock:
                 entry.attempts += 1
-                entry.updated = now
+                entry.updated = completed_at
                 if entry.attempts >= self._max_attempts:
                     entry.state = _FAILED
                 else:
                     entry.state = _PENDING
-                    entry.next_try = now + self._retry_interval
+                    entry.next_try = completed_at + self._retry_interval
                 exceeded = entry.attempts >= self._max_attempts
             if exceeded and self._on_error is not None:
                 self._on_error(endpoint_id, entry.endpoint_addr, exc)
@@ -427,13 +419,15 @@ class PeerBeacon:
                     data = None
                 if data is not None:
                     self._feed(data)
+                if self._stop.is_set():
+                    break
                 now = time.monotonic()
                 if now - last_send >= self._interval:
                     last_send = now
                     try:
                         sock.sendto(self._announce_payload, (self._group, self._port))
                     except OSError as exc:
-                        if self._on_error is not None:
+                        if not self._stop.is_set() and self._on_error is not None:
                             self._on_error("send", exc)
             except Exception as exc:
                 if self._on_error is not None:

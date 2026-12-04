@@ -182,7 +182,7 @@ def _make_task(task_timeout_ms: int) -> Any:
     """构造极简任务；延迟导入避免 testkit 包导入即依赖 actant。"""
     from actant.tasks import task
 
-    @task(tags=["engine=worker"], timeout_ms=task_timeout_ms)
+    @task(where={"engine": "worker"}, timeout_ms=task_timeout_ms)
     def soak_task(seq: int, sleep_ms: int) -> int:
         time.sleep(sleep_ms / 1000)
         return seq
@@ -309,7 +309,7 @@ def _fault_loop(
             return
         round_no += 1
         # 两类失败语义不同，分开记账：注入失败（节点已死等）属 fault_errors；
-        # 收敛超时/异常属 convergence_violations。此前同一条消息双写两个列表，
+        # 收敛超时/异常属 convergence_violations；同一条消息双写两个列表会让
         # JSON 报告重复且 violations 名不副实。注入失败后本轮无需等收敛。
         try:
             _apply_fault(cluster, config, rng, live_workers, round_no, sampler)
@@ -368,7 +368,9 @@ def run_soak(config: SoakConfig) -> SoakResult:
         for name in live_workers:
             _watch_process(sampler, name, cluster.handle(name))
 
-        task = _make_task(max(int(config.task_timeout_s * 1000), 60_000))
+        # 引擎侧超时与客户端 `result(timeout=...)` 同源：都由 task_timeout_s
+        # 决定，不再偷偷抬高下限——配置宣称的语义必须与引擎行为一致。
+        task = _make_task(int(config.task_timeout_s * 1000))
         runtime = cluster.node("submit")
         time.sleep(config.warmup_s)
         deadline = time.monotonic() + config.duration_s

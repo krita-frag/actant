@@ -22,8 +22,8 @@ fn dag_node(i: usize) -> DagNode {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
+        inputs: Vec::new(),
     }
 }
 

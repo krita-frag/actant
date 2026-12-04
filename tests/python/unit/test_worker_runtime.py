@@ -32,9 +32,18 @@ from actant.exceptions import ActantError, TaskCancelledError
 # ───────────────────────── 辅助 ─────────────────────────
 
 
-def _decode_frame(frame: bytes) -> tuple[bool, Any]:
-    """按结果帧约定解码 ``[1B 成功标志][cloudpickle(payload)]``。"""
-    return frame[:1] == RESULT_FLAG_SUCCESS, w._reuse_unpack(frame[1:])
+def _decode_frame(frame: tuple[int, bytes]) -> tuple[bool, Any]:
+    """按结果帧约定解码 ``(帧类型, 正文)``。
+
+    成功帧（``FRAME_RESULT``）正文 = ``[1B 0x01][pickle]``；失败/取消帧正文 =
+    ``[1B 0x00][2B 文本长度][文本][pickle]``——文本是 worker 给出的摘要，内核
+    用它填错误信息，不解析 pickle。
+    """
+    frame_type, body = frame
+    if frame_type == w.FRAME_RESULT:
+        return body[:1] == RESULT_FLAG_SUCCESS, w._reuse_unpack(body[1:])
+    text_len = int.from_bytes(body[1:3], "little")
+    return False, w._reuse_unpack(body[3 + text_len :])
 
 
 @contextlib.contextmanager
@@ -243,6 +252,22 @@ def test_cancel_holder_does_not_touch_settled_task() -> None:
     holder.clear_current()
     holder.cancel("t1")
     assert not evt.is_set()
+
+
+def test_cancel_holder_ignores_frame_without_task_id() -> None:
+    """空 task_id（损坏帧）不得取消当前任务或下一个任务。"""
+    holder = w._CancelHolder()
+    evt = threading.Event()
+    holder.set_current(evt, "t1")
+    holder.cancel("")
+    assert not evt.is_set()
+
+    # 任务边界上的空 id 帧不得留成 pending 落到下一任务。
+    holder.clear_current()
+    holder.cancel("")
+    nxt = threading.Event()
+    holder.set_current(nxt, "t2")
+    assert not nxt.is_set()
 
 
 def test_worker_cancel_token_reflects_event() -> None:
@@ -487,6 +512,35 @@ def test_pack_result_degrades_when_payload_unserializable() -> None:
     assert "unserializable result" in str(payload)
 
 
+def test_failure_frame_text_carries_notes_for_multiparam_exception() -> None:
+    """多参数异常的 worker 栈走 ``add_note``，必须进入失败帧文本摘要。
+
+    ``_attach_worker_traceback`` 对 ``OSError(errno, strerror)`` 一类不改 args，
+    只用 ``add_note`` 附栈——附注不在 ``str(exc)`` 里。失败帧的文本摘要若只取
+    ``str(exc)``，这类异常的诊断信息在 Rust 侧错误字段里就没了。
+    """
+    from actant._internal.tasks.frame import (
+        classify_result_frame,
+        split_failure_frame,
+    )
+
+    exc = OSError(2, "No such file or directory")
+    exc.add_note("--- worker traceback ---\n  File task.py, line 1")
+    frame_type, body = w._pack_result(False, exc)
+    assert frame_type == w.FRAME_RESULT_FAILED
+
+    text, payload = split_failure_frame(body)
+    assert text.startswith("FileNotFoundError: [Errno 2]"), text
+    assert "--- worker traceback ---" in text, text
+    assert w._reuse_unpack(payload).errno == 2
+
+    # 分类侧文本与帧摘要一致（同一 format_error_text），不出现两份口径。
+    kind, value, error_text = classify_result_frame("t-notes", body)
+    assert kind == "failed"
+    assert isinstance(value, OSError)
+    assert error_text == text
+
+
 def test_ensure_picklable_keeps_picklable_instance() -> None:
     exc = ValueError("v")
     assert _ensure_picklable(exc) is exc
@@ -549,16 +603,17 @@ def test_reader_loop_treats_eof_as_shutdown() -> None:
     assert q.get() is None
 
 
-def test_reader_loop_skips_unknown_frame_type() -> None:
-    """未知类型既不改变状态也不终止循环：只有两种已知帧参与状态机。"""
+def test_reader_loop_aborts_on_unknown_frame_type(capsys: pytest.CaptureFixture[str]) -> None:
+    """未知类型按协议错误终止读取：不得继续消费后续帧造成任务错配。"""
     stdin = io.BytesIO(
         _frame(0x7F, b"ignored")
         + _frame(w.FRAME_DISPATCH, b"body")
     )
     q, shutdown = _run_reader(stdin)
-    assert q.get() == b"body"  # 未知帧没有入队
-    assert q.get() is None
     assert shutdown.is_set()
+    assert q.get() is None
+    assert q.empty()
+    assert "unknown frame type" in capsys.readouterr().err
 
 
 def test_reader_loop_reports_corrupt_frame_length() -> None:
@@ -638,7 +693,7 @@ def test_main_writes_one_result_frame_per_dispatch(
     parsed = _parse_frames(out)
     assert len(parsed) == 1
     assert parsed[0][0] == w.FRAME_RESULT
-    assert _decode_frame(parsed[0][1]) == (True, 7)
+    assert _decode_frame(parsed[0]) == (True, 7)
 
 
 def test_main_handles_several_dispatches_in_order(
@@ -650,7 +705,7 @@ def test_main_handles_several_dispatches_in_order(
     )
     code, out, _ = _run_main(monkeypatch, frames)
     assert code == 0
-    results = [_decode_frame(body) for _, body in _parse_frames(out)]
+    results = [_decode_frame(frame) for frame in _parse_frames(out)]
     assert results == [(True, 0), (True, 1), (True, 2)]
 
 
@@ -680,7 +735,7 @@ def test_main_converts_unexpected_exception_to_failure_frame(
     code, out, _ = _run_main(monkeypatch, frames)
     assert code == 0
     parsed = _parse_frames(out)
-    success, payload = _decode_frame(parsed[0][1])
+    success, payload = _decode_frame(parsed[0])
     assert success is False
     assert isinstance(payload, RuntimeError)
     assert "kaboom" in str(payload)
@@ -720,6 +775,6 @@ def test_main_restores_cwd_after_task_changes_it(
     finally:
         os.chdir(before)
     assert code == 0
-    first, second = [_decode_frame(body) for _, body in _parse_frames(out)]
+    first, second = [_decode_frame(frame) for frame in _parse_frames(out)]
     assert first == (True, target)
     assert second == (True, before)

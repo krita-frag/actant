@@ -11,4 +11,4 @@ from act_ext_tui.app import ActTuiApp
 
 __all__ = ["ActTuiApp", "__version__"]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -245,10 +245,10 @@ class TestFlowWaitPoints:
     def test_workflow_id_from_lifecycle_event_is_immediately_usable(self) -> None:
         """``submitted`` 事件给出的 ``workflow_id`` **立即可用**（接线证据）。
 
-        ``@flow`` 的 wrapper 曾在**函数体开始前**就 emit ``submitted`` /
-        ``started``，而工作流是**惰性创建**的——于是广播出去的 id 在那一刻还不
-        存在，外部控制器按它立即递交信号会撞 ``NotFoundError``（实测 1/5 复现）。
-        修复后事件在真正建槽**之后**广播，"看到 submitted ⇒ 工作流已存在"成立。
+        工作流是**惰性创建**的；若 wrapper 在**函数体开始前**就 emit
+        ``submitted`` / ``started``，广播出去的 id 在那一刻还不存在，外部
+        控制器按它立即递交信号会撞 ``NotFoundError``。事件在真正建槽**之后**
+        广播，"看到 submitted ⇒ 工作流已存在"成立。
 
         本用例刻意**不做任何等待**：拿到事件里的 id 就直接递交。
         """

@@ -17,8 +17,8 @@ fn make_node(id: &str, name: &str) -> DagNode {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
+        inputs: Vec::new(),
     }
 }
 
@@ -27,9 +27,9 @@ async fn workflow_actor_submit_shell_and_incremental_start_roundtrip() {
     let system = ActorSystem::new();
     let actor_id = ActorId::from("wf-actor-1");
     // actor 协议只承载「空 DAG 外壳 + 逐节点 ADD_NODE」的增量提交；整图提交
-    // 是 Rust 嵌入方直连路径（Orchestrator::submit + start）。START 消息已随
-    // 协议收敛删除，SUBMIT 对非空 DAG 必须显式拒绝——否则整图登记后停在
-    // Pending 无人派发，重启才被 recover 捡起。
+    // 是 Rust 嵌入方直连路径（Orchestrator::submit_dag）。SUBMIT 对非空 DAG
+    // 必须显式拒绝——否则整图登记后停在 Pending 无人派发，重启才被 recover
+    // 捡起。
     let orchestrator = Orchestrator::new();
     let actor = WorkflowActor::new(orchestrator.clone());
     system.spawn(actor_id.clone(), actor).await.unwrap();
@@ -59,16 +59,13 @@ async fn workflow_actor_submit_shell_and_incremental_start_roundtrip() {
         "non-empty DAG must be rejected at the actor"
     );
 
-    // 增量加节点后由编排器句柄直接启动（生产路径：add_node 自动启动或直连 start）。
+    // 增量加节点：首个节点自动把外壳置 Running（flow 提交路径的自动启动语义）。
     orchestrator
         .add_node(&wf_id, make_node("a", "task_a"), vec![])
         .await
         .unwrap();
-    let roots: Vec<TaskDefinition> = orchestrator
-        .start(&wf_id)
-        .expect("start must return root tasks");
-    assert_eq!(roots.len(), 1);
-    assert_eq!(roots[0].id.as_str(), "a");
+    let state = orchestrator.get_state(&wf_id).unwrap();
+    assert_eq!(state.state, Phase::Running);
 
     system
         .stop_timeout(&actor_id, std::time::Duration::from_secs(5))
@@ -78,12 +75,12 @@ async fn workflow_actor_submit_shell_and_incremental_start_roundtrip() {
 
 // ───────────────────────── 结果回灌单路化 ─────────────────────────
 
-use crate::runtime::state::event_log::{EventLog, MemoryEventLog};
+use crate::runtime::state::log::{EventLog, MemoryEventLog};
 use crate::runtime::workflow::orchestrator::types::JournalEvent;
 use crate::runtime::workflow::{FailureStrategy, Phase, Terminal};
 
-/// 构造带事件日志的 WorkflowActor 并 spawn，返回编排器句柄——START 消息
-/// 已从 actor 协议移除（无生产发送方），测试经此句柄直调 `start`。
+/// 构造带事件日志的 WorkflowActor 并 spawn，返回编排器句柄——测试经此句柄
+/// 整图提交（`submit_dag`）与直查状态，不经 actor 协议。
 async fn spawn_workflow_actor(
     system: &ActorSystem,
     actor_id: &ActorId,
@@ -105,7 +102,7 @@ async fn inject_result(
     actor_id: &ActorId,
     wf_id: &WorkflowId,
     task_id: &TaskId,
-    outcome: TaskResultOutcome,
+    outcome: TaskOutcome,
     source: ResultSource,
 ) {
     system
@@ -130,9 +127,7 @@ fn count_events(event_log: &MemoryEventLog, wf_id: &WorkflowId) -> HashMap<Strin
         let name = match payload {
             JournalEvent::Submitted { .. } => "Submitted",
             JournalEvent::NodeAdded { .. } => "NodeAdded",
-            JournalEvent::TaskDispatched { .. } => "TaskDispatched",
             JournalEvent::Started { .. } => "Started",
-            JournalEvent::TaskRunning { .. } => "TaskRunning",
             JournalEvent::TaskCompleted { .. } => "TaskCompleted",
             JournalEvent::TaskFailed { .. } => "TaskFailed",
             JournalEvent::TaskCancelled { .. } => "TaskCancelled",
@@ -170,10 +165,10 @@ async fn task_result_three_paths_idempotent() {
     dag.add_node(make_node("a", "task_a")).unwrap();
     dag.add_node(make_node("b", "task_b")).unwrap();
 
-    orchestrator.submit(wf_id.clone(), dag).await.unwrap();
     orchestrator
-        .start(&wf_id)
-        .expect("start must return root tasks");
+        .submit_dag(wf_id.clone(), dag, None, None)
+        .await
+        .unwrap();
 
     let task_id = TaskId::from("a");
 
@@ -196,7 +191,7 @@ async fn task_result_three_paths_idempotent() {
         &actor_id,
         &wf_id,
         &task_id,
-        TaskResultOutcome::Completed(vec![1u8, 2, 3]),
+        TaskOutcome::Completed(vec![1u8, 2, 3]),
         ResultSource::Remote,
     )
     .await;
@@ -208,7 +203,10 @@ async fn task_result_three_paths_idempotent() {
             &actor_id,
             &wf_id,
             &task_id,
-            TaskResultOutcome::Failed("late failure".to_string()),
+            TaskOutcome::Failed {
+                error: "late failure".to_string(),
+                payload: Vec::new(),
+            },
             source,
         )
         .await;
@@ -285,10 +283,10 @@ async fn remote_failure_fail_fast_fails_workflow() {
     dag.add_node(make_node("b", "task_b")).unwrap();
     dag.add_edge(TaskId::from("a"), TaskId::from("b")).unwrap();
 
-    orchestrator.submit(wf_id.clone(), dag).await.unwrap();
     orchestrator
-        .start(&wf_id)
-        .expect("start must return root tasks");
+        .submit_dag(wf_id.clone(), dag, None, None)
+        .await
+        .unwrap();
 
     // 远端直连路径报告 a 失败（fail-fast 默认策略）。
     inject_result(
@@ -296,7 +294,10 @@ async fn remote_failure_fail_fast_fails_workflow() {
         &actor_id,
         &wf_id,
         &TaskId::from("a"),
-        TaskResultOutcome::Failed("boom".to_string()),
+        TaskOutcome::Failed {
+            error: "boom".to_string(),
+            payload: Vec::new(),
+        },
         ResultSource::Remote,
     )
     .await;
@@ -344,10 +345,10 @@ async fn gossip_failure_continue_strategy_consistent_across_paths() {
     dag.add_node(make_node("a", "task_a")).unwrap();
     dag.add_node(make_node("b", "task_b")).unwrap();
 
-    orchestrator.submit(wf_id.clone(), dag).await.unwrap();
     orchestrator
-        .start(&wf_id)
-        .expect("start must return root tasks");
+        .submit_dag(wf_id.clone(), dag, None, None)
+        .await
+        .unwrap();
 
     // 报告 a 失败：任务 Failed，工作流非终态（b 未终态）。
     inject_result(
@@ -355,7 +356,10 @@ async fn gossip_failure_continue_strategy_consistent_across_paths() {
         &actor_id,
         &wf_id,
         &TaskId::from("a"),
-        TaskResultOutcome::Failed("boom".to_string()),
+        TaskOutcome::Failed {
+            error: "boom".to_string(),
+            payload: Vec::new(),
+        },
         ResultSource::Local,
     )
     .await;
@@ -379,7 +383,10 @@ async fn gossip_failure_continue_strategy_consistent_across_paths() {
         &actor_id,
         &wf_id,
         &TaskId::from("a"),
-        TaskResultOutcome::Failed("boom".to_string()),
+        TaskOutcome::Failed {
+            error: "boom".to_string(),
+            payload: Vec::new(),
+        },
         ResultSource::Local,
     )
     .await;
@@ -388,7 +395,10 @@ async fn gossip_failure_continue_strategy_consistent_across_paths() {
         &actor_id,
         &wf_id,
         &TaskId::from("a"),
-        TaskResultOutcome::Failed("boom".to_string()),
+        TaskOutcome::Failed {
+            error: "boom".to_string(),
+            payload: Vec::new(),
+        },
         ResultSource::Remote,
     )
     .await;
@@ -431,7 +441,7 @@ async fn gossip_failure_continue_strategy_consistent_across_paths() {
 
 /// 迟到结果守卫：工作流按 retention 淘汰后，再经 ON_TASK_RESULT 回灌的
 /// 结果必须按终局 Settled 返回，而不是 NotFound 上抛——后者会被执行侧
-/// network_router 归类为「origin 拒绝」，进入对确定性拒绝没有终结条件的
+/// router 归类为「origin 拒绝」，进入对确定性拒绝没有终结条件的
 /// 重投队列（每次重投都是一次 origin 直连 + actor 往返的常驻负载）。
 #[tokio::test]
 async fn late_result_for_evicted_workflow_settles_without_error() {
@@ -459,10 +469,10 @@ async fn late_result_for_evicted_workflow_settles_without_error() {
     let wf_id = WorkflowId::from("wf-evicted-result");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    orchestrator.submit(wf_id.clone(), dag).await.unwrap();
     orchestrator
-        .start(&wf_id)
-        .expect("start must return root tasks");
+        .submit_dag(wf_id.clone(), dag, None, None)
+        .await
+        .unwrap();
     system
         .call(
             &actor_id,
@@ -478,7 +488,7 @@ async fn late_result_for_evicted_workflow_settles_without_error() {
         &actor_id,
         &wf_id,
         &TaskId::from("only"),
-        TaskResultOutcome::Completed(b"r".to_vec()),
+        TaskOutcome::Completed(b"r".to_vec()),
         ResultSource::Local,
     )
     .await;
@@ -491,7 +501,10 @@ async fn late_result_for_evicted_workflow_settles_without_error() {
             encode(&(
                 wf_id.clone(),
                 TaskId::from("only"),
-                TaskResultOutcome::Failed("[actant:worker] late delivery".to_string()),
+                TaskOutcome::Failed {
+                    error: "[actant:worker] late delivery".to_string(),
+                    payload: Vec::new(),
+                },
                 0u32,
                 ResultSource::Remote,
             ))
@@ -527,8 +540,10 @@ async fn stale_result_verdict_is_superseded_not_settled() {
     let wf_id = WorkflowId::from("wf-superseded");
     let mut dag = Dag::new();
     dag.add_node(make_node("a", "task_a")).unwrap();
-    orchestrator.submit(wf_id.clone(), dag).await.unwrap();
-    let roots = orchestrator.start(&wf_id).unwrap();
+    let roots = orchestrator
+        .submit_dag(wf_id.clone(), dag, None, None)
+        .await
+        .unwrap();
     let task_id = roots[0].id.clone();
     // 模拟崩溃恢复：Running → Pending 且 attempt 递增到 1。
     orchestrator.mark_task_running(&wf_id, &task_id).unwrap();
@@ -547,7 +562,7 @@ async fn stale_result_verdict_is_superseded_not_settled() {
                     encode(&(
                         wf_id,
                         task_id,
-                        TaskResultOutcome::Completed(b"payload".to_vec()),
+                        TaskOutcome::Completed(b"payload".to_vec()),
                         attempt,
                         ResultSource::Local,
                     ))
@@ -574,4 +589,256 @@ async fn stale_result_verdict_is_superseded_not_settled() {
         verdict_of(1).await,
         crate::runtime::workflow::FailureOutcome::Settled
     ));
+}
+
+/// 批量结果回灌：整批完成事件只落一个 journal 批次。
+///
+/// 单条回灌每任务一次 `append`（Sync 模式下每任务一次 fsync）；批量入口必须
+/// 把整批 `TaskCompleted` 与工作流终态事件合并成一次 `append_events`，否则
+/// Python 结果泵的合并投递在落盘侧没有收益。
+#[tokio::test]
+async fn batch_task_results_share_one_journal_commit() {
+    let system = ActorSystem::new();
+    let actor_id = ActorId::from("wf-actor-batch-commit");
+    let event_log = Arc::new(MemoryEventLog::default());
+    let orchestrator = spawn_workflow_actor(&system, &actor_id, event_log.clone()).await;
+
+    let wf_id = WorkflowId::from("wf-batch-commit");
+    let mut dag = Dag::new();
+    for id in ["a", "b", "c", "d"] {
+        dag.add_node(make_node(id, "task")).unwrap();
+    }
+    orchestrator
+        .submit_dag(wf_id.clone(), dag, None, None)
+        .await
+        .unwrap();
+    // submit_dag 本身只落一个批次；以下只统计完成侧的新增批次。
+    let commits_before = event_log.batch_appends();
+
+    let results: Vec<(WorkflowId, TaskId, TaskOutcome, u32, ResultSource)> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|id| {
+            (
+                wf_id.clone(),
+                TaskId::from(*id),
+                TaskOutcome::Completed(vec![1u8]),
+                0u32,
+                ResultSource::Local,
+            )
+        })
+        .collect();
+    let response = system
+        .call(
+            &actor_id,
+            workflow_methods::ON_TASK_RESULTS_BATCH,
+            encode(&results).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let verdicts: Vec<Option<crate::runtime::workflow::FailureOutcome>> =
+        decode(&response.payload).unwrap();
+    assert_eq!(verdicts.len(), 4, "响应必须与输入等长");
+
+    assert_eq!(
+        event_log.batch_appends(),
+        commits_before + 1,
+        "整批完成事件必须只落一次 journal"
+    );
+
+    let topic = format!("workflow:{}", wf_id.as_str());
+    let events: Vec<JournalEvent> = event_log
+        .read_after(&topic, None)
+        .unwrap()
+        .into_iter()
+        .map(|entry| postcard::from_bytes(&entry.payload).unwrap())
+        .collect();
+    let completed = events
+        .iter()
+        .filter(|event| matches!(event, JournalEvent::TaskCompleted { .. }))
+        .count();
+    assert_eq!(completed, 4, "四条 TaskCompleted 必须全部入历史");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Completed { .. })),
+        "工作流终态事件必须与整批完成同批落盘"
+    );
+}
+
+/// 批量完成 + `completed_retention_count = 0`：暂存终态事件必须在淘汰前落盘。
+///
+/// 若批次末尾才 flush，`Completed` 会在 `Evicted` 与 `hide_topic` 之后追加，
+/// 重写序号键把已淘汰 topic 重新暴露给恢复扫描；topic 内最后一条事件也会变成
+/// `Completed` 而不是墓碑。
+#[tokio::test]
+async fn batch_completion_with_immediate_eviction_keeps_topic_hidden() {
+    let system = ActorSystem::new();
+    let actor_id = ActorId::from("wf-actor-batch-evict");
+    let event_log = Arc::new(MemoryEventLog::default());
+    let mut config = crate::common::ActantConfig::default();
+    config.workflow.completed_retention_count = 0;
+    let orchestrator = Orchestrator::new()
+        .with_config(config)
+        .with_event_log(event_log.clone());
+    let orchestrator_handle = orchestrator.clone();
+    system
+        .spawn(actor_id.clone(), WorkflowActor::new(orchestrator))
+        .await
+        .unwrap();
+
+    let wf_id = WorkflowId::from("wf-batch-evict");
+    let mut dag = Dag::new();
+    dag.add_node(make_node("only", "only")).unwrap();
+    orchestrator_handle
+        .submit_dag(wf_id.clone(), dag, None, None)
+        .await
+        .unwrap();
+
+    let results: Vec<(WorkflowId, TaskId, TaskOutcome, u32, ResultSource)> = vec![(
+        wf_id.clone(),
+        TaskId::from("only"),
+        TaskOutcome::Completed(vec![1u8]),
+        0u32,
+        ResultSource::Local,
+    )];
+    let response = system
+        .call(
+            &actor_id,
+            workflow_methods::ON_TASK_RESULTS_BATCH,
+            encode(&results).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+
+    let topic = format!("workflow:{}", wf_id.as_str());
+    assert!(
+        !event_log.list_topics().unwrap().contains(&topic),
+        "淘汰后 topic 必须保持隐藏，暂存终态事件不得在 hide 之后追加"
+    );
+    let events: Vec<JournalEvent> = event_log
+        .read_after(&topic, None)
+        .unwrap()
+        .into_iter()
+        .map(|entry| postcard::from_bytes(&entry.payload).unwrap())
+        .collect();
+    assert!(
+        matches!(events.last(), Some(JournalEvent::Evicted { .. })),
+        "墓碑必须是 topic 内最后一条事件，实际: {:?}",
+        events.last()
+    );
+}
+
+/// 批量增量加入节点：一次 actor 调用只落一个 journal 批次。
+#[tokio::test]
+async fn batch_add_nodes_share_one_journal_commit() {
+    let system = ActorSystem::new();
+    let actor_id = ActorId::from("wf-actor-add-nodes");
+    let event_log = Arc::new(MemoryEventLog::default());
+    let orchestrator = spawn_workflow_actor(&system, &actor_id, event_log.clone()).await;
+
+    let wf_id = WorkflowId::from("wf-add-nodes");
+    orchestrator
+        .submit(wf_id.clone(), Dag::new())
+        .await
+        .unwrap();
+    let commits_before = event_log.batch_appends();
+
+    let nodes: Vec<(DagNode, Vec<TaskId>)> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|id| (make_node(id, "task"), Vec::new()))
+        .collect();
+    let response = system
+        .call(
+            &actor_id,
+            workflow_methods::ADD_NODES,
+            encode(&(wf_id.clone(), nodes)).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let outcomes: Vec<crate::runtime::workflow::orchestrator::types::AddNodeOutcome> =
+        decode(&response.payload).unwrap();
+    assert_eq!(outcomes.len(), 4, "响应必须与输入等长");
+    assert!(
+        outcomes.iter().all(|outcome| matches!(
+            outcome,
+            crate::runtime::workflow::orchestrator::types::AddNodeOutcome::Created {
+                ready: Some(_)
+            }
+        )),
+        "四个根节点都应在同一批内就绪"
+    );
+
+    assert_eq!(
+        event_log.batch_appends(),
+        commits_before + 1,
+        "整批节点必须只落一次 journal"
+    );
+    let counts = count_events(&event_log, &wf_id);
+    assert_eq!(counts.get("NodeAdded"), Some(&4));
+    assert_eq!(counts.get("Started"), Some(&1), "工作流只自动启动一次");
+    assert_eq!(counts.get("StartedAt"), Some(&1));
+}
+
+/// 批量加入的节点全部是重放命中：不写 journal、不标脏，逐项返回历史状态。
+#[tokio::test]
+async fn batch_add_nodes_replay_hits_skip_journal() {
+    let system = ActorSystem::new();
+    let actor_id = ActorId::from("wf-actor-add-nodes-replay");
+    let event_log = Arc::new(MemoryEventLog::default());
+    let orchestrator = spawn_workflow_actor(&system, &actor_id, event_log.clone()).await;
+
+    let wf_id = WorkflowId::from("wf-add-nodes-replay");
+    orchestrator
+        .submit(wf_id.clone(), Dag::new())
+        .await
+        .unwrap();
+    let nodes: Vec<(DagNode, Vec<TaskId>)> = vec![
+        (make_node("a", "task"), Vec::new()),
+        (make_node("b", "task"), Vec::new()),
+    ];
+    orchestrator.add_nodes(&wf_id, nodes.clone()).await.unwrap();
+    let commits_before = event_log.batch_appends();
+
+    let outcomes = orchestrator.add_nodes(&wf_id, nodes).await.unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|outcome| matches!(
+        outcome,
+        crate::runtime::workflow::orchestrator::types::AddNodeOutcome::Existing { .. }
+    )));
+    assert_eq!(
+        event_log.batch_appends(),
+        commits_before,
+        "全量重放命中不得新增 journal 批次"
+    );
+}
+
+/// 批量内重复 id 在登记前整批拒绝，不留下半批节点。
+#[tokio::test]
+async fn batch_add_nodes_rejects_duplicate_ids_atomically() {
+    let system = ActorSystem::new();
+    let actor_id = ActorId::from("wf-actor-add-nodes-dup");
+    let event_log = Arc::new(MemoryEventLog::default());
+    let orchestrator = spawn_workflow_actor(&system, &actor_id, event_log).await;
+
+    let wf_id = WorkflowId::from("wf-add-nodes-dup");
+    orchestrator
+        .submit(wf_id.clone(), Dag::new())
+        .await
+        .unwrap();
+    let duplicate = vec![
+        (make_node("a", "task"), Vec::new()),
+        (make_node("a", "task"), Vec::new()),
+    ];
+    let err = orchestrator.add_nodes(&wf_id, duplicate).await.unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate task id"),
+        "重复 id 必须显性拒绝，实际: {err}"
+    );
+    let dag = orchestrator
+        .get_dag(&wf_id)
+        .expect("workflow must still exist");
+    assert_eq!(dag.node_count(), 0, "拒绝的批次不得留下任何节点");
 }

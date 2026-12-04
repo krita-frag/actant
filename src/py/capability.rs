@@ -20,8 +20,8 @@ use actant_core::common::ActantError;
 use actant_core::runtime::capability::{CapabilityRuntime, StoreReq};
 
 use super::error::actant_error_to_pyerr;
-use super::gil_thread::GilThread;
-use super::types::{bytes_response, extract_storereq, future_into_py_iter, FutureResultToPy};
+use super::thread::GilThread;
+use super::types::{bytes_response, extract_storereq, future_into_py_iter};
 
 const STORE: &str = "Store";
 
@@ -107,6 +107,11 @@ impl PyCapabilityRuntime {
     }
 
     /// `Store` 异步 perform：返回 `asyncio.Future`，不阻塞 Python 主线程。
+    ///
+    /// future 只产出纯 Rust 字节结果；`PyBytes` 编码由 `future_into_py_iter`
+    /// 的 encode 闭包在已持 GIL 的执行点完成——tokio future 内零
+    /// `Python::attach`（解释器收尾期 attach 会 abort 进程，且长持 GIL 会
+    /// 挂起整个 tokio worker）。
     #[pyo3(signature = (name, request))]
     fn perform_async<'py>(
         &self,
@@ -117,25 +122,30 @@ impl PyCapabilityRuntime {
         let req = decode_store_request(name, request)?;
         let inner = self.inner.clone();
         let tokio_handle = self.tokio.handle().clone();
-        future_into_py_iter(py, tokio_handle, &self.gil_thread, async move {
-            let _t = Instant::now();
-            let response = inner.perform_store(req).await;
-            tracing::trace!(
-                cap = STORE,
-                ms = _t.elapsed().as_millis() as u64,
-                "dispatch_perform_async"
-            );
-            Python::attach(|py| match encode_store_response(py, response) {
-                Ok(v) => FutureResultToPy::Value(v.unbind()),
-                Err(e) => FutureResultToPy::Err(e),
-            })
-        })
+        future_into_py_iter(
+            py,
+            tokio_handle,
+            &self.gil_thread,
+            async move {
+                let _t = Instant::now();
+                let response = inner.perform_store(req).await;
+                tracing::trace!(
+                    cap = STORE,
+                    ms = _t.elapsed().as_millis() as u64,
+                    "dispatch_perform_async"
+                );
+                response
+            },
+            |py, response| encode_store_response(py, response).map(|v| v.unbind()),
+            None,
+        )
     }
 
     /// 批量 `Store` 异步 perform：返回 resolve 为结果列表的 `asyncio.Future`。
     ///
     /// 单次 Python→Rust 边界穿越 + tokio `join_all` 并发执行；单个失败不中断
-    /// 批量，失败项在结果列表对应位置为 `Exception` 实例。
+    /// 批量，失败项在结果列表对应位置为 `Exception` 实例。列表组装在 encode
+    /// 闭包内一次 GIL 获取完成（逐项 attach 会产生 N+1 次 GIL 往返）。
     #[pyo3(signature = (items))]
     fn perform_batch_async<'py>(
         &self,
@@ -165,44 +175,43 @@ impl PyCapabilityRuntime {
 
         let inner = self.inner.clone();
         let tokio_handle = self.tokio.handle().clone();
-        future_into_py_iter(py, tokio_handle, &self.gil_thread, async move {
-            let futures = requests.into_iter().map(|req| {
-                let inner = inner.clone();
-                async move {
-                    let _t = Instant::now();
-                    let response = inner.perform_store(req).await;
-                    tracing::trace!(
-                        cap = STORE,
-                        ms = _t.elapsed().as_millis() as u64,
-                        "dispatch_perform_batch_async item"
-                    );
-                    Python::attach(|py| match encode_store_response(py, response) {
-                        Ok(v) => FutureResultToPy::Value(v.unbind()),
-                        Err(e) => FutureResultToPy::Err(e),
-                    })
-                }
-            });
-            let results: Vec<FutureResultToPy> = futures::future::join_all(futures).await;
-            Python::attach(|py| {
+        future_into_py_iter(
+            py,
+            tokio_handle,
+            &self.gil_thread,
+            async move {
+                // 逐项只产出纯 Rust 字节结果，join_all 并发执行。
+                let futures = requests.into_iter().map(|req| {
+                    let inner = inner.clone();
+                    async move {
+                        let _t = Instant::now();
+                        let response = inner.perform_store(req).await;
+                        tracing::trace!(
+                            cap = STORE,
+                            ms = _t.elapsed().as_millis() as u64,
+                            "dispatch_perform_batch_async item"
+                        );
+                        response
+                    }
+                });
+                futures::future::join_all(futures).await
+            },
+            |py, results| {
                 let out = PyList::empty(py);
                 for result in results {
                     match result {
-                        FutureResultToPy::Value(v) => {
-                            if let Err(e) = out.append(v.bind(py)) {
-                                return FutureResultToPy::Err(e);
-                            }
-                        }
-                        FutureResultToPy::Err(e) => {
-                            let exc = e.value(py).clone();
-                            if let Err(e2) = out.append(&exc) {
-                                return FutureResultToPy::Err(e2);
-                            }
+                        Ok(None) => out.append(py.None().into_bound(py))?,
+                        Ok(Some(data)) => out.append(bytes_response(py, data)?)?,
+                        Err(e) => {
+                            let exc = actant_error_to_pyerr(e).value(py).clone();
+                            out.append(&exc)?;
                         }
                     }
                 }
-                FutureResultToPy::Value(out.into_any().unbind())
-            })
-        })
+                Ok(out.into_any().unbind())
+            },
+            None,
+        )
     }
 }
 

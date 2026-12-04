@@ -34,19 +34,29 @@ pub(super) fn result_key(wf_id: &WorkflowId) -> String {
     with_prefix(STORE_KEY_RESULT, wf_id)
 }
 
-/// 单任务结果分槽键：`{TASK_RESULT}{workflow_id}:{task_id}`。
+/// 单任务结果分槽键：`{TASK_RESULT}{wf 字节数}:{workflow_id}:{task_id}`。
+///
+/// workflow_id 带长度前缀，见 [`task_result_prefix`]：任务的取值空间里没有
+/// 分隔符约定，仅靠尾部 `:` 分隔时 `wf = "a"` 的扫描前缀会命中 `wf = "a:b"`
+/// 的记录（字符串前缀包含）。
 pub(super) fn task_result_key(wf_id: &WorkflowId, task_id: &TaskId) -> String {
     format!(
-        "{}{}:{}",
+        "{}{}:{}:{}",
         STORE_KEY_TASK_RESULT,
+        wf_id.as_str().len(),
         wf_id.as_str(),
         task_id.as_str()
     )
 }
 
-/// 某工作流全部结果分槽的扫描前缀（含分隔冒号，避免 id 前缀混淆）。
+/// 某工作流全部结果分槽的扫描前缀（带 workflow_id 长度，避免前缀互相包含）。
 pub(super) fn task_result_prefix(wf_id: &WorkflowId) -> String {
-    format!("{}{}:", STORE_KEY_TASK_RESULT, wf_id.as_str())
+    format!(
+        "{}{}:{}:",
+        STORE_KEY_TASK_RESULT,
+        wf_id.as_str().len(),
+        wf_id.as_str()
+    )
 }
 
 pub(super) fn wait_key(wf_id: &WorkflowId) -> String {
@@ -65,4 +75,14 @@ pub(super) fn context_key(wf_id: &WorkflowId) -> String {
 
 pub(super) fn event_seq_key(wf_id: &WorkflowId) -> String {
     with_prefix(STORE_KEY_EVENT_SEQ, wf_id)
+}
+
+/// 工作流 journal topic：`workflow:{id}`。
+///
+/// 前缀取自 [`crate::common::WORKFLOW_TOPIC_PREFIX`]：`workflow_id` 的长度预算
+///（[`crate::common::MAX_WORKFLOW_ID_LEN`]）按同一常量计算，两处各写字面量时
+/// 前缀一改，预算校验就会与实际 topic 脱节。topic 构造收敛在 keys.rs，
+/// 与 Store key 拼法同属「按 workflow_id 定位持久化数据」的单一事实源。
+pub(super) fn workflow_topic(wf_id: &WorkflowId) -> String {
+    format!("{}{}", crate::common::WORKFLOW_TOPIC_PREFIX, wf_id.as_str())
 }

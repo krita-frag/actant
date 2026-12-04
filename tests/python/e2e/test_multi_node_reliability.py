@@ -6,7 +6,7 @@
 1. ``test_node_kill_mid_workflow``：强杀执行节点，幸存节点降级存活且后续
    任务正常收敛（SLA：集群不因单节点死亡而失联）。
 2. ``test_node_kill_inflight_task_terminal_state``：执行节点死亡后在途任务
-   最终到达终态。直提任务（``submit_to``）转发时由 origin 登记租约；执行
+   最终到达终态。直提任务（``submit(target=...)``）转发时由 origin 登记租约；执行
    节点失联后租约立即到期，Worker 递增 ``attempt`` 重新入队并重投到存活
    节点，旧执行的迟到结果按 attempt fencing 丢弃。语义为 at-least-once：
    重投成功则返回结果，重投预算（``crash_failover_max_attempts``）耗尽
@@ -227,11 +227,11 @@ class TestNodeKill:
         with actant.use_runtime(rt):
             # 阶段 1：集群健康，远程 + 本地混合批次全部收敛。
             healthy_remote = [
-                task(_touch_and_sleep).submit_to(
-                    victim.node_id,
+                task(_touch_and_sleep).submit(
                     os.path.join(marker_dir, f"pre-{i}"),
                     0.1,
-                    endpoint_addr=victim.endpoint_addr,
+                    target=victim.node_id,
+                    target_endpoint=victim.endpoint_addr,
                 )
                 for i in range(3)
             ]
@@ -242,8 +242,11 @@ class TestNodeKill:
             # 阶段 2：3 个在途任务落在 victim 上，确认已开跑后强杀。
             inflight_markers = [os.path.join(marker_dir, f"inflight-{i}") for i in range(3)]
             for m in inflight_markers:
-                task(_touch_and_sleep).submit_to(
-                    victim.node_id, m, 30.0, endpoint_addr=victim.endpoint_addr
+                task(_touch_and_sleep).submit(
+                    m,
+                    30.0,
+                    target=victim.node_id,
+                    target_endpoint=victim.endpoint_addr,
                 )
             assert wait_until(
                 lambda: all(_marker_count(m, "start") == 1 for m in inflight_markers),
@@ -279,8 +282,11 @@ class TestNodeKill:
         marker = os.path.join(marker_dir, "inflight")
 
         with actant.use_runtime(rt):
-            handle = task(_touch_and_sleep).submit_to(
-                victim.node_id, marker, 30.0, endpoint_addr=victim.endpoint_addr
+            handle = task(_touch_and_sleep).submit(
+                marker,
+                30.0,
+                target=victim.node_id,
+                target_endpoint=victim.endpoint_addr,
             )
             assert wait_until(lambda: _marker_count(marker, "start") == 1, timeout_s=15.0), (
                 "task did not start on victim node"
@@ -443,7 +449,7 @@ class TestNodeRestartResume:
         2. 已完成任务不重跑——重启前后副作用计数恒为 1。
 
         说明：节点由 ``@flow`` 经 ``add_workflow_node`` 真实派发、结果经
-        ``report_task_result`` 单入口回灌，故本用例按真实执行路径验证跨重启
+        ``report_task_results_batch`` 回灌，故本用例按真实执行路径验证跨重启
         持久性（"缺口补执行 / 重复回灌幂等" 由 ``test_flow_orchestration`` 与
         ``test_flow_ref_chain`` 覆盖）。
         """
@@ -585,7 +591,7 @@ class TestWorkerKillIsolation:
             with actant.use_runtime(rt):
                 h_once = task(_crash_once).submit(crash_once_marker)
                 h_always = task(_crash_always).submit(crash_always_marker)
-                batch = [task(_quick).submit(i) for i in range(4)]
+                handles = [task(_quick).submit(i) for i in range(4)]
 
                 # 1. 崩溃一次 → 重路由成功。
                 assert gather(h_once, timeout=40.0) == ["recovered"], (
@@ -602,7 +608,7 @@ class TestWorkerKillIsolation:
                 assert h_always.state == "failed"
 
                 # 3. 并发批次不受影响，节点存活。
-                assert gather(*batch, timeout=30.0) == [0, 2, 4, 6]
+                assert gather(*handles, timeout=30.0) == [0, 2, 4, 6]
                 followup = task(_quick).submit(100)
                 assert gather(followup, timeout=20.0) == [200]
 

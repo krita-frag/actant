@@ -1,7 +1,8 @@
 """公共 Runtime 配置构建器。
 
 只覆盖常用字段，避免扩展作者直接依赖下划线配置类；高级字段仍可直接使用
-``_ActantConfig``。本模块不新增运行时语义。
+``_ActantConfig``。所有字段与校验最终汇聚到
+``actant._internal.config.build_actant_config``，本模块只做链式收集。
 """
 
 from __future__ import annotations
@@ -9,10 +10,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from actant.actant import _ActantConfig, _NetworkConfig
-
-_ROLES = frozenset({"both", "orchestrator", "worker"})
-_SCHEDULERS = frozenset({"fifo", "priority"})
+from actant._internal.config import (
+    build_actant_config,
+    validate_quotas,
+    validate_role,
+    validate_scheduler,
+)
+from actant._internal.pool import Pool, validate_pools
+from actant.actant import _ActantConfig, _FailoverConfig, _NetworkConfig, _StoreConfig
 
 
 class RuntimeConfigBuilder:
@@ -21,24 +26,40 @@ class RuntimeConfigBuilder:
     def __init__(self) -> None:
         self._payload_signing_key = ""
         self._require_payload_signing = False
+        self._production = False
         self._role: str | None = None
         self._labels: dict[str, str] | None = None
         self._quotas: dict[str, int] | None = None
         self._network: dict[str, Any] | None = None
-        self._max_concurrent_tasks: int | None = None
+        self._failover: dict[str, Any] | None = None
+        self._store: dict[str, Any] | None = None
+        self._pools: tuple[Pool, ...] | None = None
+        self._submit_only = False
+        self._starvation_timeout_ms: int | None = None
+        self._crash_failover_max_attempts: int | None = None
         self._scheduler: str | None = None
 
     def signing(self, key: str, *, required: bool = False) -> RuntimeConfigBuilder:
-        """设置 payload 签名密钥与是否强制要求签名。"""
+        """设置 payload 签名密钥；``required=True`` 套用生产硬约束
+        （等价 ``Runtime.production()``：成员 allowlist、记录 MAC 必开）。
+
+        只想要核心侧「密钥必须非空」这一条校验时，用
+        :meth:`require_payload_signing`。
+        """
         self._payload_signing_key = str(key)
-        self._require_payload_signing = bool(required)
+        if required:
+            self._require_payload_signing = True
+            self._production = True
+        return self
+
+    def require_payload_signing(self) -> RuntimeConfigBuilder:
+        """强制要求非空 payload 签名密钥（核心侧校验），不附带生产成员约束。"""
+        self._require_payload_signing = True
         return self
 
     def role(self, role: str) -> RuntimeConfigBuilder:
         """设置节点角色：``both`` / ``orchestrator`` / ``worker``。"""
-        if role not in _ROLES:
-            raise ValueError(f"unknown role {role!r}: expected one of {sorted(_ROLES)}")
-        self._role = role
+        self._role = validate_role(role)
         return self
 
     def labels(self, labels: Mapping[str, str]) -> RuntimeConfigBuilder:
@@ -48,10 +69,7 @@ class RuntimeConfigBuilder:
 
     def quotas(self, quotas: Mapping[str, int]) -> RuntimeConfigBuilder:
         """设置节点命名配额容量（整表覆盖）。"""
-        copied = {str(key): int(value) for key, value in quotas.items()}
-        if any(value < 0 for value in copied.values()):
-            raise ValueError("quota values must be non-negative")
-        self._quotas = copied
+        self._quotas = validate_quotas(quotas)
         return self
 
     def network(self, **kwargs: Any) -> RuntimeConfigBuilder:
@@ -59,54 +77,80 @@ class RuntimeConfigBuilder:
         self._network = dict(kwargs)
         return self
 
-    def worker(self, *, max_concurrent_tasks: int) -> RuntimeConfigBuilder:
-        """设置本地最大并发任务数。"""
-        if max_concurrent_tasks < 0:
-            raise ValueError("max_concurrent_tasks must be non-negative")
-        self._max_concurrent_tasks = max_concurrent_tasks
+    def failover(self, **kwargs: Any) -> RuntimeConfigBuilder:
+        """设置 failover 配置；参数与 ``_FailoverConfig`` 构造签名一致
+        （心跳间隔、故障判定超时等）。"""
+        self._failover = dict(kwargs)
+        return self
+
+    def store(self, **kwargs: Any) -> RuntimeConfigBuilder:
+        """设置本地存储配置；参数与 ``_StoreConfig`` 构造签名一致（如 ``data_dir``）。"""
+        self._store = dict(kwargs)
+        return self
+
+    def pools(self, *pools: Pool) -> RuntimeConfigBuilder:
+        """声明本地执行池（整组覆盖）。
+
+        每个池是一个独立的进程池；池名同时是节点配额键，任务通过
+        ``submit(..., pool=...)`` 选中执行池。必须包含
+        :meth:`Pool.default`——未声明 ``pool=`` 的任务在那里执行。
+        """
+        self._pools = validate_pools(pools)
+        return self
+
+    def submit_only(self) -> RuntimeConfigBuilder:
+        """声明纯提交节点：不执行本地任务（``max_concurrent_tasks = 0``）。
+
+        与 :meth:`pools` 互斥；需要本地执行时用
+        ``pools(Pool.default(workers=N))``。
+        """
+        self._submit_only = True
+        return self
+
+    def starvation_timeout(self, timeout_ms: int) -> RuntimeConfigBuilder:
+        """设置放置请求的饥饿超时（毫秒）；超时后该任务按路由语义失败。"""
+        self._starvation_timeout_ms = timeout_ms
+        return self
+
+    def crash_failover(self, max_attempts: int) -> RuntimeConfigBuilder:
+        """设置崩溃工作流被其他节点接管的尝试上限。"""
+        self._crash_failover_max_attempts = max_attempts
         return self
 
     def scheduler(self, name: str) -> RuntimeConfigBuilder:
         """设置内置调度器：``priority`` / ``fifo``。"""
-        if name not in _SCHEDULERS:
-            raise ValueError(f"unknown scheduler {name!r}: expected one of {sorted(_SCHEDULERS)}")
-        self._scheduler = name
+        self._scheduler = validate_scheduler(name)
         return self
 
     def build(self) -> _ActantConfig:
         """构造 PyO3 配置对象。
 
-        用户开启生产约束（``signing(required=True)``，即
-        ``require_payload_signing=True``）时套用与 ``Runtime.production()``
-        相同的生产安全硬约束——两条装配路径共用
-        ``_validate_production_safety``，校验集合不得漂移。
-
-        Raises:
-            ValueError: 角色 / 调度器 / 配额非法。
-            ConfigError: 生产约束开启但 signing key 为空，或
-                ``allowed_peer_ids`` / ``require_signed_records`` 不满足生产
-                语义（与 ``Runtime.production()`` 同一约束集合）。
+        ``signing(required=True)`` 时套用与 ``Runtime.production()`` 相同的
+        生产安全硬约束，校验实现唯一收敛在 ``build_actant_config``；
+        ``submit_only()`` 与 ``pools()`` 互斥，在构建器内早失败。
         """
         network = _NetworkConfig(**self._network) if self._network is not None else None
-        if self._require_payload_signing:
-            from actant._internal.runtime import _validate_production_safety
-
-            _validate_production_safety(
-                self._payload_signing_key,
-                allowed_peer_ids=network.allowed_peer_ids if network is not None else None,
-                require_signed_records=(
-                    bool(network.require_signed_records) if network is not None else False
-                ),
-            )
-        return _ActantConfig(
-            self._payload_signing_key,
+        failover = (
+            _FailoverConfig(**self._failover) if self._failover is not None else None
+        )
+        store = _StoreConfig(**self._store) if self._store is not None else None
+        if self._submit_only and self._pools is not None:
+            raise ValueError("submit_only() cannot be combined with pools()")
+        return build_actant_config(
+            payload_signing_key=self._payload_signing_key,
             network=network,
-            max_concurrent_tasks=self._max_concurrent_tasks,
+            failover=failover,
+            store=store,
+            max_concurrent_tasks=0 if self._submit_only else None,
+            starvation_timeout_ms=self._starvation_timeout_ms,
+            crash_failover_max_attempts=self._crash_failover_max_attempts,
             scheduler=self._scheduler,
             require_payload_signing=self._require_payload_signing,
-            node_labels=self._labels,
-            node_quotas=self._quotas,
             role=self._role,
+            labels=self._labels,
+            quotas=self._quotas,
+            worker_pools=self._pools,
+            production=self._production,
         )
 
 

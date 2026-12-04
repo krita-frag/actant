@@ -2,7 +2,7 @@
 #
 # ⚠️ Deliberate choice：本 workflow **不做阈值断言**（无自动回归失败）。
 # CI 共享 runner 的 CPU/噪声方差远大于真实性能回归幅度，硬阈值必然产生
-# 大量假阳性/假阴性。0.3.1（PLAN.md H8）裁决：先记录数字、留存 artifact
+# 大量假阳性/假阴性。取舍是：先记录数字、留存 artifact
 # 供人工跨 run 对比；待基线在固定机型/自托管 runner 上稳定后，再引入
 # 回归阈值门禁（届时替换 judge 步骤为比较逻辑）。
 name: Bench

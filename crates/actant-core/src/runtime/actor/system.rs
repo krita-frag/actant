@@ -16,8 +16,7 @@ use crate::common::{
     ActorMessageResult, ActorStatus, NodeId, Result,
 };
 use crate::runtime::actor::mailbox::MailboxRegistry;
-use crate::runtime::actor::runtime::{Actor, ActorContext};
-use crate::runtime::events::{EventTap, TapEvent};
+use crate::runtime::actor::traits::{Actor, ActorContext};
 
 /// 单次 actor 调用的默认上限。
 ///
@@ -60,22 +59,9 @@ struct RunningActor {
     ctx: ActorContext,
     rx: mpsc::Receiver<ActorMessage>,
     cancel_rx: watch::Receiver<bool>,
-    tap: EventTap,
 }
 
 impl RunningActor {
-    /// 发布不可恢复的 Actor 生命周期错误到观测 tap。
-    ///
-    /// 描述 panic / 状态机非法转换等需要外部介入的错误；常规消息失败不发布
-    /// 事件，由 `tracing::error!` 与 `inc_actors_failed` 指标承载可观测性。
-    fn emit_lifecycle_error(&self, error: String) {
-        let actor_id = self.actor_id.clone();
-        self.tap.publish(TapEvent::ActorLifecycleError {
-            actor_id,
-            error: std::sync::Arc::from(error.as_str()),
-        });
-    }
-
     async fn run(mut self) {
         if let Err(e) = self.ctx.transition(ActorStatus::Running) {
             tracing::error!(
@@ -162,8 +148,6 @@ impl RunningActor {
         reply_tx: Option<oneshot::Sender<ActorMessageResult>>,
     ) {
         tracing::error!(actor = %self.actor_id.0, "actor panicked in handle_message");
-        // panic 是不可恢复错误，独立公告到 ActorLifecycleError 供外部介入。
-        self.emit_lifecycle_error("actor panicked in handle_message".to_string());
         // 仅计入失败次数，不动 active_actors：panic 被 catch_unwind 拦截后
         // actor 继续运行，active_actors 的扣减只在 cleanup 时发生一次。
         crate::metrics::inc_actors_failed();
@@ -189,7 +173,6 @@ impl RunningActor {
         match result {
             Err(_) => {
                 tracing::error!("actor {} panicked in on_stop", self.actor_id.0);
-                self.emit_lifecycle_error("actor panicked in on_stop".to_string());
             }
             Ok(Err(e)) => {
                 tracing::warn!("actor {} on_stop error: {}", self.actor_id.0, e);
@@ -233,7 +216,6 @@ pub struct ActorSystem {
     /// 串行化 spawn 的 check → reserve → insert，避免并发 spawn 同 id。
     spawn_lock: tokio::sync::Mutex<()>,
     registry: MailboxRegistry,
-    pub(crate) tap: EventTap,
     node_id: Option<NodeId>,
     pub(crate) config: ActorConfig,
     /// `call` 的等待上限；见 [`DEFAULT_CALL_TIMEOUT`]。
@@ -247,24 +229,18 @@ impl ActorSystem {
             spawning: DashMap::new(),
             spawn_lock: tokio::sync::Mutex::new(()),
             registry: MailboxRegistry::new(),
-            tap: EventTap::new(),
             node_id: None,
             config: ActorConfig::default(),
             call_timeout: DEFAULT_CALL_TIMEOUT,
         }
     }
 
-    pub fn with_config(mut self, mut config: ActorConfig) -> Self {
-        // 钳制而非信任调用方：tokio `mpsc::channel(0)` 会 assert panic
-        // （违反"库代码不 panic"）。builder 路径的 validate 已拒绝 0，此处
-        // 兜住绕过 RuntimeBuilder 直用 ActorSystem 的嵌入方。
-        if config.mailbox_capacity == 0 {
-            tracing::warn!(
-                "mailbox_capacity=0 is invalid; falling back to default {}",
-                ActorConfig::default().mailbox_capacity
-            );
-            config.mailbox_capacity = ActorConfig::default().mailbox_capacity;
-        }
+    /// 设置 actor 系统配置。
+    ///
+    /// 非零校验不在此处完成：`with_config` 无返回值，无法报告非法配置。
+    /// `mailbox_capacity == 0` 由 [`Self::spawn`] 在建立 mailbox 之前 fail-closed
+    /// 拒绝（`mpsc::channel(0)` 会 assert panic），而不是静默替换调用方配置。
+    pub fn with_config(mut self, config: ActorConfig) -> Self {
         self.config = config;
         self
     }
@@ -281,15 +257,9 @@ impl ActorSystem {
         self
     }
 
-    /// 注入共享的观测 tap，使 Actor 生命周期事件流向系统其他模块。
-    ///
-    /// 订阅应在 `with_tap` 之后建立（tap 默认实例上无订阅者时 publish 为
-    /// no-op，不会报错）。
-    pub fn with_tap(mut self, tap: EventTap) -> Self {
-        self.tap = tap;
-        self
-    }
-
+    /// 查看构造时绑定的节点 id。仅测试构建编译（本 crate 单测或
+    /// `test-support` feature）：生产路径经 Runtime 的 node_id 读取。
+    #[cfg(any(test, feature = "test-support"))]
     pub fn node_id(&self) -> Option<&NodeId> {
         self.node_id.as_ref()
     }
@@ -299,6 +269,15 @@ impl ActorSystem {
     }
 
     async fn spawn_boxed(&self, actor_id: ActorId, mut actor: Box<dyn Actor>) -> Result<()> {
+        // 非零校验必须发生在任何预留与 `on_start` 之前：`with_config` 无返回值
+        // 无法在构造期报错，而 `mpsc::channel(0)` 会 assert panic（违反
+        // "库代码不 panic"）。直接复用 `ActorSystem` 的嵌入方在这里拿到明确
+        // 配置错误，而不是静默替换其显式配置。
+        if self.config.mailbox_capacity == 0 {
+            return Err(ActantError::Config(
+                "actor.mailbox_capacity must be non-zero".into(),
+            ));
+        }
         // check → reserve 必须在同一临界区完成：on_start 是 await 点，
         // 若先查后等再插入，两个并发 spawn 会同时通过判重并互相覆盖
         // mailbox / actors 条目，留下一个不可达但仍运行的 actor 任务。
@@ -337,7 +316,6 @@ impl ActorSystem {
             ctx,
             rx,
             cancel_rx,
-            tap: self.tap.clone(),
         };
 
         let task = tokio::spawn(async move {
@@ -369,10 +347,6 @@ impl ActorSystem {
         match catch_result {
             Err(_) => {
                 tracing::error!("actor {} panicked in on_start", actor_id.as_str());
-                self.emit_lifecycle_error(
-                    actor_id.clone(),
-                    "actor panicked in on_start".to_string(),
-                );
                 Err(ActantError::Actor(format!(
                     "actor {} panicked in on_start",
                     actor_id.as_str()
@@ -394,7 +368,7 @@ impl ActorSystem {
         self.registry.send(actor_id, msg).await
     }
 
-    /// 发送消息并等待应答，等待上限为 [`DEFAULT_CALL_TIMEOUT`]。
+    /// 发送消息并等待应答，等待上限为 `DEFAULT_CALL_TIMEOUT`。
     ///
     /// 超时返回 [`ActantError::Timeout`]；actor 自身的业务失败仍封在
     /// `Ok(ActorMessageResult { error: Some(..) })` 内——两者语义不同，
@@ -439,10 +413,9 @@ impl ActorSystem {
         // 已知窗口：stop 的 remove/cleanup 与并发 spawn 同 id 交错时，
         // cleanup 可能注销新注册的 mailbox（新 actor 报 "not found"）。
         // 不加锁的原因：spawn/stop 的锁互斥会与 on_stop 内经本 system 的
-        // spawn/stop 互等（死锁，曾被尝试并回退——builder 的
-        // leases_persist_and_expire 回归钉住）。仓库内无生产 respawn 路径
-        // （stop 仅存在于 shutdown），窗口为理论性；监督式 respawn 若成为
-        // 真实用例，应引入代际编号而非粗粒度锁。
+        // spawn/stop 互等（死锁）。仓库内无生产 respawn 路径（stop 仅存在于
+        // shutdown），窗口为理论性；监督式 respawn 若成为真实用例，应引入
+        // 代际编号而非粗粒度锁。
         if let Some(entry) = self.actors.get(actor_id) {
             // cancel.send 失败仅当 task 已完成 drop 了 cancel receiver；
             // 此时 timeout 包裹的 task.await 会立即返回。
@@ -475,18 +448,6 @@ impl ActorSystem {
     fn cleanup_actor(&self, actor_id: &ActorId) {
         self.registry.unregister(actor_id);
         tracing::debug!(actor = %actor_id.0, "actor cleaned up");
-    }
-
-    /// 发布不可恢复的 Actor 生命周期错误到观测 tap。
-    ///
-    /// 用于 `run_actor_on_start` 等 spawn 前路径拦截到的 panic——这些路径
-    /// RunningActor 尚未构造，无法用其 `emit_lifecycle_error`，由 ActorSystem
-    /// 直接发布。
-    pub(crate) fn emit_lifecycle_error(&self, actor_id: ActorId, error: String) {
-        self.tap.publish(TapEvent::ActorLifecycleError {
-            actor_id,
-            error: std::sync::Arc::from(error.as_str()),
-        });
     }
 
     /// 列出当前注册的全部 actor id。

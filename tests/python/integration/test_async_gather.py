@@ -1,4 +1,4 @@
-"""异步面集成测试：``actant.gather`` / ``actant.perform_batch`` / ``AsyncResult.__await__``。"""
+"""异步面集成测试：``actant.gather`` / ``actant.perform_batch`` / ``Future.__await__``。"""
 
 from __future__ import annotations
 
@@ -22,8 +22,8 @@ def _fail() -> None:
 
 
 @pytest.mark.integration
-class TestAsyncResultAwait:
-    """``AsyncResult.__await__`` 使任务句柄可直接 ``await``。"""
+class TestFutureAwait:
+    """``Future.__await__`` 使任务句柄可直接 ``await``。"""
 
     def test_await_single_handle(self) -> None:
         with actant.Runtime():
@@ -47,6 +47,35 @@ class TestAsyncResultAwait:
 
             results = asyncio.run(main())
             assert results == [3, 7]
+
+    def test_await_submission_returns_results(self) -> None:
+        """``await submission`` 一次等待整组，按提交顺序返回结果。"""
+        with actant.Runtime():
+            submission = _add.map([1, 3], [2, 4])
+
+            async def main():
+                return await submission
+
+            assert asyncio.run(main()) == [3, 7]
+
+    def test_await_empty_submission_returns_empty_list(self) -> None:
+        with actant.Runtime():
+            submission = _add.map([])
+
+            async def main():
+                return await submission
+
+            assert asyncio.run(main()) == []
+
+    def test_async_iterate_submission(self) -> None:
+        """``async for`` 按提交顺序逐个异步取结果。"""
+        with actant.Runtime():
+            submission = _add.map([1, 3], [2, 4])
+
+            async def main():
+                return [value async for value in submission]
+
+            assert asyncio.run(main()) == [3, 7]
 
 
 @pytest.mark.integration
@@ -169,6 +198,34 @@ class TestPerformBatchAsync:
             results = asyncio.run(main())
         assert results[0] is None
         assert results[1] == "py:a"
+
+    def test_invalid_rust_request_is_isolated_per_item(self) -> None:
+        """非法请求不得让整批失败：只影响自己的结果位置。"""
+        with actant.Runtime():
+
+            async def main():
+                return await actant.perform_batch(
+                    [
+                        ("Store", StoreReq(op="get", key=b"pb-missing")),
+                        ("Store", StoreReq(op="get", key="not-bytes")),
+                    ]
+                )
+
+            results = asyncio.run(main())
+        assert results[0] is None
+        assert isinstance(results[1], Exception)
+
+    def test_invalid_rust_request_is_isolated_per_item_sync(self) -> None:
+        """同步路径与异步路径对非法请求的隔离语义一致。"""
+        with actant.Runtime():
+            results = actant.perform_batch(
+                [
+                    ("Store", StoreReq(op="get", key=b"pb-missing")),
+                    ("Store", StoreReq(op="get", key="not-bytes")),
+                ]
+            )
+        assert results[0] is None
+        assert isinstance(results[1], Exception)
 
 
 @pytest.mark.integration

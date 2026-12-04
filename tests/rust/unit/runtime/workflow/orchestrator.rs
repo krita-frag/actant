@@ -23,8 +23,8 @@ fn make_node(id: &str, name: &str) -> DagNode {
         retry_policy: None,
         timeout_ms: None,
         priority: 0,
-        tags: Vec::new(),
-        quota: None,
+        placement: Default::default(),
+        inputs: Vec::new(),
     }
 }
 
@@ -76,24 +76,29 @@ async fn submit_registers_workflow_in_state() {
 }
 
 #[tokio::test]
-async fn start_propagates_node_tags_and_quota() {
+async fn start_propagates_node_placement() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-placement");
     let mut dag = Dag::new();
     let mut node = make_node("t1", "root");
-    node.tags = vec!["engine=a".into(), "gpu".into()];
-    node.quota = Some("gpu".into());
+    use crate::common::placement::{Placement, Sexp};
+    let sym = |s: &str| Sexp::Str(s.to_string());
+    let placement = Placement {
+        require: Some(Sexp::List(vec![
+            sym("="),
+            Sexp::List(vec![sym("label"), sym("engine")]),
+            Sexp::Str("a".into()),
+        ])),
+        claim: [("gpu".to_string(), 1u32)].into_iter().collect(),
+        wait_timeout_ms: None,
+    };
+    node.placement = placement.clone();
     dag.add_node(node).unwrap();
 
-    orch.submit(wf.clone(), dag).await.unwrap();
-    let tasks = orch.start(&wf).unwrap();
+    let tasks = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
 
     assert_eq!(tasks.len(), 1);
-    assert_eq!(
-        tasks[0].tags,
-        vec!["engine=a".to_string(), "gpu".to_string()]
-    );
-    assert_eq!(tasks[0].quota.as_deref(), Some("gpu"));
+    assert_eq!(tasks[0].placement, placement);
     assert_eq!(
         crate::common::payload::verify(TEST_SIGNING_KEY, tasks[0].payload.clone()).unwrap(),
         Vec::<u8>::new(),
@@ -102,7 +107,7 @@ async fn start_propagates_node_tags_and_quota() {
 }
 
 /// `adopt_workflow` 在无本地 store 数据时插入占位符（`SlotState::Loading`）。
-/// 占位符应：`has_workflow` 返回 true，但 `start` / `on_task_completed` 返回
+/// 占位符应：`has_workflow` 返回 true，但 `on_task_completed` 返回
 /// `InvalidState` 错误，防止在数据到达前误操作。
 #[tokio::test]
 async fn adopt_workflow_inserts_placeholder_when_no_local_data() {
@@ -116,15 +121,7 @@ async fn adopt_workflow_inserts_placeholder_when_no_local_data() {
     assert!(orch.has_workflow(&wf));
     assert!(!orch.state.is_ready(&wf));
 
-    // start 应拒绝占位符
-    let err = orch.start(&wf).unwrap_err();
-    assert!(
-        matches!(err, crate::common::ActantError::InvalidState(_)),
-        "start on placeholder should return InvalidState, got {:?}",
-        err
-    );
-
-    // on_task_completed 也应拒绝占位符
+    // on_task_completed 应拒绝占位符
     let err = orch
         .on_task_completed(&wf, &TaskId::from("t1"), b"r".to_vec(), None)
         .await
@@ -166,12 +163,13 @@ async fn submit_rejects_ready_workflow_but_allows_placeholder_override() {
 }
 
 #[tokio::test]
-async fn start_returns_root_tasks_and_marks_running() {
+async fn submit_dag_returns_root_tasks_and_marks_running() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-1");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].id, TaskId::from("t1"));
 
@@ -180,18 +178,12 @@ async fn start_returns_root_tasks_and_marks_running() {
 }
 
 #[tokio::test]
-async fn start_returns_error_for_unknown_workflow() {
-    let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
-    let err = orch.start(&WorkflowId::from("nonexistent")).unwrap_err();
-    assert!(matches!(err, crate::common::ActantError::NotFound(_)));
-}
-
-#[tokio::test]
 async fn completing_task_returns_ready_successors() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-1");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     let (ready, terminal) = orch
         .on_task_completed(&wf, &TaskId::from("t1"), b"r1".to_vec(), None)
@@ -209,8 +201,9 @@ async fn completing_task_returns_ready_successors() {
 async fn completing_last_task_signals_workflow_terminal() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-1");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     orch.on_task_completed(&wf, &TaskId::from("t1"), b"r1".to_vec(), None)
         .await
@@ -238,8 +231,9 @@ async fn completing_last_task_signals_workflow_terminal() {
 async fn completing_diamond_join_waits_for_both_predecessors() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-1");
-    orch.submit(wf.clone(), make_diamond_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_diamond_dag(), None, None)
+        .await
+        .unwrap();
 
     // Complete root t1 → t2 and t3 become ready
     let (ready, _) = orch
@@ -268,8 +262,9 @@ async fn completing_diamond_join_waits_for_both_predecessors() {
 async fn cancel_marks_workflow_cancelled() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-1");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     orch.cancel(&wf).await.unwrap();
 
@@ -282,8 +277,9 @@ async fn cancel_marks_workflow_cancelled() {
 async fn fail_workflow_marks_failed_and_preserves_error() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-1");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     orch.fail_workflow(&wf, "ValueError: boom".into())
         .await
@@ -309,8 +305,9 @@ async fn cancel_unknown_workflow_returns_not_found() {
 async fn cancel_propagates_to_running_and_pending_tasks() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-cancel-propagate");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     // t1 已派发在途（Running），t2/t3 尚未派发（Pending，可能已在调度队列）。
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
 
@@ -339,8 +336,9 @@ async fn cancel_broadcasts_cancels_for_all_non_terminal_tasks() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_network(transport.clone());
     let wf = WorkflowId::from("wf-cancel-broadcast");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
 
     orch.cancel(&wf).await.unwrap();
@@ -392,8 +390,9 @@ async fn fail_fast_terminal_broadcasts_cancel_to_running_siblings() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_network(transport.clone());
     let wf = WorkflowId::from("wf-failfast-cancel");
-    orch.submit(wf.clone(), make_diamond_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_diamond_dag(), None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
     orch.complete_task(&wf, &TaskId::from("t1"), b"ok".to_vec(), Some(0))
         .await
@@ -497,10 +496,9 @@ fn new_orchestrator_has_no_store() {
 async fn submit_with_timeout_sets_deadline() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-1");
-    orch.submit_with_timeout_and_invocation(wf.clone(), make_linear_dag(), 30, None)
+    orch.submit_dag(wf.clone(), make_linear_dag(), Some(30), None)
         .await
         .unwrap();
-    orch.start(&wf).unwrap();
 
     // deadline 行为化断言：短 deadline + start 后，超过时限 `is_expired` 必须成立
     // （无 deadline 时永远返回 false，两者可区分）。
@@ -583,16 +581,9 @@ impl Transport for BroadcastCaptureTransport {
     async fn send_direct_request(
         &self,
         _peer_id_str: &str,
-        _request: DirectRequest,
+        _request: &DirectRequest,
     ) -> Result<DirectResponse> {
         Err(ActantError::Internal("not implemented".into()))
-    }
-    async fn send_direct_response(
-        &self,
-        _channel: crate::runtime::network::DirectResponseChannel,
-        _response: DirectResponse,
-    ) -> Result<()> {
-        Ok(())
     }
     async fn discover_peers(&self) -> Result<Vec<PeerId>> {
         Ok(Vec::new())
@@ -618,16 +609,16 @@ async fn workflow_timeout_broadcasts_cancel_when_network_set() {
 
     let wf = WorkflowId::from("wf-timeout");
     // deadline=10ms：start 后立即进入超时。
-    orch.submit_with_timeout_and_invocation(wf.clone(), make_linear_dag(), 10, None)
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), Some(10), None)
         .await
         .unwrap();
     // start 设置 started_at_ms，启动超时计时。
-    let roots = orch.start(&wf).unwrap();
     // 将根任务标记为 Running，使其成为超时时需要取消的运行中任务。
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
 
     // 启动超时监控。
-    let cancel_tx = orch.start_timeout_watcher();
+    let cancel_tx = orch.start_time_watcher();
 
     // 轮询等待广播发生（最多 2s）。
     let mut captured = Vec::new();
@@ -697,13 +688,13 @@ async fn workflow_timeout_self_delivers_cancel_locally() {
         .with_network(transport.clone());
 
     let wf = WorkflowId::from("wf-self-deliver");
-    orch.submit_with_timeout_and_invocation(wf.clone(), make_linear_dag(), 10, None)
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), Some(10), None)
         .await
         .unwrap();
-    let roots = orch.start(&wf).unwrap();
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
 
-    let cancel_tx = orch.start_timeout_watcher();
+    let cancel_tx = orch.start_time_watcher();
 
     let mut injected = Vec::new();
     for _ in 0..200 {
@@ -716,7 +707,7 @@ async fn workflow_timeout_self_delivers_cancel_locally() {
     let _ = cancel_tx.send(true);
 
     // 自投递覆盖全部非终态任务：Running 的 roots[0] 由 watcher 预采集，
-    // Pending 的 t2/t3 由 complete_terminal 统一收口（W3）。
+    // Pending 的 t2/t3 由 complete_terminal 统一收口。
     assert_eq!(
         injected.len(),
         3,
@@ -755,8 +746,10 @@ async fn workflow_tasks_carry_origin_endpoint_addr_when_network_set() {
         .with_network(transport);
 
     let wf = WorkflowId::from("wf-origin-addr");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     assert!(
         !roots.is_empty(),
@@ -782,13 +775,13 @@ async fn workflow_timeout_without_network_marks_failed_without_broadcast() {
         .with_config(config);
 
     let wf = WorkflowId::from("wf-no-net");
-    orch.submit_with_timeout_and_invocation(wf.clone(), make_linear_dag(), 10, None)
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), Some(10), None)
         .await
         .unwrap();
-    let roots = orch.start(&wf).unwrap();
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
 
-    let cancel_tx = orch.start_timeout_watcher();
+    let cancel_tx = orch.start_time_watcher();
 
     // 等待监控至少轮询一次（state_poll_interval_ms=20，等待 100ms 足够）。
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -829,8 +822,7 @@ async fn get_result_returns_packed_group_after_completion() {
 
     let mut dag = Dag::new();
     dag.add_node(make_node("t1", "only")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
 
     orch.on_task_completed(&wf, &TaskId::from("t1"), b"final".to_vec(), None)
         .await
@@ -859,8 +851,7 @@ async fn get_results_orders_by_task_id_deterministically() {
     dag.add_node(make_node("t3", "third")).unwrap();
     dag.add_node(make_node("t1", "first")).unwrap();
     dag.add_node(make_node("t2", "second")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
 
     // 按非字典序完成，排除"提交即排序"的巧合。
     orch.on_task_completed(&wf, &TaskId::from("t2"), b"r2".to_vec(), None)
@@ -881,6 +872,59 @@ async fn get_results_orders_by_task_id_deterministically() {
     );
 }
 
+/// 结果键只由 `pack_group`（TAG_GROUP）写入：解码失败即数据损坏，必须拒绝
+/// 返回，而不是把不可解析的字节当作"单结果"暴露给调用方。
+#[tokio::test]
+async fn get_results_rejects_corrupt_payload() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let wf = WorkflowId::from("wf-get-results-corrupt");
+    store
+        .put_batch(&[(super::keys::result_key(&wf), vec![0x7F, 0x01, 0x02])])
+        .await
+        .unwrap();
+
+    let orch = Orchestrator::new()
+        .with_signing_key(TEST_SIGNING_KEY.to_vec())
+        .with_store(store);
+    assert!(
+        orch.get_results(&wf).await.is_none(),
+        "corrupt result payload must not be surfaced as a single result"
+    );
+}
+
+/// 打包结果损坏时，恢复不得把整段字节塞成某个完成任务的结果。
+#[tokio::test]
+async fn corrupt_packed_result_is_not_treated_as_single_result() {
+    use crate::runtime::workflow::WorkflowExecution;
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let wf = WorkflowId::from("wf-corrupt-packed-result");
+    let t1 = TaskId::from("t1");
+
+    let mut exec = WorkflowExecution::new(wf.clone(), vec![t1.clone()]);
+    exec.mark_task_completed(&t1, b"r1".to_vec(), None);
+    // 模拟 rkyv 快照的形态：Completed 但结果不在执行快照里。
+    exec.tasks.get_mut(&t1).unwrap().result = None;
+    store
+        .put_batch(&[(super::keys::result_key(&wf), vec![0x7F, 0x01, 0x02])])
+        .await
+        .unwrap();
+
+    let missing = super::persistence::restore_task_results(&store, &wf, &mut exec).await;
+
+    assert_eq!(
+        missing,
+        vec![t1.clone()],
+        "corrupt packed result must count as missing"
+    );
+    assert!(
+        exec.tasks[&t1].result.is_none(),
+        "corrupt packed bytes must not be assigned as a task result"
+    );
+}
+
 #[tokio::test]
 async fn get_result_returns_none_when_no_completed_tasks() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
@@ -888,8 +932,7 @@ async fn get_result_returns_none_when_no_completed_tasks() {
 
     let mut dag = Dag::new();
     dag.add_node(make_node("t1", "pending")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
 
     // 任务未完成，无结果。
     assert_eq!(orch.get_result(&wf).await, None);
@@ -911,8 +954,7 @@ async fn start_propagates_retry_policy_from_dag_node() {
     });
     dag.add_node(node).unwrap();
 
-    orch.submit(wf.clone(), dag).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
 
     assert_eq!(roots.len(), 1);
     let policy = roots[0].retry_policy.as_ref().unwrap();
@@ -972,8 +1014,7 @@ async fn high_fanout_dag_completes_correctly() {
                 .unwrap();
         }
 
-        orch.submit(wf.clone(), dag).await.unwrap();
-        let roots = orch.start(&wf).unwrap();
+        let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
         assert_eq!(roots.len(), 1, "fanout={fanout}: single root");
 
         // 完成 root，应一次性释放全部 fanout 个子任务。
@@ -1039,8 +1080,10 @@ async fn recover_reconstructs_workflow_and_resumes_to_terminal() {
     let orch = Orchestrator::new()
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone());
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     assert_eq!(roots.len(), 1);
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
     let (ready, _) = orch
@@ -1094,51 +1137,6 @@ async fn recover_reconstructs_workflow_and_resumes_to_terminal() {
     assert_eq!(recovered.get_state(&wf).unwrap().state, Phase::Completed);
 }
 
-/// 崩溃发生在 `submit` 之后、任何进度落盘之前：恢复后所有任务仍为 Pending，
-/// 可从根任务重新 start 并走完全程（验证"仅提交即崩溃"也能被恢复）。
-#[tokio::test]
-async fn recover_resumes_workflow_submitted_before_progress_flush() {
-    let dir = tempdir().unwrap();
-    let store = Store::open(dir.path()).await.unwrap();
-
-    let wf = WorkflowId::from("wf-recover-2");
-    let orch = Orchestrator::new()
-        .with_signing_key(TEST_SIGNING_KEY.to_vec())
-        .with_store(store.clone());
-    // submit 已同步持久化 dag/exec/pending；此后再无任何改动（模拟刚提交即崩溃）。
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    drop(orch);
-
-    let recovered = Orchestrator::recover(store, recover_config(), None)
-        .await
-        .unwrap();
-    assert!(recovered.has_workflow(&wf));
-    let state = recovered.get_state(&wf).unwrap();
-    assert!(!state.is_terminal());
-    for ts in state.tasks.values() {
-        assert_eq!(ts.state, Phase::Pending);
-    }
-
-    // 重新 start → 返回根任务 t1，随后可走完整个线性 DAG。
-    let roots = recovered.start(&wf).unwrap();
-    assert_eq!(roots.len(), 1);
-    assert_eq!(roots[0].id, TaskId::from("t1"));
-    recovered
-        .on_task_completed(&wf, &TaskId::from("t1"), b"r1".to_vec(), None)
-        .await
-        .unwrap();
-    recovered
-        .on_task_completed(&wf, &TaskId::from("t2"), b"r2".to_vec(), None)
-        .await
-        .unwrap();
-    let (_, terminal) = recovered
-        .on_task_completed(&wf, &TaskId::from("t3"), b"r3".to_vec(), None)
-        .await
-        .unwrap();
-    assert!(terminal);
-    assert_eq!(recovered.get_state(&wf).unwrap().state, Phase::Completed);
-}
-
 // ---- 终态守卫（迟到完成不得复活终态工作流）----
 
 /// 取消后 worker 迟到回传完成：`on_task_completed` 应被守卫拒绝——
@@ -1147,8 +1145,9 @@ async fn recover_resumes_workflow_submitted_before_progress_flush() {
 async fn late_completion_after_cancel_does_not_change_terminal_state() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-late-cancel");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
     orch.cancel(&wf).await.unwrap();
 
@@ -1180,8 +1179,9 @@ async fn late_completion_after_cancel_does_not_change_terminal_state() {
 async fn late_completion_after_failure_does_not_revive_workflow() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-late-fail");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.fail_task(&wf, &TaskId::from("t1"), "boom".to_string(), None)
         .await
         .unwrap();
@@ -1213,10 +1213,9 @@ async fn submit_with_timeout_persists_deadline_across_recover() {
     let orch = Orchestrator::new()
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone());
-    orch.submit_with_timeout_and_invocation(wf.clone(), make_linear_dag(), 30, None)
+    orch.submit_dag(wf.clone(), make_linear_dag(), Some(30), None)
         .await
         .unwrap();
-    orch.start(&wf).unwrap();
     // deadline 设置晚于 submit 的同步落盘，必须经脏标记随 flush 落盘。
     orch.flush_dirty().await.unwrap();
     drop(orch);
@@ -1241,7 +1240,7 @@ async fn submit_with_timeout_persists_deadline_across_recover() {
 /// `JournalEvent::Failed` 事件（对齐 fail_task 路径）。
 #[tokio::test]
 async fn workflow_timeout_writes_failed_event_to_event_log() {
-    use crate::runtime::state::event_log::{EventLog, MemoryEventLog};
+    use crate::runtime::state::log::{EventLog, MemoryEventLog};
     use crate::runtime::workflow::orchestrator::types::JournalEvent;
 
     let mut config = ActantConfig::default();
@@ -1253,13 +1252,13 @@ async fn workflow_timeout_writes_failed_event_to_event_log() {
         .with_event_log(event_log.clone());
 
     let wf = WorkflowId::from("wf-timeout-event");
-    orch.submit_with_timeout_and_invocation(wf.clone(), make_linear_dag(), 10, None)
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), Some(10), None)
         .await
         .unwrap();
-    let roots = orch.start(&wf).unwrap();
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
 
-    let cancel_tx = orch.start_timeout_watcher();
+    let cancel_tx = orch.start_time_watcher();
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     let _ = cancel_tx.send(true);
 
@@ -1296,9 +1295,7 @@ async fn handle_task_failure_retries_with_incremented_attempt_and_carries_it_on_
         max_delay_ms: 60000,
     });
     dag.add_node(node).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     assert_eq!(roots[0].attempt, 0, "first dispatch must carry attempt 0");
 
     // 真实失败结果只能来自已派发的任务：先标记 Running 再回灌失败。
@@ -1345,8 +1342,7 @@ async fn handle_task_failure_applies_retry_backoff_and_cap() {
         max_delay_ms: 500,
     });
     dag.add_node(node).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
 
     let mut delays = Vec::new();
     for _ in 0..3 {
@@ -1382,8 +1378,7 @@ async fn handle_task_failure_exhausts_budget_then_fails_workflow() {
         max_delay_ms: 60000,
     });
     dag.add_node(node).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
 
     // 第一次失败：余量 1 → 重试。
@@ -1428,8 +1423,7 @@ async fn handle_task_failure_ignores_late_duplicate_while_retry_pending() {
         max_delay_ms: 60000,
     });
     dag.add_node(node).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
 
     let retry = orch
@@ -1463,8 +1457,9 @@ async fn handle_task_failure_ignores_late_duplicate_while_retry_pending() {
 async fn reschedule_incomplete_tasks_increments_attempt_and_carries_it_on_dispatch() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-attempt-resched");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
 
     let rescheduled = orch.reschedule_incomplete_tasks(&wf).unwrap();
@@ -1496,8 +1491,9 @@ async fn reschedule_incomplete_tasks_redispatches_pending_tasks_from_remote_snap
 
     // 源编排器：t1 在途（Running）。
     let src = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
-    src.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    src.start(&wf).unwrap();
+    src.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     src.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
     let (dag_bytes, exec_bytes, pending_bytes, result_bytes) = src
         .get_workflow_state_bytes(&wf)
@@ -1537,8 +1533,9 @@ async fn reschedule_incomplete_tasks_redispatches_pending_tasks_from_remote_snap
 async fn complete_task_drops_stale_attempt_result_and_accepts_current() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-fencing-complete");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
 
     // 故障转移：t1 重置 Pending，attempt 0 → 1
@@ -1591,8 +1588,9 @@ async fn complete_task_drops_stale_attempt_result_and_accepts_current() {
 async fn on_task_completed_without_attempt_info_still_accepts_results() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-fencing-compat");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     let (ready, terminal) = orch
         .on_task_completed(&wf, &TaskId::from("t1"), b"r1".to_vec(), None)
@@ -1605,7 +1603,7 @@ async fn on_task_completed_without_attempt_info_still_accepts_results() {
 
 // ───────────────────────── 统一工作流历史（快照 + 事件重放）─────────────────────────
 
-use crate::runtime::state::event_log::{EventLog, MemoryEventLog};
+use crate::runtime::state::log::{EventLog, MemoryEventLog};
 use crate::runtime::workflow::orchestrator::types::JournalEvent;
 use crate::runtime::workflow::WaitCondition;
 
@@ -1626,9 +1624,7 @@ fn event_names(events: &[JournalEvent]) -> Vec<&'static str> {
         .map(|p| match p {
             JournalEvent::Submitted { .. } => "Submitted",
             JournalEvent::NodeAdded { .. } => "NodeAdded",
-            JournalEvent::TaskDispatched { .. } => "TaskDispatched",
             JournalEvent::Started { .. } => "Started",
-            JournalEvent::TaskRunning { .. } => "TaskRunning",
             JournalEvent::TaskCompleted { .. } => "TaskCompleted",
             JournalEvent::TaskFailed { .. } => "TaskFailed",
             JournalEvent::TaskCancelled { .. } => "TaskCancelled",
@@ -1719,11 +1715,13 @@ async fn recover_replays_events_after_snapshot_watermark() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone())
         .with_event_log(event_log.clone());
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     assert_eq!(roots.len(), 1);
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
-    // 快照落盘：水位停在 Started/TaskRunning。
+    // 快照落盘：水位停在 Started（运行态不入 journal）。
     orch.flush_dirty().await.unwrap();
     // 崩溃前未落盘的完成：TaskCompleted 事件只存在于历史。
     let (ready, _) = orch
@@ -1786,8 +1784,9 @@ async fn replay_is_idempotent_for_duplicate_events() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone())
         .with_event_log(event_log.clone());
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.flush_dirty().await.unwrap();
     drop(orch);
 
@@ -1844,8 +1843,7 @@ async fn workflow_history_covers_all_state_transitions() {
     let wf = WorkflowId::from("wf-history-complete");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "single")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &TaskId::from("only")).unwrap();
     orch.log_task_dispatched(&wf, &TaskId::from("only"));
     orch.on_task_completed(&wf, &TaskId::from("only"), b"r".to_vec(), None)
@@ -1854,8 +1852,9 @@ async fn workflow_history_covers_all_state_transitions() {
 
     // 失败路径。
     let wff = WorkflowId::from("wf-history-failed");
-    orch.submit(wff.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wff).unwrap();
+    orch.submit_dag(wff.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.fail_task(&wff, &TaskId::from("t1"), "boom".to_string(), None)
         .await
         .unwrap();
@@ -1884,9 +1883,9 @@ async fn workflow_history_covers_all_state_transitions() {
         assert!(!names.is_empty(), "{wf_id:?} history must not be empty");
     }
     let task_names = event_names(&read_history(&event_log, &wf));
-    // journal 只承载状态迁移事件：TaskDispatched / TaskRunning 为纯审计
-    // （重放 no-op、fsync 在派发关键路径上），核心不再写入，变体保留兼容
-    // 旧数据解码。
+    // journal 只承载状态迁移事件：派发/运行态不入历史（重放会把 Running 重置为
+    // Pending，追加只是纯审计 fsync）。类型层面已无对应变体，这里只正向断言
+    // 关键事件在场。
     for kind in [
         "Submitted",
         "NodeAdded",
@@ -1899,10 +1898,6 @@ async fn workflow_history_covers_all_state_transitions() {
             "task lifecycle history missing {kind}, got {task_names:?}"
         );
     }
-    assert!(
-        !task_names.contains(&"TaskRunning"),
-        "audit-only TaskRunning must not be journaled"
-    );
     let failed_names = event_names(&read_history(&event_log, &wff));
     assert!(
         failed_names.contains(&"TaskFailed") && failed_names.contains(&"Failed"),
@@ -1942,6 +1937,27 @@ async fn register_wait_point_is_idempotent() {
         1,
         "duplicate register must not append a second event"
     );
+}
+
+/// 超过内联上限的信号载荷被显式拒绝，而不是在内存与三份历史副本上放大。
+#[tokio::test]
+async fn signal_payload_over_inline_limit_is_rejected() {
+    let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
+    let wf = WorkflowId::from("wf-signal-oversize");
+    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
+
+    let oversized = vec![0u8; crate::common::MAX_DECODE_SIZE + 1];
+    let err = orch
+        .signal_wait_point(&wf, "go", oversized)
+        .expect_err("oversized signal payload must be rejected");
+    assert!(
+        matches!(err, ActantError::Serialization(_)),
+        "unexpected error: {err:?}"
+    );
+
+    // 边界值本身合法（上限为闭区间）。
+    let at_limit = vec![0u8; crate::common::MAX_DECODE_SIZE];
+    assert!(orch.signal_wait_point(&wf, "go", at_limit).is_ok());
 }
 
 /// signal 语义（含信号缓冲）：未知 key → `None` 且**入缓冲并记为独立历史条目**；
@@ -2124,8 +2140,7 @@ async fn terminal_settlement_survives_store_write_failure() {
     let wf = WorkflowId::from("wf-terminal-full-map");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     assert_eq!(roots.len(), 1);
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
 
@@ -2336,8 +2351,7 @@ async fn journal_only_submit_is_recovered_from_event_log() {
         .unwrap();
     let slot = recovered
         .state
-        .slots
-        .get(&wf)
+        .lock_slot_read(&wf)
         .expect("journal-only workflow must be discovered from event log");
     assert_eq!(slot.dag.node_count(), expected_nodes);
     assert_eq!(slot.execution.tasks.len(), expected_nodes);
@@ -2396,7 +2410,7 @@ async fn waitpoint_snapshot_survives_recover_and_timer_fires_after_recover() {
 /// 本测试存在的唯一理由是守住"接线"而非"实现"：`poll_expired_timers` 曾长期
 /// 只有测试调用者（`grep` 全仓，生产路径零调用），导致 Timer 类等待点永不自动
 /// 到期、在等待点 park 的 flow 线程永久挂起。因此本测试**刻意不直接调用**
-/// `poll_expired_timers`——唯一驱动源是 `start_timeout_watcher` 的周期轮询。
+/// `poll_expired_timers`——唯一驱动源是 `start_time_watcher` 的周期轮询。
 /// 它若失败，代表接线再次断裂（不是实现回归）。
 ///
 /// 同时锁定唤醒延迟的机制来源：等待点扫描复用超时 watcher 的轮询周期
@@ -2429,7 +2443,7 @@ async fn timeout_watcher_fires_expired_timer_wait_point_without_explicit_poll() 
     // "先注册后检查"：句柄须在 watcher 启动前注册，否则首次轮询会因无等待者而空转。
     let rx = orch.register_wait_point_waiter(wf.clone(), "tick");
 
-    let cancel_tx = orch.start_timeout_watcher();
+    let cancel_tx = orch.start_time_watcher();
 
     let awaited = tokio::time::timeout(std::time::Duration::from_secs(2), rx).await;
     let _ = cancel_tx.send(true);
@@ -2458,7 +2472,7 @@ async fn timeout_watcher_fires_expired_timer_wait_point_without_explicit_poll() 
 
 /// 核心不变量：工作流进入终态时必须释放**等待点 park** 的等待者。
 ///
-/// 等待点 park 是独立于 `AsyncResult` 的第二条阻塞原语，仅靠运行时关停
+/// 等待点 park 是独立于 `Future` 的第二条阻塞原语，仅靠运行时关停
 /// （`release_all_wait_point_waiters`）释放不够。缺了这一步，cancel / fail /
 /// deadline 都到不了 park 中的 flow 体——工作流已终态而函数体永久挂起
 ///（实测：8s 观察窗内纹丝不动）。
@@ -2466,8 +2480,9 @@ async fn timeout_watcher_fires_expired_timer_wait_point_without_explicit_poll() 
 async fn terminal_state_release_unparks_wait_point_waiter() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-park");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     orch.register_wait_point(&wf, "suspend-1", WaitCondition::Suspend)
         .unwrap();
@@ -2490,8 +2505,9 @@ async fn terminal_state_release_unparks_wait_point_waiter() {
 async fn register_wait_point_rejects_new_key_after_terminal() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-terminal-register");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     let cond = WaitCondition::Signal {
         name: "early".into(),
     };
@@ -2523,8 +2539,9 @@ async fn register_wait_point_rejects_new_key_after_terminal() {
 async fn waiter_registered_after_terminal_resolves_immediately() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-terminal-park");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.register_wait_point(&wf, "go", WaitCondition::Signal { name: "go".into() })
         .unwrap();
     orch.cancel(&wf).await.unwrap();
@@ -2546,8 +2563,9 @@ async fn waiter_registered_after_terminal_resolves_immediately() {
 async fn resume_suspended_wakes_only_suspend_condition() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-suspend");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     orch.register_wait_point(
         &wf,
@@ -2611,8 +2629,9 @@ fn resume_suspended_unknown_workflow_returns_zero() {
 async fn signal_before_registration_is_buffered_and_consumed() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-buf");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     // 等待点尚未注册 → 入缓冲，返回 None 表示"无等待点被唤醒"。
     assert_eq!(
@@ -2667,8 +2686,9 @@ async fn signal_before_registration_is_buffered_and_consumed() {
 async fn repeated_signal_while_buffered_is_a_no_op() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-latch");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     assert_eq!(
         orch.signal_wait_point(&wf, "go", b"early".to_vec())
@@ -2710,8 +2730,9 @@ async fn repeated_signal_while_buffered_is_a_no_op() {
 async fn buffered_signal_is_not_consumed_by_suspend_condition() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-cond");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     assert_eq!(
         orch.signal_wait_point(&wf, "gate", Vec::new()).unwrap(),
@@ -2798,6 +2819,72 @@ async fn dag_snapshot_exposes_deps_and_retry_policies() {
     assert!(orch.dag_snapshot(&WorkflowId::from("nope")).is_none());
 }
 
+// ---------------------------------------------------------------------------
+// 暴露面：未开始节点及其未满足的上游
+// ---------------------------------------------------------------------------
+
+/// `pending_nodes` 回答"谁还没跑、卡在谁后面"：只读阶段、不含结果字节。
+///
+/// 这是 `why_pending` 的盲区补位——节点因上游未完成而停在 `Pending` 时，
+/// 它在 Worker 侧从未被派发，单任务查询只能返回 `None`。
+#[tokio::test]
+async fn pending_nodes_reports_unmet_upstream() {
+    let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
+    let wf = WorkflowId::from("wf-pending");
+    orch.submit(wf.clone(), make_diamond_dag()).await.unwrap();
+
+    let pending = orch.pending_nodes(&wf).expect("workflow exists");
+    assert_eq!(pending.len(), 4, "全部节点都还没开始");
+    let by_id: HashMap<String, _> = pending.iter().map(|n| (n.task_id.clone(), n)).collect();
+    // 根节点无上游：阻塞在调度侧（放置 / 配额），原因由 Python 侧并入。
+    assert!(by_id["t1"].waiting_on.is_empty());
+    assert_eq!(
+        by_id["t2"].waiting_on,
+        vec![("t1".to_string(), "Pending".to_string())]
+    );
+    let mut join = by_id["t4"].waiting_on.clone();
+    join.sort();
+    assert_eq!(
+        join,
+        vec![
+            ("t2".to_string(), "Pending".to_string()),
+            ("t3".to_string(), "Pending".to_string())
+        ],
+        "汇聚节点必须列出全部未完成上游"
+    );
+    assert_eq!(by_id["t4"].name, "join");
+
+    // t1 完成后不再出现在待开始列表，下游的上游已满足。
+    orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
+    orch.complete_task(&wf, &TaskId::from("t1"), b"ok".to_vec(), Some(0))
+        .await
+        .unwrap();
+    let pending = orch.pending_nodes(&wf).expect("workflow exists");
+    let by_id: HashMap<String, _> = pending.iter().map(|n| (n.task_id.clone(), n)).collect();
+    assert!(!by_id.contains_key("t1"), "已完成节点必须从列表消失");
+    assert!(by_id["t2"].waiting_on.is_empty());
+
+    // 失败的上游仍算未满足：据此能看出下游不会再跑。
+    orch.mark_task_running(&wf, &TaskId::from("t2")).unwrap();
+    orch.fail_task(&wf, &TaskId::from("t2"), "boom".to_string(), None)
+        .await
+        .unwrap();
+    let pending = orch.pending_nodes(&wf).expect("workflow exists");
+    let join = pending
+        .iter()
+        .find(|n| n.task_id == "t4")
+        .expect("t4 pending");
+    assert!(
+        join.waiting_on
+            .iter()
+            .any(|(id, phase)| id == "t2" && phase == "Failed"),
+        "失败的上游必须出现在 waiting_on 里: {:?}",
+        join.waiting_on
+    );
+
+    assert!(orch.pending_nodes(&WorkflowId::from("nope")).is_none());
+}
+
 /// 重放路径上的"信号先于等待点抵达"（残留①）：信号事件早于注册事件时，
 /// 重放必须把它**入缓冲**而不是丢弃，否则信号缓冲跨重启失效。
 #[tokio::test]
@@ -2867,8 +2954,9 @@ async fn workflow_history_returns_events_and_empty_without_log() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_event_log(event_log.clone());
     let wf = WorkflowId::from("wf-hist");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.on_task_completed(&wf, &TaskId::from("t1"), b"r".to_vec(), None)
         .await
         .unwrap();
@@ -2906,8 +2994,9 @@ async fn history_trim_only_touches_events_absorbed_by_watermark() {
         .with_store(store.clone())
         .with_event_log(event_log.clone())
         .with_config(config.clone());
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     // 第一条完成后落盘：水位落在"t1 完成"处。
     orch.on_task_completed(&wf, &TaskId::from("t1"), b"r1".to_vec(), None)
         .await
@@ -3042,8 +3131,7 @@ async fn retry_with_predecessors_remains_reschedulable_after_failover() {
     dag.add_node(b).unwrap();
     dag.add_edge(TaskId::from("a"), TaskId::from("b")).unwrap();
 
-    orch.submit(wf.clone(), dag).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     assert_eq!(roots.len(), 1);
 
     orch.mark_task_running(&wf, &TaskId::from("a")).unwrap();
@@ -3090,8 +3178,7 @@ async fn recovery_keeps_failed_tasks_terminal_under_continue() {
     let orch = Orchestrator::new()
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone());
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
     orch.fail_task(&wf, &TaskId::from("t1"), "boom".into(), None)
         .await
@@ -3136,8 +3223,7 @@ async fn continue_cascade_cancels_unreachable_descendants() {
     let mut dag = make_linear_dag();
     dag.failure_strategy = crate::runtime::workflow::dag::FailureStrategy::Continue;
 
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
     orch.fail_task(&wf, &TaskId::from("t1"), "boom".into(), None)
         .await
@@ -3180,8 +3266,7 @@ async fn continue_cascade_survives_journal_replay() {
     let orch = Orchestrator::new()
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone());
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
     orch.fail_task(&wf, &TaskId::from("t1"), "boom".into(), None)
         .await
@@ -3218,10 +3303,9 @@ async fn zero_workflow_timeout_means_no_deadline() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-timeout-zero");
 
-    orch.submit_with_timeout_and_invocation(wf.clone(), make_linear_dag(), 0, None)
+    orch.submit_dag(wf.clone(), make_linear_dag(), Some(0), None)
         .await
         .unwrap();
-    orch.start(&wf).unwrap();
     // 行为化断言：start 后等待若干毫秒，无 deadline（None）的工作流永不过期；
     // 若错误写入 Some(0)，`is_expired` 会立即成立。
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -3286,8 +3370,7 @@ async fn adopt_workflow_preserves_failed_and_recomputes_pending() {
     let orch = Orchestrator::new()
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone());
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
     orch.fail_task(&wf, &TaskId::from("t1"), "boom".into(), None)
         .await
@@ -3318,8 +3401,9 @@ async fn adopt_workflow_uses_persisted_pending() {
     let orch = Orchestrator::new()
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone());
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
     let (ready, _) = orch
         .on_task_completed(&wf, &TaskId::from("t1"), b"r1".to_vec(), None)
@@ -3349,6 +3433,109 @@ async fn adopt_workflow_uses_persisted_pending() {
     assert!(!rescheduled.iter().any(|t| t.id.as_str() == "t1"));
 }
 
+/// dag 可读但 exec 缺失/损坏时，adopt 不得合成空执行态：那会把全部任务
+/// 重置为 Pending 重新派发（重复副作用）。应保留 Loading 占位符，交给
+/// gossip 从持有完整副本的对端拉取。
+#[tokio::test]
+async fn adopt_with_incomplete_snapshot_keeps_placeholder() {
+    use crate::common::{STORE_KEY_DAG, STORE_KEY_EXEC};
+
+    for (wf, corrupt_exec) in [
+        (WorkflowId::from("wf-adopt-missing-exec"), false),
+        (WorkflowId::from("wf-adopt-corrupt-exec"), true),
+    ] {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+
+        let orch = Orchestrator::new()
+            .with_signing_key(TEST_SIGNING_KEY.to_vec())
+            .with_store(store.clone());
+        orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+            .await
+            .unwrap();
+        drop(orch);
+
+        let exec_key = format!("{STORE_KEY_EXEC}{}", wf.as_str());
+        if corrupt_exec {
+            store
+                .put_batch(&[(exec_key, vec![0xDE, 0xAD, 0xBE, 0xEF])])
+                .await
+                .unwrap();
+        } else {
+            store.delete_batch(&[exec_key]).await.unwrap();
+        }
+        assert!(
+            store
+                .get(&format!("{STORE_KEY_DAG}{}", wf.as_str()))
+                .await
+                .unwrap()
+                .is_some(),
+            "test setup: dag snapshot must stay readable"
+        );
+
+        let fresh = Orchestrator::new()
+            .with_signing_key(TEST_SIGNING_KEY.to_vec())
+            .with_store(store);
+        fresh.adopt_workflow(&wf).await.unwrap();
+
+        assert!(fresh.has_workflow(&wf), "workflow must stay registered");
+        assert!(
+            !fresh.state.is_ready(&wf),
+            "incomplete snapshot must leave a Loading placeholder, not a Ready slot"
+        );
+        assert!(
+            fresh.recover_ready_tasks().is_empty(),
+            "incomplete snapshot must not re-dispatch any task"
+        );
+    }
+}
+
+/// 接管快照缺 exec 或 results 段损坏时，restore 必须整份拒绝：
+/// 合成空执行态或丢弃已完成结果都会造成不可恢复的降级。
+#[tokio::test]
+async fn restore_from_bytes_rejects_incomplete_or_corrupt_snapshot() {
+    // 缺 exec 段：只有 dag 到达。
+    let wf_missing = WorkflowId::from("wf-restore-missing-exec");
+    let src = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
+    src.submit_dag(wf_missing.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
+    let (dag, _exec, _pending, _results) = src
+        .get_workflow_state_bytes(&wf_missing)
+        .await
+        .expect("source state bytes");
+
+    let dst = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
+    dst.restore_workflow_from_bytes(&wf_missing, Some(dag), None, None, None)
+        .await;
+    assert!(
+        !dst.has_workflow(&wf_missing),
+        "snapshot without execution must be rejected, not restored as empty"
+    );
+
+    // results 段损坏：dag/exec/pending 齐全但结果无法解码。
+    let wf_corrupt = WorkflowId::from("wf-restore-corrupt-results");
+    src.submit_dag(wf_corrupt.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
+    let (dag, exec, pending, _results) = src
+        .get_workflow_state_bytes(&wf_corrupt)
+        .await
+        .expect("source state bytes");
+    dst.restore_workflow_from_bytes(
+        &wf_corrupt,
+        Some(dag),
+        Some(exec),
+        Some(pending),
+        Some(vec![0xFF, 0xFF]),
+    )
+    .await;
+    assert!(
+        !dst.has_workflow(&wf_corrupt),
+        "corrupt results segment must reject the whole snapshot"
+    );
+}
+
 /// 迟到的全量状态响应不得把本地已完成的进度回退。
 #[tokio::test]
 async fn restore_stale_full_state_does_not_regress_progress() {
@@ -3357,8 +3544,9 @@ async fn restore_stale_full_state_does_not_regress_progress() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-stale-restore");
 
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
     let (ready, _) = orch
         .on_task_completed(&wf, &TaskId::from("t1"), b"r1".to_vec(), None)
@@ -3403,8 +3591,7 @@ async fn zero_retention_eviction_leaves_no_event_seq_residue() {
     let wf = WorkflowId::from("wf-zero-retention");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
     orch.on_task_completed(&wf, &TaskId::from("only"), b"r".to_vec(), None)
         .await
@@ -3438,8 +3625,7 @@ async fn evicted_workflow_history_remains_readable() {
     let wf = WorkflowId::from("wf-evicted-history");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
     orch.on_task_completed(&wf, &TaskId::from("only"), b"r".to_vec(), None)
         .await
@@ -3459,7 +3645,7 @@ async fn evicted_workflow_history_remains_readable() {
 /// 「快照缺失的崩溃窗口」重新补建 slot —— 那会让已完成的任务再次派发。
 #[tokio::test]
 async fn evicted_workflow_is_not_resurrected_by_recover() {
-    use crate::runtime::state::event_log::MemoryEventLog;
+    use crate::runtime::state::log::MemoryEventLog;
 
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -3477,8 +3663,7 @@ async fn evicted_workflow_is_not_resurrected_by_recover() {
     let wf = WorkflowId::from("wf-evicted-not-resurrected");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
     orch.on_task_completed(&wf, &TaskId::from("only"), b"r".to_vec(), None)
         .await
@@ -3501,7 +3686,7 @@ async fn evicted_workflow_is_not_resurrected_by_recover() {
 #[tokio::test]
 async fn journal_only_submit_restores_seal_and_reaches_terminal() {
     use crate::common::{STORE_KEY_DAG, STORE_KEY_EXEC, STORE_KEY_PENDING};
-    use crate::runtime::state::event_log::MemoryEventLog;
+    use crate::runtime::state::log::MemoryEventLog;
 
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -3525,8 +3710,7 @@ async fn journal_only_submit_restores_seal_and_reaches_terminal() {
     assert!(
         recovered
             .state
-            .slots
-            .get(&wf)
+            .lock_slot_read(&wf)
             .expect("journal-only workflow must be discovered")
             .execution
             .nodes_sealed(),
@@ -3545,11 +3729,89 @@ async fn journal_only_submit_restores_seal_and_reaches_terminal() {
     );
 }
 
+/// journal-only 重建必须应用工作流级终态事件：工作流级 `cancel` /
+/// `fail_workflow` 只写工作流级 `Cancelled` / `Failed` 事件（逐任务翻转不经
+/// 任务级事件），快照缺失（落盘失败 + 崩溃）时重放侧若 no-op，会把已终态的
+/// 工作流复活为 Running 并重派任务。journal-only 重建必须与快照重建收敛到
+/// 同一终态，任务不得被重投。
+#[tokio::test]
+async fn journal_only_recover_applies_workflow_level_terminal_events() {
+    use crate::common::{STORE_KEY_DAG, STORE_KEY_EXEC, STORE_KEY_PENDING};
+    use crate::runtime::state::log::MemoryEventLog;
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let event_log = Arc::new(MemoryEventLog::default());
+
+    let orch = Orchestrator::new()
+        .with_signing_key(TEST_SIGNING_KEY.to_vec())
+        .with_store(store.clone())
+        .with_event_log(event_log.clone());
+    // 取消路径：终态事实只存在于工作流级 `Cancelled` 事件。
+    let wf = WorkflowId::from("wf-journal-only-cancel");
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
+    orch.cancel(&wf).await.unwrap();
+    assert_eq!(orch.get_state(&wf).unwrap().state, Phase::Cancelled);
+    // 失败路径：错误串只存在于工作流级 `Failed` 事件。
+    let wff = WorkflowId::from("wf-journal-only-failed");
+    orch.submit_dag(wff.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
+    orch.fail_workflow(&wff, "boom".to_string()).await.unwrap();
+    assert_eq!(orch.get_state(&wff).unwrap().state, Phase::Failed);
+    drop(orch);
+
+    // 删除快照三键，仅留 journal：模拟「快照落盘失败 + 崩溃」后只能从
+    // journal 重建的恢复路径。
+    for prefix in [STORE_KEY_DAG, STORE_KEY_EXEC, STORE_KEY_PENDING] {
+        for (key, _) in store.scan_prefix(prefix).await.unwrap() {
+            store.delete(&key).await.unwrap();
+        }
+    }
+
+    let recovered = Orchestrator::recover(store, recover_config(), Some(event_log))
+        .await
+        .unwrap();
+    let cancelled = recovered.get_state(&wf).unwrap();
+    assert_eq!(
+        cancelled.state,
+        Phase::Cancelled,
+        "journal-only rebuild must honor the workflow-level Cancelled event"
+    );
+    assert!(
+        cancelled
+            .tasks
+            .values()
+            .all(|ts| ts.state == Phase::Cancelled),
+        "cancelled workflow's tasks must not stay Pending for redispatch"
+    );
+    let failed = recovered.get_state(&wff).unwrap();
+    assert_eq!(
+        failed.state,
+        Phase::Failed,
+        "journal-only rebuild must honor the workflow-level Failed event"
+    );
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("boom"),
+        "the Failed event's error must land in the workflow error summary"
+    );
+    // 两条工作流均已终态：恢复期不得重投任何任务。
+    let ready = recovered.recover_ready_tasks();
+    assert!(
+        ready.is_empty(),
+        "terminal workflows must not redispatch tasks after journal-only rebuild, got {:?}",
+        ready.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()
+    );
+}
+
 /// `fail_task` 的终态分支必须与其它终态入口共用 `complete_terminal`：
 /// retention=0 的淘汰、终态事件与等待者释放不能因走了另一条路径而缺失。
 #[tokio::test]
 async fn task_failure_terminal_path_shares_terminal_settlement() {
-    use crate::runtime::state::event_log::{EventLog, MemoryEventLog};
+    use crate::runtime::state::log::{EventLog, MemoryEventLog};
     use crate::runtime::workflow::orchestrator::types::JournalEvent;
 
     let mut config = ActantConfig {
@@ -3564,8 +3826,7 @@ async fn task_failure_terminal_path_shares_terminal_settlement() {
     let wf = WorkflowId::from("wf-fail-task-settlement");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
 
     orch.fail_task(&wf, &TaskId::from("only"), "boom".into(), None)
@@ -3593,16 +3854,16 @@ async fn workflow_timeout_releases_parked_wait_point_waiters() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_config(config);
     let wf = WorkflowId::from("wf-timeout-release-waiters");
-    orch.submit_with_timeout_and_invocation(wf.clone(), make_linear_dag(), 10, None)
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), Some(10), None)
         .await
         .unwrap();
-    let roots = orch.start(&wf).unwrap();
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
     orch.register_wait_point(&wf, "go", WaitCondition::Signal { name: "go".into() })
         .unwrap();
     let rx = orch.register_wait_point_waiter(wf.clone(), "go");
 
-    let cancel_tx = orch.start_timeout_watcher();
+    let cancel_tx = orch.start_time_watcher();
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
         .await
         .expect("超时收尾必须释放 park 中的等待点等待者");
@@ -3628,8 +3889,7 @@ async fn retention_count_evicts_oldest_terminal_workflows() {
         let wf = WorkflowId::from(name);
         let mut dag = Dag::new();
         dag.add_node(make_node("only", "only")).unwrap();
-        orch.submit(wf.clone(), dag).await.unwrap();
-        let roots = orch.start(&wf).unwrap();
+        let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
         orch.mark_task_running(&wf, &roots[0].id).unwrap();
         orch.on_task_completed(&wf, &TaskId::from("only"), b"r".to_vec(), None)
             .await
@@ -3648,7 +3908,7 @@ async fn retention_count_evicts_oldest_terminal_workflows() {
 #[tokio::test]
 async fn journal_only_deadline_and_start_time_are_restored() {
     use crate::common::{STORE_KEY_DAG, STORE_KEY_EVENT_SEQ, STORE_KEY_EXEC, STORE_KEY_PENDING};
-    use crate::runtime::state::event_log::MemoryEventLog;
+    use crate::runtime::state::log::MemoryEventLog;
 
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -3658,10 +3918,9 @@ async fn journal_only_deadline_and_start_time_are_restored() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone())
         .with_event_log(event_log.clone());
-    orch.submit_with_timeout_and_invocation(wf.clone(), make_linear_dag(), 5, None)
+    orch.submit_dag(wf.clone(), make_linear_dag(), Some(5), None)
         .await
         .unwrap();
-    orch.start(&wf).unwrap();
     let original_start = orch
         .get_state(&wf)
         .unwrap()
@@ -3719,8 +3978,10 @@ async fn evicted_terminal_summary_stays_queryable() {
     let failed = WorkflowId::from("wf-summary-failed");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    orch.submit(failed.clone(), dag).await.unwrap();
-    let roots = orch.start(&failed).unwrap();
+    let roots = orch
+        .submit_dag(failed.clone(), dag, None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&failed, &roots[0].id).unwrap();
     orch.fail_task(&failed, &TaskId::from("only"), "boom".into(), None)
         .await
@@ -3730,8 +3991,10 @@ async fn evicted_terminal_summary_stays_queryable() {
     let newer = WorkflowId::from("wf-summary-newer");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    orch.submit(newer.clone(), dag).await.unwrap();
-    let roots = orch.start(&newer).unwrap();
+    let roots = orch
+        .submit_dag(newer.clone(), dag, None, None)
+        .await
+        .unwrap();
     orch.mark_task_running(&newer, &roots[0].id).unwrap();
     orch.on_task_completed(&newer, &TaskId::from("only"), b"r".to_vec(), None)
         .await
@@ -3769,8 +4032,7 @@ async fn recover_rebuilds_terminal_retention_order() {
         let wf = WorkflowId::from(format!("wf-restart-{i}"));
         let mut dag = Dag::new();
         dag.add_node(make_node("only", "only")).unwrap();
-        orch.submit(wf.clone(), dag).await.unwrap();
-        let roots = orch.start(&wf).unwrap();
+        let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
         orch.mark_task_running(&wf, &roots[0].id).unwrap();
         orch.on_task_completed(&wf, &TaskId::from("only"), b"r".to_vec(), None)
             .await
@@ -3788,8 +4050,10 @@ async fn recover_rebuilds_terminal_retention_order() {
     let wf = WorkflowId::from("wf-restart-after-recover");
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    recovered.submit(wf.clone(), dag).await.unwrap();
-    let roots = recovered.start(&wf).unwrap();
+    let roots = recovered
+        .submit_dag(wf.clone(), dag, None, None)
+        .await
+        .unwrap();
     recovered.mark_task_running(&wf, &roots[0].id).unwrap();
     recovered
         .on_task_completed(&wf, &TaskId::from("only"), b"r".to_vec(), None)
@@ -3813,7 +4077,7 @@ async fn recover_rebuilds_terminal_retention_order() {
 #[tokio::test]
 async fn reused_workflow_id_is_not_dropped_by_stale_eviction_marker() {
     use crate::common::{STORE_KEY_DAG, STORE_KEY_EXEC, STORE_KEY_PENDING};
-    use crate::runtime::state::event_log::MemoryEventLog;
+    use crate::runtime::state::log::MemoryEventLog;
 
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -3830,8 +4094,10 @@ async fn reused_workflow_id_is_not_dropped_by_stale_eviction_marker() {
         .with_config(config.clone())
         .with_store(store.clone())
         .with_event_log(event_log.clone());
-    first.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    let _roots = first.start(&wf).unwrap();
+    let _roots = first
+        .submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     for id in ["t1", "t2", "t3"] {
         first.mark_task_running(&wf, &TaskId::from(id)).unwrap();
         first
@@ -3873,36 +4139,31 @@ async fn reused_workflow_id_is_not_dropped_by_stale_eviction_marker() {
 
 /// 只在 append 上注入失败的 EventLog，其余委托给内存实现。
 struct FailingAppendEventLog {
-    inner: crate::runtime::state::event_log::MemoryEventLog,
+    inner: crate::runtime::state::log::MemoryEventLog,
     fail: std::sync::atomic::AtomicBool,
 }
 
-impl crate::runtime::state::event_log::EventLog for FailingAppendEventLog {
-    fn append(
-        &self,
-        topic: &str,
-        payload: &[u8],
-    ) -> Result<crate::runtime::state::event_log::EventId> {
+impl crate::runtime::state::log::EventLog for FailingAppendEventLog {
+    fn append(&self, topic: &str, payload: &[u8]) -> Result<crate::runtime::state::log::EventId> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ActantError::Internal("injected append failure".into()));
         }
         self.inner.append(topic, payload)
     }
-    fn append_batch(
+    fn append_events(
         &self,
-        topic: &str,
-        payloads: &[Vec<u8>],
-    ) -> Result<Vec<crate::runtime::state::event_log::EventId>> {
+        events: &[(&str, &[u8])],
+    ) -> Result<Vec<crate::runtime::state::log::EventId>> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ActantError::Internal("injected append failure".into()));
         }
-        self.inner.append_batch(topic, payloads)
+        self.inner.append_events(events)
     }
     fn read_after(
         &self,
         topic: &str,
-        after: Option<&crate::runtime::state::event_log::EventId>,
-    ) -> Result<Vec<crate::runtime::state::event_log::LogEntry>> {
+        after: Option<&crate::runtime::state::log::EventId>,
+    ) -> Result<Vec<crate::runtime::state::log::LogEntry>> {
         self.inner.read_after(topic, after)
     }
     fn list_topics(&self) -> Result<Vec<String>> {
@@ -3911,7 +4172,7 @@ impl crate::runtime::state::event_log::EventLog for FailingAppendEventLog {
     fn trim_absorbed(
         &self,
         topic: &str,
-        up_to: &crate::runtime::state::event_log::EventId,
+        up_to: &crate::runtime::state::log::EventId,
         keep: usize,
     ) -> Result<usize> {
         self.inner.trim_absorbed(topic, up_to, keep)
@@ -3961,7 +4222,7 @@ async fn eviction_marker_failure_does_not_delete_snapshot() {
 #[tokio::test]
 async fn reused_id_with_snapshot_but_no_watermark_replays_only_current_generation() {
     use crate::common::{STORE_KEY_DAG, STORE_KEY_EVENT_SEQ, STORE_KEY_EXEC, STORE_KEY_PENDING};
-    use crate::runtime::state::event_log::MemoryEventLog;
+    use crate::runtime::state::log::MemoryEventLog;
 
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -3978,8 +4239,10 @@ async fn reused_id_with_snapshot_but_no_watermark_replays_only_current_generatio
         .with_config(config.clone())
         .with_store(store.clone())
         .with_event_log(event_log.clone());
-    first.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    let _roots = first.start(&wf).unwrap();
+    let _roots = first
+        .submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     for id in ["t1", "t2", "t3"] {
         first.mark_task_running(&wf, &TaskId::from(id)).unwrap();
         first
@@ -4031,7 +4294,7 @@ async fn reused_id_with_snapshot_but_no_watermark_replays_only_current_generatio
 /// 工作流全量读一遍事件；但历史事件本身仍须可查（审计面）。
 #[tokio::test]
 async fn evicted_topic_leaves_topic_list_but_keeps_journal_history() {
-    use crate::runtime::state::event_log::{EventLog, MemoryEventLog};
+    use crate::runtime::state::log::{EventLog, MemoryEventLog};
 
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -4049,8 +4312,7 @@ async fn evicted_topic_leaves_topic_list_but_keeps_journal_history() {
     let topic = format!("workflow:{}", wf.as_str());
     let mut dag = Dag::new();
     dag.add_node(make_node("only", "only")).unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    let roots = orch.start(&wf).unwrap();
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
     orch.mark_task_running(&wf, &roots[0].id).unwrap();
     orch.on_task_completed(&wf, &TaskId::from("only"), b"r".to_vec(), None)
         .await
@@ -4078,21 +4340,43 @@ async fn evicted_topic_leaves_topic_list_but_keeps_journal_history() {
     assert!(!recovered.has_workflow(&wf), "淘汰工作流不得被补建复活");
 }
 
-/// workflow_id 含 `:` 会让 event_log 的字符串前缀扫描跨工作流污染
-/// （id "a" 与 "a:b" 的 topic 前缀互为包含），提交边界统一拒绝；空 id
-/// 同理。
+/// workflow_id 的约束只有两条：非空、不超过 `workflow:{id}` 话题预算。
+///
+/// 字符集不设限——存储层（event_log 键、结果分槽键）用长度前缀编码 topic，
+/// `:` 不再造成前缀互相包含，因此 `team:job` 一类外部标识可直接使用。
 #[tokio::test]
-async fn submit_rejects_invalid_workflow_id() {
+async fn submit_validates_workflow_id_shape() {
     let orch = Orchestrator::new();
-    for bad in ["wf:polluted", ""] {
-        let mut dag = Dag::new();
-        dag.add_node(make_node("only", "only")).unwrap();
-        let err = orch
-            .submit(WorkflowId::from(bad.to_string()), dag)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ActantError::Config(_)), "{bad}: {err}");
-    }
+
+    // 空 id 拒绝。
+    let mut dag = Dag::new();
+    dag.add_node(make_node("only", "only")).unwrap();
+    let err = orch
+        .submit(WorkflowId::from(String::new()), dag)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ActantError::Config(_)), "empty: {err}");
+
+    // 超长 id 拒绝：超出后 journal topic 会被 `Topic::from` 降级为无效话题，
+    // 跨节点同步静默失效，故在提交期报错。
+    let mut dag = Dag::new();
+    dag.add_node(make_node("only", "only")).unwrap();
+    let too_long = "w".repeat(crate::common::MAX_WORKFLOW_ID_LEN + 1);
+    let err = orch
+        .submit(WorkflowId::from(too_long.clone()), dag)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ActantError::Config(_)) && err.to_string().contains("budget"),
+        "{too_long:?}: {err}"
+    );
+
+    // 含 ':' 的 id 合法。
+    let mut dag = Dag::new();
+    dag.add_node(make_node("only", "only")).unwrap();
+    orch.submit(WorkflowId::from("team:job".to_string()), dag)
+        .await
+        .expect("colon in workflow id must be accepted");
 }
 
 /// corrupt 清理与 evict 同口径：墓碑先行。快照损坏的工作流在恢复期被
@@ -4101,7 +4385,7 @@ async fn submit_rejects_invalid_workflow_id() {
 #[tokio::test]
 async fn corrupt_workflow_cleanup_writes_eviction_marker() {
     use crate::common::STORE_KEY_EXEC;
-    use crate::runtime::state::event_log::{EventLog, MemoryEventLog};
+    use crate::runtime::state::log::{EventLog, MemoryEventLog};
 
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -4136,11 +4420,68 @@ async fn corrupt_workflow_cleanup_writes_eviction_marker() {
     );
 }
 
+/// journal 是唯一事实源：dag 快照缺失时，恢复必须能由 journal 重建节点集，
+/// 而不是丢掉整个工作流。
+///
+/// 这条契约决定「提交路径能否不再同步写全量 dag 快照」——如果快照缺失等于
+/// 数据丢失，那么每次 `add_node` 都必须同步重编码全量 DAG（提交成本 O(N²)）；
+/// 如果 journal 足够，快照就只是缓存，可以退化为后台批量写。
+#[tokio::test]
+async fn recover_rebuilds_dag_from_journal_when_dag_snapshot_missing() {
+    use crate::common::STORE_KEY_DAG;
+    use crate::runtime::state::log::MemoryEventLog;
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let event_log = Arc::new(MemoryEventLog::default());
+    let wf = WorkflowId::from("wf-journal-only-dag");
+
+    let orch = Orchestrator::new()
+        .with_signing_key(TEST_SIGNING_KEY.to_vec())
+        .with_store(store.clone())
+        .with_event_log(event_log.clone());
+    let roots = orch
+        .submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
+    orch.mark_task_running(&wf, &roots[0].id).unwrap();
+    orch.on_task_completed(&wf, &TaskId::from("t1"), b"r1".to_vec(), None)
+        .await
+        .unwrap();
+    orch.flush_dirty().await.unwrap();
+    drop(orch);
+
+    // 模拟「journal 已落盘、dag 快照落后或丢失」。
+    store
+        .delete_batch(&[format!("{STORE_KEY_DAG}{}", wf.as_str())])
+        .await
+        .unwrap();
+
+    let recovered = Orchestrator::recover(store, recover_config(), Some(event_log))
+        .await
+        .unwrap();
+    assert!(
+        recovered.has_workflow(&wf),
+        "dag 快照缺失时工作流被整体丢弃：journal 未能补建节点集"
+    );
+    let state = recovered.get_state(&wf).unwrap();
+    assert_eq!(
+        state.tasks.len(),
+        3,
+        "由 journal 重建的节点集应包含全部 3 个节点"
+    );
+    assert_eq!(
+        state.tasks[&TaskId::from("t1")].state,
+        Phase::Completed,
+        "已完成节点不得因快照缺失而被重置为 Pending（会重复执行副作用）"
+    );
+}
+
 // ───────────────────────── 过期代数结果丢弃（attempt fencing） ─────────────────────────
 
 /// 重试把任务推进到 attempt=1 后，attempt=0 的迟到完成结果必须被丢弃：
-/// 不写任务结果、不推进后继。这是 fencing 真正生效的行为判据——修复前
-/// 四条回灌路径都传 `None`（放行），旧代结果会被当作合法完成写入。
+/// 不写任务结果、不推进后继。回灌路径若传 `None`（放行），旧代结果会被
+/// 当作合法完成写入——本用例是 fencing 生效的行为判据。
 #[tokio::test]
 async fn stale_generation_completion_is_dropped_after_retry() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
@@ -4158,8 +4499,7 @@ async fn stale_generation_completion_is_dropped_after_retry() {
     dag.add_node(make_node("t2", "successor")).unwrap();
     dag.add_edge(TaskId::from("t1"), TaskId::from("t2"))
         .unwrap();
-    orch.submit(wf.clone(), dag).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
 
     // 第一次执行失败 → 重试裁决，attempt 推进到 1。
     orch.mark_task_running(&wf, &TaskId::from("t1")).unwrap();
@@ -4214,8 +4554,9 @@ async fn exec_snapshot_size_does_not_include_task_results() {
     let orch = Orchestrator::new()
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone());
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     let t1 = TaskId::from("t1");
     orch.mark_task_running(&wf, &t1).unwrap();
 
@@ -4237,12 +4578,9 @@ async fn exec_snapshot_size_does_not_include_task_results() {
         exec_bytes.len()
     );
 
-    let slot_key = format!(
-        "{}{}:{}",
-        crate::common::STORE_KEY_TASK_RESULT,
-        wf.as_str(),
-        t1.as_str()
-    );
+    // 结果分槽键的格式由 keys 模块生成（带 workflow_id 长度前缀），
+    // 这里直接取同一函数，避免测试自写一份格式后随实现漂移。
+    let slot_key = super::keys::task_result_key(&wf, &t1);
     let slot_bytes = store
         .get(&slot_key)
         .await
@@ -4262,8 +4600,9 @@ async fn recovery_restores_task_results_from_slots() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone())
         .with_event_log(event_log.clone());
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     let t1 = TaskId::from("t1");
     orch.mark_task_running(&wf, &t1).unwrap();
     let result = vec![3u8; 128 * 1024];
@@ -4297,8 +4636,9 @@ async fn recovery_restores_terminal_completed_results_from_packed_group() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone())
         .with_event_log(event_log.clone());
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
 
     let results: Vec<(TaskId, Vec<u8>)> = vec![
         (TaskId::from("t1"), b"r1".to_vec()),
@@ -4349,8 +4689,9 @@ async fn recovery_keeps_results_for_failed_workflows() {
         .with_signing_key(TEST_SIGNING_KEY.to_vec())
         .with_store(store.clone())
         .with_event_log(event_log.clone());
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     let t1 = TaskId::from("t1");
     orch.mark_task_running(&wf, &t1).unwrap();
     let result = b"kept-result".to_vec();
@@ -4410,8 +4751,9 @@ async fn active_inventory_snapshot_is_reused_until_state_changes() {
 async fn active_inventory_drops_terminal_workflow() {
     let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
     let wf = WorkflowId::from("wf-inventory-terminal");
-    orch.submit(wf.clone(), make_linear_dag()).await.unwrap();
-    orch.start(&wf).unwrap();
+    orch.submit_dag(wf.clone(), make_linear_dag(), None, None)
+        .await
+        .unwrap();
     for task in ["t1", "t2", "t3"] {
         let task_id = TaskId::from(task);
         orch.mark_task_running(&wf, &task_id).unwrap();
@@ -4426,4 +4768,344 @@ async fn active_inventory_drops_terminal_workflow() {
         !snapshot.set.contains(&wf),
         "terminal workflow must leave the active inventory"
     );
+}
+
+/// 整图提交并启动：一个 journal 批次、根任务返回、状态立即 Running。
+///
+/// 「一个批次」是声明式 DAG 的核心收益（N 节点一次 fsync，而不是逐节点一次），
+/// 用 `MemoryEventLog::batch_appends` 直接计数——事件内容与逐条 append 完全相同，
+/// 只有落盘次数不同，靠事件列表断言不出来。
+#[tokio::test]
+async fn submit_dag_writes_single_batch_and_returns_roots() {
+    let event_log = Arc::new(MemoryEventLog::default());
+    let orch = Orchestrator::new()
+        .with_signing_key(TEST_SIGNING_KEY.to_vec())
+        .with_event_log(event_log.clone());
+    let wf = WorkflowId::from("wf-submit-dag");
+
+    // a、b 为根，c 依赖二者（菱形的一半）。
+    let mut dag = Dag::new();
+    dag.add_node(make_node("a", "a")).unwrap();
+    dag.add_node(make_node("b", "b")).unwrap();
+    dag.add_node(make_node("c", "c")).unwrap();
+    dag.add_edge(TaskId::from("a".to_string()), TaskId::from("c".to_string()))
+        .unwrap();
+    dag.add_edge(TaskId::from("b".to_string()), TaskId::from("c".to_string()))
+        .unwrap();
+
+    let roots = orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
+    let mut root_ids: Vec<String> = roots.iter().map(|t| t.id.to_string()).collect();
+    root_ids.sort();
+    assert_eq!(root_ids, vec!["a", "b"], "只有根任务应被返回");
+
+    // 提交后立即 Running：不存在「已登记但未启动」的中间态。
+    let state = orch
+        .state
+        .lock_slot_read(&wf)
+        .expect("workflow slot")
+        .execution
+        .state;
+    assert_eq!(state, Phase::Running);
+
+    // journal：写入只经过一次 append_events。
+    assert_eq!(event_log.batch_appends(), 1, "整图提交必须只落一个批次");
+    let names = event_names(&read_history(&event_log, &wf));
+    assert_eq!(
+        names.iter().filter(|n| **n == "NodeAdded").count(),
+        3,
+        "got {names:?}"
+    );
+    for expected in ["Submitted", "NodesSealed", "Started"] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+
+    // 根任务 payload 已签名：未签名会被 `require_payload_signing` 节点拒绝。
+    for task in &roots {
+        assert!(
+            !task.payload.is_empty(),
+            "root {} payload must be signed",
+            task.id
+        );
+    }
+}
+
+/// 空图不能走 `submit_dag`：空 DAG 是 flow 增量提交的外壳，没有根任务。
+#[tokio::test]
+async fn submit_dag_rejects_empty_graph() {
+    let orch = Orchestrator::new();
+    let err = orch
+        .submit_dag(WorkflowId::from("wf-empty-dag"), Dag::new(), None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ActantError::Config(_)), "{err}");
+}
+
+/// 图语义随 journal 恢复：Dag 快照缺失时也不能退回默认语义。
+///
+/// `any_of` 与 `all_of` 的差别只在「有前驱失败」后显现：前者留着合流，
+/// 后者立刻剪掉。语义若丢失，重启后的工作流会按错误规则收尾——而这件事
+/// 在状态里看不出来（任务还没失败），所以直接断言恢复出的声明。
+#[tokio::test]
+async fn recover_keeps_graph_semantics_when_dag_snapshot_missing() {
+    use crate::common::STORE_KEY_DAG;
+    use crate::runtime::state::log::MemoryEventLog;
+    use crate::runtime::workflow::GraphSemanticsSpec;
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let event_log = Arc::new(MemoryEventLog::default());
+    let wf = WorkflowId::from("wf-journal-only-semantics");
+
+    let orch = Orchestrator::new()
+        .with_signing_key(TEST_SIGNING_KEY.to_vec())
+        .with_store(store.clone())
+        .with_event_log(event_log.clone());
+    let mut dag = make_linear_dag();
+    dag.graph_semantics = GraphSemanticsSpec::AnyOf;
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
+    orch.flush_dirty().await.unwrap();
+    drop(orch);
+
+    store
+        .delete_batch(&[format!("{STORE_KEY_DAG}{}", wf.as_str())])
+        .await
+        .unwrap();
+
+    let recovered = Orchestrator::recover(store, recover_config(), Some(event_log))
+        .await
+        .unwrap();
+    let dag = recovered.get_dag(&wf).expect("dag rebuilt from journal");
+    assert_eq!(
+        dag.graph_semantics,
+        GraphSemanticsSpec::AnyOf,
+        "语义声明未随 journal 恢复：重启后会按 all_of 静默继续"
+    );
+    let state = recovered.get_state(&wf).unwrap();
+    assert_eq!(state.graph_semantics().name(), "any_of");
+}
+
+// ───────────────────────── 声明式图的数据依赖（输入随派发帧搬运） ─────────────────────────
+
+/// 前驱完成后，后继的派发载荷前缀携带前驱结果字节，顺序与 `DagNode::inputs` 一致。
+///
+/// 这是「提交时不需要上游值」的唯一证据：整图在 `src` 完成前就已登记，载荷里
+/// 只有一个下标；字节是派发前一刻才被搬进去的。
+#[tokio::test]
+async fn dispatch_payload_carries_upstream_results() {
+    let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
+    let wf = WorkflowId::from("wf-deferred-inputs");
+
+    let mut dag = Dag::new();
+    dag.add_node(make_node("src", "src")).unwrap();
+    dag.add_node(make_node("other", "other")).unwrap();
+    let mut join = make_node("join", "join");
+    join.payload = b"\x02body".to_vec();
+    // 顺序即编号：先 other 再 src，前缀里也按这个顺序。
+    join.inputs = vec![TaskId::from("other"), TaskId::from("src")];
+    dag.add_node(join).unwrap();
+    dag.add_edge(TaskId::from("src"), TaskId::from("join"))
+        .unwrap();
+    dag.add_edge(TaskId::from("other"), TaskId::from("join"))
+        .unwrap();
+
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
+    orch.mark_task_running(&wf, &TaskId::from("src")).unwrap();
+    let (after_src, _) = orch
+        .on_task_completed(&wf, &TaskId::from("src"), b"R-".to_vec(), None)
+        .await
+        .unwrap();
+    assert!(
+        after_src.is_empty(),
+        "还有 other 未完成，join 不应就绪: {:?}",
+        after_src.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()
+    );
+    // 两个前驱都完成后 join 才就绪。
+    orch.mark_task_running(&wf, &TaskId::from("other")).unwrap();
+    let (ready, _terminal) = orch
+        .on_task_completed(&wf, &TaskId::from("other"), b"OTHER".to_vec(), None)
+        .await
+        .unwrap();
+    let join_task = ready
+        .iter()
+        .find(|t| t.id.as_str() == "join")
+        .expect("join should be ready once both predecessors completed");
+
+    let body = crate::common::payload::verify(TEST_SIGNING_KEY, join_task.payload.clone())
+        .expect("dispatch payload must be signed");
+    assert_eq!(body[0], crate::common::payload::INPUTS_FRAME_VERSION);
+    assert_eq!(&body[1..5], &2u32.to_le_bytes(), "inputs count");
+    let first_len = u32::from_le_bytes(body[5..9].try_into().unwrap()) as usize;
+    assert_eq!(
+        &body[9..9 + first_len],
+        b"OTHER",
+        "第一个输入是 other 的结果"
+    );
+    let second_len_off = 9 + first_len;
+    let second_len =
+        u32::from_le_bytes(body[second_len_off..second_len_off + 4].try_into().unwrap()) as usize;
+    assert_eq!(
+        &body[second_len_off + 4..second_len_off + 4 + second_len],
+        b"R-",
+        "第二个输入是 src 的结果"
+    );
+    assert_eq!(&body[second_len_off + 4 + second_len..], b"\x02body");
+}
+
+/// 上游结果超过派发帧上限时，工作流以 `Failed` 收尾而不是停在 `Running`。
+///
+/// 载荷构造失败发生在「前驱已完成、后继已就绪」的交界处：错误若只是冒给
+/// 调用方，合流节点永远等不到派发，工作流既不终态也没有指向原因的错误。
+#[tokio::test]
+async fn oversized_upstream_result_fails_workflow_instead_of_stalling() {
+    let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
+    let wf = WorkflowId::from("wf-oversized-input");
+
+    let mut dag = Dag::new();
+    dag.add_node(make_node("src", "src")).unwrap();
+    let mut join = make_node("join", "join");
+    join.inputs = vec![TaskId::from("src")];
+    dag.add_node(join).unwrap();
+    dag.add_edge(TaskId::from("src"), TaskId::from("join"))
+        .unwrap();
+
+    orch.submit_dag(wf.clone(), dag, None, None).await.unwrap();
+    orch.mark_task_running(&wf, &TaskId::from("src")).unwrap();
+    let big = vec![0u8; crate::common::MAX_DECODE_SIZE];
+    let (_ready, terminal) = orch
+        .on_task_completed(&wf, &TaskId::from("src"), big, None)
+        .await
+        .expect("dispatch failure must be absorbed into the workflow state");
+
+    assert!(terminal, "working must terminate instead of stalling");
+    let state = orch.get_state(&wf).unwrap();
+    assert_eq!(state.state, Phase::Failed);
+    let error = state.error.unwrap_or_default();
+    assert!(error.contains("decode limit"), "{error}");
+    assert!(error.contains("Ref"), "错误要给出替代路径: {error}");
+}
+
+/// 数据依赖必须同时是边：只有 `inputs` 没有边的图，提交期就要拒绝。
+///
+/// 放过它会怎样：节点在前驱尚未执行时就被判就绪，派发期才发现上游结果
+/// 缺失，整图在运行中途失败——错误信息还只有一句「result is unavailable」。
+#[tokio::test]
+async fn submit_dag_rejects_data_dependency_without_edge() {
+    let event_log = Arc::new(MemoryEventLog::default());
+    let orch = Orchestrator::new()
+        .with_signing_key(TEST_SIGNING_KEY.to_vec())
+        .with_event_log(event_log);
+    let wf = WorkflowId::from("wf-submit-dag-bad-inputs");
+
+    let mut dag = Dag::new();
+    dag.add_node(make_node("a", "a")).unwrap();
+    let mut consumer = make_node("b", "b");
+    consumer.inputs = vec![TaskId::from("a".to_string())];
+    dag.add_node(consumer).unwrap();
+
+    let err = orch
+        .submit_dag(wf.clone(), dag, None, None)
+        .await
+        .expect_err("inputs without an edge must be rejected at submit time");
+    let message = err.to_string();
+    assert!(
+        message.contains("no edge"),
+        "error must explain the missing edge: {message}"
+    );
+    // 拒绝必须发生在落盘之前：工作流不得处于已提交状态。
+    assert!(
+        orch.get_workflow_state_bytes(&wf).await.is_none(),
+        "rejected submission must not create workflow state"
+    );
+}
+
+/// 未知任务作为数据依赖同样在提交期拒绝（而不是派发期整图失败）。
+#[tokio::test]
+async fn submit_dag_rejects_unknown_data_dependency() {
+    let orch = Orchestrator::new().with_signing_key(TEST_SIGNING_KEY.to_vec());
+    let wf = WorkflowId::from("wf-submit-dag-unknown-input");
+
+    let mut dag = Dag::new();
+    let mut consumer = make_node("b", "b");
+    consumer.inputs = vec![TaskId::from("missing".to_string())];
+    dag.add_node(consumer).unwrap();
+
+    let err = orch
+        .submit_dag(wf, dag, None, None)
+        .await
+        .expect_err("unknown input must be rejected");
+    assert!(
+        err.to_string().contains("unknown task"),
+        "error must name the unknown input: {err}"
+    );
+}
+
+/// 水位只前进：并发追加时旧事件后记录不得覆盖更大的 EventId。
+#[test]
+fn record_event_seq_never_moves_backwards() {
+    use crate::common::HlcTimestamp;
+    use crate::runtime::state::log::EventId;
+
+    let orch = Orchestrator::new();
+    let wf = WorkflowId::from("wf-watermark-monotonic");
+    let newer = EventId {
+        timestamp: HlcTimestamp::from_parts(200, 0),
+        sequence: 1,
+    };
+    let older = EventId {
+        timestamp: HlcTimestamp::from_parts(100, 0),
+        sequence: 9,
+    };
+
+    orch.state.record_event_seq(&wf, newer);
+    orch.state.record_event_seq(&wf, older);
+    assert_eq!(orch.state.event_seq(&wf), Some(newer));
+}
+
+/// 非终态淘汰合成 Cancelled 终态摘要：删除运行中工作流后 `state_summary`
+/// 不得永远返回幽灵 Running（SSE 等待终态的轮询会永不收敛）；同时摘要必须
+/// 存在——迟到结果守卫按 `has_evicted_summary` 把结果按终局吞掉，删掉摘要
+/// 会让结果进入无终结的重投循环。
+#[tokio::test]
+async fn evicting_running_workflow_synthesizes_cancelled_summary() {
+    use crate::runtime::state::log::MemoryEventLog;
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let log = Arc::new(MemoryEventLog::default());
+    let mut config = ActantConfig {
+        payload_signing_key: TEST_SIGNING_KEY.to_vec(),
+        ..ActantConfig::default()
+    };
+    config.workflow.completed_retention_count = 0;
+    let orch = Orchestrator::new()
+        .with_config(config)
+        .with_store(store.clone())
+        .with_event_log(log.clone());
+    let wf = WorkflowId::from("wf-ghost-summary");
+    let mut dag = Dag::new();
+    dag.add_node(make_node("only", "only")).unwrap();
+    orch.submit(wf.clone(), dag).await.unwrap();
+
+    // 提交后未推进任何任务：slot 处于非终态。
+    assert!(!orch.state_summary(&wf).unwrap().state.is_empty());
+    orch.evict_workflow(&wf).await;
+
+    let summary = orch
+        .state_summary(&wf)
+        .expect("淘汰后摘要必须保留（迟到结果守卫依赖）");
+    assert_eq!(
+        summary.state,
+        crate::runtime::workflow::dag::phase_str::CANCELLED,
+        "非终态淘汰必须合成终态摘要，不得留存 Running"
+    );
+    assert!(
+        summary
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("deleted before completion"),
+        "合成摘要应注明删除原因: {:?}",
+        summary.error
+    );
+    assert!(orch.has_evicted_summary(&wf));
 }

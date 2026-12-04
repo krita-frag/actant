@@ -111,6 +111,7 @@ impl DagGossip {
                 workflow_id,
                 succeeded_count: summary.succeeded_count,
                 total_count: summary.total_count,
+                task_set_hash: summary.task_set_hash,
             })
             .collect();
 
@@ -142,14 +143,24 @@ impl DagGossip {
             .workflow
             .call_decode(workflow_methods::LIST_STATE_SUMMARIES, ())
             .await?;
-        let local_index: std::collections::HashMap<WorkflowId, (usize, usize)> = local_summaries
-            .into_iter()
-            .map(|(id, summary)| (id, (summary.total_count, summary.succeeded_count)))
-            .collect();
+        let local_index: std::collections::HashMap<WorkflowId, (usize, usize, u64)> =
+            local_summaries
+                .into_iter()
+                .map(|(id, summary)| {
+                    (
+                        id,
+                        (
+                            summary.total_count,
+                            summary.succeeded_count,
+                            summary.task_set_hash,
+                        ),
+                    )
+                })
+                .collect();
 
         for remote_head in &exchange.heads {
             // 索引里没有即视为未知工作流（下一轮 heads 重试）。比较只需计数
-            // 标量，走 summary 避免全量克隆与 4MiB 解码上限。
+            // 标量 + 任务集指纹，走 summary 避免全量克隆与 4MiB 解码上限。
             match local_index.get(&remote_head.workflow_id).copied() {
                 None => {
                     tracing::info!(
@@ -184,13 +195,16 @@ impl DagGossip {
                         continue;
                     }
                 }
-                Some((local_total, local_succeeded)) => {
+                Some((local_total, local_succeeded, local_hash)) => {
                     // 落后判据必须同时看节点数：flow 增量提交的新节点在它**成功**
                     // 之前不会改变 succeeded_count，只看成功数会让"仍在 Running
                     // 的任务"永远复制不到对端——编排节点失联后接管方手里没有可
                     // 重调度的任务，工作流停摆。
+                    // 任务集指纹：计数相同但集合分歧（宿主代码漂移未 bump
+                    // version）仅比计数会结构性漏同步，不等即拉全量比对。
                     if remote_head.total_count > local_total
                         || remote_head.succeeded_count > local_succeeded
+                        || remote_head.task_set_hash != local_hash
                     {
                         tracing::info!(
                             "workflow {} behind: local {}/{} < remote {}/{}, requesting state",
@@ -200,8 +214,19 @@ impl DagGossip {
                             remote_head.succeeded_count,
                             remote_head.total_count
                         );
-                        self.ensure_state_request(&remote_head.workflow_id, &exchange.node_id)
-                            .await?;
+                        // 与上方 unknown 分支同口径：单个 head 的失败不得用
+                        // `?` 中断本轮，剩余 heads 仍需处理；失败的请求由
+                        // retry_pending_state_requests 重试腿补偿。
+                        if let Err(e) = self
+                            .ensure_state_request(&remote_head.workflow_id, &exchange.node_id)
+                            .await
+                        {
+                            tracing::warn!(
+                                workflow_id = %remote_head.workflow_id.as_str(),
+                                error = %e,
+                                "failed to queue state request; skipping this head"
+                            );
+                        }
                     }
                 }
             }
@@ -303,9 +328,12 @@ impl DagGossip {
             }
         };
         if is_placeholder {
+            // 走 DISCARD_PLACEHOLDER 而非 DELETE_WORKFLOW：占位符是"暂时
+            // 拉不到状态"的本地假象，写墓碑/合成终态摘要/隐藏 topic 会把
+            // 网络抖动升级为本地永久淘汰。
             if let Err(e) = self
                 .workflow
-                .call_void(workflow_methods::DELETE_WORKFLOW, workflow_id)
+                .call_void(workflow_methods::DISCARD_PLACEHOLDER, workflow_id)
                 .await
             {
                 tracing::warn!(
@@ -462,6 +490,23 @@ impl DagGossip {
                 ),
             )
             .await?;
+        // `restore_workflow_from_bytes` 对不完整/损坏快照整份拒绝（保留
+        // Loading 占位符）。占位符仍是 Loading 时不得记为已恢复：保留
+        // `state_requests` 让重试腿继续拉全量，也不写 `replica_origins`
+        //（副本并未落地，否则第 6 腿会把它当有效副本）。
+        let still_placeholder = self
+            .workflow
+            .call_decode::<bool, _>(workflow_methods::IS_PLACEHOLDER, &response.workflow_id)
+            .await
+            .unwrap_or(false);
+        if still_placeholder {
+            tracing::warn!(
+                workflow = %response.workflow_id.as_str(),
+                "workflow state response rejected (incomplete or corrupt snapshot); \
+                 keeping placeholder and state request for retry"
+            );
+            return Ok(());
+        }
         self.state_requests.remove(&response.workflow_id);
         if let (Some(origins), Some(provider), true) =
             (self.replica_origins.as_ref(), provider, adopted)

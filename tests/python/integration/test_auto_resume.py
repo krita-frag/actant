@@ -1,11 +1,10 @@
-"""恢复闭环测试：``Runtime.host_flows(once=True)`` 与 ``start(auto_resume=True)``。
+"""恢复闭环测试：``Runtime.host_flows(once=True)``。
 
 崩溃重启后，Orchestrator 只恢复**已登记节点**；崩溃点之后尚未提交的节点
-不在 DAG 中，必须重放 flow 体重建。本文件固定三条契约：
+不在 DAG 中，必须重放 flow 体重建。本文件固定两条契约：
 
 1. 显式入口 ``Runtime.host_flows(once=True)`` 阻塞重放未终态工作流，缺口节点补提交。
-2. ``start(auto_resume=True)`` 在后台线程完成同样的重放，不阻塞启动。
-3. ``auto_resume`` 默认关闭——重放会执行用户 flow 代码，必须显式选择。
+2. ``start()`` 不隐式重放——重放会执行用户 flow 代码，必须显式选择。
 """
 
 from __future__ import annotations
@@ -155,34 +154,8 @@ class TestRecoveryClosure:
         assert _executions(marker) == 1, "已完成节点不得在恢复时重跑"
         assert Path(out).read_text().splitlines() == ["done"]
 
-    def test_start_auto_resume_recovers_in_background(self, tmp_path) -> None:
-        """`start(auto_resume=True)`：后台恢复，不阻塞启动。"""
-        data_dir = str(tmp_path / "data")
-        marker = str(tmp_path / "stage.txt")
-        out = str(tmp_path / "out.txt")
-        workflow_id = _run_until_stage_completed(data_dir, marker, out)
-
-        rt = Runtime(name="ar-node", data_dir=data_dir)
-        begun = time.monotonic()
-        rt.start(auto_resume=True)
-        startup_elapsed = time.monotonic() - begun
-        try:
-            assert startup_elapsed < 10.0, (
-                f"auto_resume 不应阻塞启动，实际耗时 {startup_elapsed:.1f}s"
-            )
-            _signal_until_delivered(rt, workflow_id, "go")
-            _wait_until(
-                lambda: _state(rt, workflow_id) == "Completed",
-                what="workflow Completed via auto_resume",
-            )
-        finally:
-            rt.stop()
-
-        assert _executions(marker) == 1
-        assert Path(out).read_text().splitlines() == ["done"]
-
-    def test_auto_resume_is_off_by_default(self, tmp_path) -> None:
-        """默认不自动恢复：等待点保持挂起，缺口节点不被提交。"""
+    def test_start_does_not_host_flows_by_default(self, tmp_path) -> None:
+        """默认启动不重放：等待点保持挂起，缺口节点不被提交。"""
         data_dir = str(tmp_path / "data")
         marker = str(tmp_path / "stage.txt")
         out = str(tmp_path / "out.txt")
@@ -203,30 +176,3 @@ class TestRecoveryClosure:
         with pytest.raises(InvalidStateError):
             rt.host_flows(once=True)
         rt.stop()
-
-
-def test_auto_resume_uses_concurrent_driver(monkeypatch: pytest.MonkeyPatch) -> None:
-    """auto_resume 必须使用并发驱动：单线程驱动会挡住其余工作流。"""
-    from actant.driver import EventLoopDriver
-
-    rt = Runtime(name="ar-driver-choice")
-    captured: list[object] = []
-
-    def _fake_host_flows(
-        self: Runtime,
-        *,
-        once: bool = True,
-        timeout_ms: int = 0,
-        driver: object = None,
-    ) -> list[str]:
-        captured.append(driver)
-        return []
-
-    monkeypatch.setattr(Runtime, "host_flows", _fake_host_flows)
-    rt._spawn_auto_resume()
-    assert rt._auto_resume_thread is not None
-    rt._auto_resume_thread.join(timeout=5.0)
-
-    assert captured, "auto_resume 必须调用 host_flows"
-    driver = captured[0]
-    assert isinstance(driver, EventLoopDriver)

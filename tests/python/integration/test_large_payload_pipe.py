@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from actant import AsyncResult, Runtime, task
+from actant import Future, Runtime, task
 
 _PAYLOAD_SIZE = 1024 * 1024
 
@@ -29,7 +29,7 @@ _big_blob = task(_big_blob_fn)
 def test_large_payload_roundtrip_via_pipe() -> None:
     """~1MB 结果载荷经 pipe 帧路径返回，字节内容完整无损。"""
     with Runtime():
-        handle: AsyncResult[Any] = _big_blob.submit(_PAYLOAD_SIZE)
+        handle: Future[Any] = _big_blob.submit(_PAYLOAD_SIZE)
         deadline = time.monotonic() + 10
         while not handle.done() and time.monotonic() < deadline:
             time.sleep(0.02)

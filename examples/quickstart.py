@@ -23,7 +23,7 @@ from actant.exceptions import InternalError, InvalidStateError
 class RouteRequest:
     task_name: str
     peers: list[str] = field(default_factory=list)
-    tags: list[str] = field(default_factory=list)
+    labels: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -48,17 +48,17 @@ def main() -> None:
 
         # 自定义路由 capability：后注册的 handler 在 ask 中优先决策。
         rt.layer("MyRouter", "ask").chain(
-            lambda ctx: "dedicated-node" if "gpu" in ctx.tags else None
+            lambda ctx: "dedicated-node" if "gpu" in ctx.labels else None
         )
         route = ask(
-            "MyRouter", RouteRequest(task_name="train", peers=["a", "b"], tags=["gpu"])
+            "MyRouter",
+            RouteRequest(task_name="train", peers=["a", "b"], labels=["gpu"]),
         )
-        print(f"  routing(tag=gpu)            -> {route}")
+        print(f"  routing(label=gpu)          -> {route}")
 
         # 自定义 handler 弃权（None）时继续向前查找；无 handler 则返回 None。
         route = ask("MyRouter", RouteRequest(task_name="etl", peers=["a", "b"]))
         print(f"  routing(no gpu)             -> {route}")
-
         # 自定义调度 capability。
         rt.layer("MyScheduler", "ask").chain(
             lambda ctx: ctx.pending[0] if ctx.pending else None

@@ -12,19 +12,29 @@
 
 from __future__ import annotations
 
+from actant._internal.placement import explain
+from actant._internal.pool import Pool
 from actant.ext.config import RuntimeConfigBuilder, runtime_config
 from actant.ext.discovery import Dialer, PeerBeacon
-from actant.ext.placement import PlacementPolicy, bind_placement_policy
-from actant.ext.types import NodeView, PlacementContext, PlacementDecision
+from actant.ext.extension import Extension
+from actant.ext.routing import PlacementPolicy, bind_placement_policy
+from actant.ext.views import (
+    NodeView,
+    PlacementContext,
+    PlacementDecision,
+)
 
 __all__ = [
     "Dialer",
+    "Extension",
     "NodeView",
     "PeerBeacon",
     "PlacementContext",
     "PlacementDecision",
     "PlacementPolicy",
+    "Pool",
     "RuntimeConfigBuilder",
     "bind_placement_policy",
+    "explain",
     "runtime_config",
 ]

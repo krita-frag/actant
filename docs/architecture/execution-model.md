@@ -44,16 +44,26 @@ Kernel 是事实源；Driver 与 Worker 都可以崩溃重启，不能持有唯�
 - 任务即 activity：输入输出是 cloudpickle payload，Kernel 不解析。
 - 任务有硬超时；超时会杀死 worker 进程并产生 `ActantTimeoutError`。
 - 任务失败按 `RetryPolicy` 重试；worker 崩溃走 crash failover，不计入业务重试次数。
-- 结果通过 `AsyncResult` 回传；大结果走 `ValueStore`，小结果走内联值。
+- 结果通过 `Future` 回传；大结果走 `ValueStore`，小结果走内联值。
 - 任务节点完成后不会因重放再次执行；未完成节点在 failover 后可能被重新调度。
 
 ## 结果回灌与裁决
 
-本地 worker 的结果帧正文**对 Rust 不透明**：业务失败由 worker 编码进正文
-（`[1B 成功标志][payload]`），`ProcessTaskDispatcher` 对成功与失败都返回
-`Ok(Ok(body))`。只有 Python 侧能区分二者，因此编排推进与重试裁决由 Python 事件
-泵解析后经 `report_task_result` 发起，Rust 侧再经 `ON_TASK_RESULT` 单入口回灌
-orchestrator。
+本地 worker 的结果帧正文对 Rust **不透明**，但**结局不依赖正文**：worker 用帧类型
+区分成功 / 业务失败 / 取消，`ProcessTaskDispatcher` 返回 `TaskOutcome` 三态，
+`build_completion_from_dispatch_result` 据此直接构造终态。失败帧的正文前置一段
+可读摘要（`[1B 0x00][u16 len(text)][text][异常载荷]`），内核取摘要填
+`TaskCompletion::error`，异常载荷原样留给提交方还原异常类型——两者都不需要内核
+解析宿主语言序列化格式。
+
+编排推进与重试裁决因此不再依赖 Python 侧的分类：Python 结果泵只做句柄终态与
+可观测性，Rust 侧经 `ON_TASK_RESULT`（远端直连 / gossip / 重试）与
+`ON_TASK_RESULTS_BATCH`（本地结果泵整批）回灌，两条入口共用同一套裁决与
+副作用。结果泵按 `workflow_id` 分片合并同批终态，一次
+`ON_TASK_RESULTS_BATCH` 回灌整批；orchestrator 在同一 journal 作用域内推进，整批
+`TaskCompleted` / 工作流终态事件合并成一次 `append_events`，`Sync` 模式下每批只付
+一次 fsync。单条 `ON_TASK_RESULT` 保留给 Rust 嵌入方与重试路径（Worker 单条上报
+内部按批长度 1 处理）。
 
 裁决取值：
 
@@ -111,7 +121,9 @@ Python 侧的 `host_flows` 负责扫描 journal、跳过 `continue_as_new` 后�
 - `@flow` 的同步直接调用同样走协程重放，由一次性 loop + 单 worker 执行器驱动，
   调用返回时回收；
 - 同步 flow 体不在调用线程执行：调用方 `ContextVar` 经 `copy_context` 传递，
-  `threading.local` 状态不会跨线程，请用 `ContextVar` 承载 flow 内上下文。
+  `threading.local` 状态不会跨线程，请用 `ContextVar` 承载 flow 内上下文；
+- 在**已有运行中 event loop** 的线程上直接调用同步 flow 会抛
+  `BlockingInEventLoopError`，不会在该线程上阻塞等待；async 上下文请改用 async flow。
 
 自动创建的驱动由 `host_flows` 自己收尾：`once=True` 会在全部重放完成后才返回。
 显式传入驱动时由调用方负责 `join()` / `close()`。
@@ -157,7 +169,7 @@ with actant.Runtime() as rt:
 
 - 等待点键与序号规则与同步 API 一致（`timer-{n}`、信号名），因此信号先到缓冲、
   重放命中与跨重启恢复完全复用既有实现；异步驱动不新增 journal 原语。
-- `ctx.submit` 提交后 `await` 任务结果：参数中的 `AsyncResult` 用 `await` 解析，
+- `ctx.submit` 提交后 `await` 任务结果：参数中的 `Future` 用 `await` 解析，
   上游 `task_id` 仍作为 DAG 依赖传给 orchestrator；完成后节点不因重放再执行。
 - 流程上下文用 `ContextVar` 隔离：同一 event loop 上的多个协程在 `await` 之间不会
   互相污染线程局部状态。

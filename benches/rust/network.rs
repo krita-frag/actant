@@ -1,7 +1,7 @@
 //! 网络层 wire 协议编解码基准测试。
 //!
 //! 测量跨节点消息的热点路径：
-//! - `WireEnvelope::wrap` — 发送方封装（含 UUID v4 生成 + postcard 序列化）
+//! - `encode_envelope` — 发送方封装（含 UUID v4 生成 + postcard 序列化）
 //! - `WireEnvelope::decode` — 接收方解码（含版本校验 + postcard 反序列化）
 //!
 //! 这两条路径在每个跨节点消息上都会执行：
@@ -17,7 +17,7 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 
 // wire 模块本身是 pub(crate)，类型通过 common 的 #[doc(hidden)] re-export 暴露
 // 供测试与基准测试使用。
-use actant_core::common::NodeId;
+use actant_core::common::{encode_envelope, NodeId};
 use actant_core::common::{NodeHeartbeat, WireEnvelope, WireMessage};
 
 /// 构造一个 NodeHeartbeat（规模由容量字段决定）。
@@ -39,18 +39,19 @@ fn make_node_heartbeat() -> WireMessage {
     })
 }
 
-/// `WireEnvelope::wrap`：发送方封装（UUID + postcard 序列化）。
-fn bench_wrap(c: &mut Criterion) {
+/// `encode_envelope`：发送方封装（UUID + postcard 序列化 + MAC）。
+fn bench_encode_envelope(c: &mut Criterion) {
     let heartbeat = make_node_heartbeat();
 
-    let mut group = c.benchmark_group("network/wrap");
+    let mut group = c.benchmark_group("network/encode_envelope");
     group.bench_with_input(
         BenchmarkId::new("node_heartbeat", "10wf"),
         &heartbeat,
         |b, msg| {
             b.iter(|| {
-                let env = WireEnvelope::wrap(black_box(msg.clone())).expect("wire envelope wrap");
-                black_box(env);
+                let bytes =
+                    encode_envelope(black_box(msg.clone())).expect("encode envelope failed");
+                black_box(bytes);
             });
         },
     );
@@ -59,11 +60,10 @@ fn bench_wrap(c: &mut Criterion) {
 
 /// `WireEnvelope::decode`：接收方解码（版本校验 + postcard 反序列化）。
 ///
-/// wrap → decode 是 round-trip 路径，decode 单独测量反序列化开销。
+/// encode → decode 是 round-trip 路径，decode 单独测量反序列化开销。
 fn bench_decode(c: &mut Criterion) {
     let heartbeat = make_node_heartbeat();
-    let heartbeat_bytes =
-        postcard::to_allocvec(&WireEnvelope::wrap(heartbeat).expect("wire envelope wrap")).unwrap();
+    let heartbeat_bytes = encode_envelope(heartbeat).expect("encode envelope failed");
 
     let mut group = c.benchmark_group("network/decode");
     group.bench_with_input(
@@ -79,7 +79,7 @@ fn bench_decode(c: &mut Criterion) {
     group.finish();
 }
 
-/// wrap → decode round-trip：测量完整跨节点消息处理路径的纯开销
+/// encode → decode round-trip：测量完整跨节点消息处理路径的纯开销
 /// （不含网络 IO，仅协议层）。
 fn bench_round_trip(c: &mut Criterion) {
     let heartbeat = make_node_heartbeat();
@@ -90,8 +90,8 @@ fn bench_round_trip(c: &mut Criterion) {
         &heartbeat,
         |b, msg| {
             b.iter(|| {
-                let env = WireEnvelope::wrap(black_box(msg.clone())).expect("wire envelope wrap");
-                let bytes = postcard::to_allocvec(&env).unwrap();
+                let bytes =
+                    encode_envelope(black_box(msg.clone())).expect("encode envelope failed");
                 let decoded = WireEnvelope::decode(black_box(&bytes));
                 black_box(decoded);
             });
@@ -100,5 +100,10 @@ fn bench_round_trip(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(network_benches, bench_wrap, bench_decode, bench_round_trip,);
+criterion_group!(
+    network_benches,
+    bench_encode_envelope,
+    bench_decode,
+    bench_round_trip,
+);
 criterion_main!(network_benches);

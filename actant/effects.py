@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, NoReturn, cast
 
-from actant._internal.async_dispatch import context_dual
+from actant._internal.dispatch import context_dual
 from actant._internal.runtime import Runtime, _require_runtime
 from actant.capabilities import CapabilityMeta, EffectKind
 from actant.exceptions import InternalError, InvalidStateError
@@ -117,6 +117,11 @@ def _validate_perform_batch(items: Any) -> None:
                 f"perform_batch: items[{i}] must be a (name, request) tuple, "
                 f"got {type(item).__name__}"
             )
+        if not isinstance(item[0], str):
+            raise TypeError(
+                f"perform_batch: items[{i}][0] must be a str capability name, "
+                f"got {type(item[0]).__name__}"
+            )
 
 
 def _perform_batch_sync(items: list[tuple[str, Any]]) -> list[Any]:
@@ -141,10 +146,18 @@ def _perform_batch_sync(items: list[tuple[str, Any]]) -> list[Any]:
         return []
     runtime = _require_runtime("perform_batch")
     runtime._record_effects([(name, "perform") for name, _ in items])
+    # 批次内同 capability 复用一份 handler 快照：减少逐项取锁拷贝，并让整批
+    # 看到一致的注册视图。
+    snapshots: dict[str, Any] = {}
+    for name, _ in items:
+        if name not in snapshots:
+            snapshots[name] = runtime._snapshot(name)
     results: list[Any] = []
-    for name, request in list(items):
+    for name, request in items:
         try:
-            results.append(runtime._dispatch_perform(name, request))
+            results.append(
+                runtime._dispatch_perform(name, request, handlers=snapshots[name])
+            )
         except Exception as exc:
             results.append(exc)
     return results
@@ -157,7 +170,7 @@ async def _perform_batch_async(items: list[tuple[str, Any]]) -> list[Any]:
         return []
     runtime = _require_runtime("perform_batch")
     runtime._record_effects([(name, "perform") for name, _ in items])
-    return cast("list[Any]", await runtime._dispatch_perform_batch_async(list(items)))
+    return cast("list[Any]", await runtime._dispatch_perform_batch_async(items))
 
 
 #: 公开入口：按当前上下文在同步 / 异步后端之间自适应。

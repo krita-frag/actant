@@ -3,7 +3,7 @@
 验证：
 - ``actant.metrics_text()`` 顶层便捷函数返回 Prometheus exposition format 文本。
 
-HTTP 托管（``/metrics`` 端点）已从核心层外置：不提供自动化测试，
+HTTP 托管（``/metrics`` 端点）不在核心层：不提供自动化测试，
 托管样例见 ``examples/metrics_server.py`` 与 ``actant worker --metrics-port``。
 """
 
@@ -95,3 +95,30 @@ class TestRoutePolicyMetrics:
             assert _identity.submit(3).result(timeout=10) == 3
             text = metrics_text()
         assert 'outcome="error"' in text
+
+
+def test_failed_submit_not_counted_as_submitted() -> None:
+    """未启动 Runtime 上提交失败不计入 tasks.submitted。
+
+    计数在入队成功之后发生：未启动 / 背压 / 通道关闭都不算 submitted，
+    指标才与实际入队量一致。
+    """
+    # 不 start()：submit_channel 未就绪，core() 会抛 RuntimeError。
+    _ = actant.Runtime()
+
+    @actant.task
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    before = _extract_counter(metrics_text(), "actant_tasks_submitted")
+    with pytest.raises(RuntimeError):
+        add.submit(1, 2)
+    after = _extract_counter(metrics_text(), "actant_tasks_submitted")
+    assert before == after, (before, after)
+
+
+def _extract_counter(text: str, name: str) -> int:
+    for line in text.splitlines():
+        if line.startswith(f"{name} ") or line.startswith(f"{name}{{"):
+            return int(float(line.rsplit(" ", 1)[-1]))
+    return 0

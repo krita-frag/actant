@@ -1,6 +1,6 @@
 """任务序列化 / 执行 / 事件广播辅助函数。
 
-依赖 ``context``（``get_task_context``），不依赖 ``AsyncResult`` / ``Task``，
+依赖 ``context``（``get_task_context``），不依赖 ``Future`` / ``Task``，
 避免循环导入。
 """
 
@@ -11,13 +11,16 @@ import logging
 import struct
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from typing import Any, Literal, cast
 
 import cloudpickle
 
-from actant._internal.async_dispatch import cancel_pending_loop_tasks, is_async_fn
+from actant._internal.dispatch import cancel_pending_loop_tasks, is_async_fn
+from actant._internal.tasks import frame
 from actant._internal.tasks.context import get_task_context
+from actant.actant import _protocol_limits
 from actant.capabilities import TASK_LIFECYCLE, TaskEvent
 from actant.exceptions import (
     ActantError,
@@ -47,6 +50,11 @@ _EVENT_BATCHER_CLOSE_JOIN_TIMEOUT: float = 5.0
 # 同时让「100 条阈值」只在真正的高吞吐场景才触发。
 _DEFAULT_EVENT_FLUSH_INTERVAL_MS = 25
 
+# 事件批处理缓冲上限（条数）。lifecycle 是**可丢**的观测通道（见 Runtime.health
+# 文档）；用户 handler 慢或阻塞时，生产者不得因此无界堆积。超限丢最旧事件并
+# 计数，保留最近状态。
+_DEFAULT_EVENT_BUFFER_LIMIT = 10_000
+
 # Dispatch 载荷版本字节（与 `actant/_internal/tasks/worker.py` 保持一致）。
 # v2：控制元数据内联为紧凑二进制头部，载荷仅序列化 (func, args, kwargs)。
 _PAYLOAD_VERSION = 0x02
@@ -58,44 +66,13 @@ V2_TASK_ID_LEN_OFFSET = V2_HEADER_STRUCT.size - 2
 V2_TASK_ID_OFFSET = V2_HEADER_STRUCT.size
 
 # worker 帧协议上限。超限只可能是长度字段被腐蚀或载荷失控膨胀；
-# 提交侧与 worker 读帧侧共用此上限。单点定义，worker.py 从这里导入。
-MAX_FRAME_BYTES = 256 * 1024 * 1024
+# 提交侧与 worker 读帧侧共用此上限。数值由 Rust `frames::MAX_FRAME_BYTES`
+# 单点导出（`_protocol_limits`），避免两侧硬编码漂移。
+MAX_FRAME_BYTES = int(_protocol_limits()["max_frame_bytes"])
 
-#: 结果帧标志位（worker → 父进程）。帧布局为 ``[1B 成功标志][cloudpickle(payload)]``。
-#:
-#: 成功标志独立于序列化载荷，使父进程能**不反序列化结果对象**就判定成败：
-#: 大结果（> ``REF_INLINE_THRESHOLD``）只需把原始字节落 blob 并保留 Ref，不应
-#: 为分类先在父进程物化一份完整对象（32MB 结果约 4ms + 32MB 额外堆）。
-RESULT_FLAG_SUCCESS = b"\x01"
-RESULT_FLAG_FAILURE = b"\x00"
-
-#: 结果引用帧标志位：``[1B 引用标志][BlobRef wire bytes]``。
-#:
-#: 控制面（actor 消息 / journal / wire）只承载引用，不承载大结果正文——大结果
-#: 落本节点 blob store，结果位放引用帧；消费侧按需 ``ValueStore`` 拉取后还原为
-#: 原始的 ``[1B 成功标志][payload]`` 帧。Rust 结算路径（远端执行节点回传）与
-#: Python 本地结算共用同一字节格式（见 ``runtime/workflow/runtime/completion.rs``
-#: 的 ``RESULT_REF_FLAG``）。
-RESULT_FLAG_REF = b"\x02"
-
-
-def _is_result_ref(frame: bytes) -> bool:
-    """帧是否为结果引用帧（``[1B 引用标志][BlobRef]``）。"""
-    return frame[0:1] == RESULT_FLAG_REF
-
-
-def _make_result_ref(ref_bytes: bytes) -> bytes:
-    """把 ``BlobRef`` wire 编码包装为结果引用帧。"""
-    return RESULT_FLAG_REF + ref_bytes
-
-
-def _decode_result_value(frame: bytes) -> Any:
-    """解码成功结果帧中的返回值（跳过 1 字节标志）。"""
-    if not frame:
-        raise ValueError("empty result frame")
-    if frame[0:1] != RESULT_FLAG_SUCCESS:
-        raise ValueError(f"result frame is not a success frame (flag={frame[0:1]!r})")
-    return cloudpickle.loads(frame[1:])
+#: 成功帧标志位。worker 组装结果帧沿用此导入路径；其余帧编解码直接
+#: 从 ``frame`` 导入（该模块是唯一实现）。
+RESULT_FLAG_SUCCESS = frame.RESULT_FLAG_SUCCESS
 
 
 #: 独立任务重试的退避参数，与 Rust ``RetryPolicy::default()`` 保持一致。
@@ -116,7 +93,7 @@ def _retry_delay_ms(base_ms: int, retry_index: int) -> int:
     return min(delay, RETRY_MAX_DELAY_MS) if RETRY_MAX_DELAY_MS > 0 else delay
 
 
-class _EventBatcher:
+class _EventTaskGrouper:
     """累积 TaskLifecycle 事件并按窗口/阈值批量派发。
 
     线程安全：内部 lock 保护 buffer。后台线程按 ``flush_interval_ms`` 周期
@@ -133,11 +110,16 @@ class _EventBatcher:
         render: Callable[[str, str, str, dict[str, Any]], None],
         flush_interval_ms: int = _DEFAULT_EVENT_FLUSH_INTERVAL_MS,
         flush_threshold: int = 100,
+        max_buffer_size: int = _DEFAULT_EVENT_BUFFER_LIMIT,
     ) -> None:
         if flush_interval_ms < 0:
             raise ValueError(f"flush_interval_ms must be >= 0, got {flush_interval_ms}")
         if flush_threshold < 1:
             raise ValueError(f"flush_threshold must be >= 1, got {flush_threshold}")
+        if max_buffer_size < 1:
+            raise ValueError(f"max_buffer_size must be >= 1, got {max_buffer_size}")
+        self._max_buffer_size = max_buffer_size
+        self._dropped = 0
         self._flush_interval = flush_interval_ms / 1000.0
         self._flush_threshold = flush_threshold
         # 事件渲染器：``(kind, task_id, workflow_id, kwargs)``。flush 发生在后台
@@ -180,7 +162,7 @@ class _EventBatcher:
                 self.flush()
             except Exception:
                 _logger.debug(
-                    "EventBatcher: background flush raised",
+                    "EventTaskGrouper: background flush raised",
                     exc_info=True,
                 )
 
@@ -199,8 +181,27 @@ class _EventBatcher:
         do_flush = False
         with self._lock:
             if self._closed:
+                # close 置位与 Runtime 收尾之间到达的事件同样计入丢弃（与溢出
+                # 路径同一计数），保持"可丢但可观测"。
+                self._dropped += 1
                 return
             self._buffer.append((kind, task_id, workflow_id, kwargs))
+            overflow = len(self._buffer) - self._max_buffer_size
+            if overflow > 0:
+                # 慢 handler 下这里替代无界增长：丢最旧、保最近，与观测通道
+                # “可丢”的语义一致；每累计 1000 条记一次 warning，避免日志放大。
+                del self._buffer[:overflow]
+                self._dropped += overflow
+                if (
+                    self._dropped == overflow
+                    or self._dropped // 1000 != (self._dropped - overflow) // 1000
+                ):
+                    _logger.warning(
+                        "EventTaskGrouper: buffer full; dropped %d oldest event(s) "
+                        "(total %d)",
+                        overflow,
+                        self._dropped,
+                    )
             if len(self._buffer) >= self._flush_threshold:
                 do_flush = True
         if not do_flush:
@@ -212,7 +213,7 @@ class _EventBatcher:
             self.flush()
         except Exception:
             _logger.debug(
-                "EventBatcher: threshold flush raised",
+                "EventTaskGrouper: threshold flush raised",
                 exc_info=True,
             )
 
@@ -237,7 +238,7 @@ class _EventBatcher:
                 self._render(kind, task_id, workflow_id, kwargs)
             except Exception:
                 _logger.warning(
-                    "EventBatcher: emit event kind=%s task=%s failed; event dropped",
+                    "EventTaskGrouper: emit event kind=%s task=%s failed; event dropped",
                     kind,
                     task_id,
                     exc_info=True,
@@ -269,7 +270,7 @@ class _EventBatcher:
             self._flush_thread.join(timeout=_EVENT_BATCHER_CLOSE_JOIN_TIMEOUT)
             if self._flush_thread.is_alive():
                 _logger.warning(
-                    "EventBatcher: flush thread did not exit within %ss; "
+                    "EventTaskGrouper: flush thread did not exit within %ss; "
                     "abandoning join (daemon thread will be reaped on process exit)",
                     _EVENT_BATCHER_CLOSE_JOIN_TIMEOUT,
                 )
@@ -287,9 +288,20 @@ class _EventBatcher:
                 self._flush_lock.release()
         else:
             _logger.warning(
-                "EventBatcher: flush lock still held by a stuck flush; "
+                "EventTaskGrouper: flush lock still held by a stuck flush; "
                 "skipping final flush"
             )
+        if self._dropped:
+            _logger.warning(
+                "EventTaskGrouper: %d lifecycle event(s) dropped due to buffer limit",
+                self._dropped,
+            )
+
+    @property
+    def dropped(self) -> int:
+        """因缓冲上限被丢弃的事件总数（观测用）。"""
+        with self._lock:
+            return self._dropped
 
 
 # 进程级复用的 asyncio 事件循环：worker 子进程主线程首个 async 任务懒创建，
@@ -419,7 +431,7 @@ def _execute_with_retries(
 
     不发布任何 TaskLifecycle 事件：本函数运行在 worker 子进程，子进程独立于
     父 runtime，事件由父进程侧在结果回调与重试裁决处发布（见
-    ``Runtime._on_task_result`` / ``_finalize_failed``）。
+    ``Runtime._on_task_result`` / ``_prepare_failed``）。
 
     执行位置：worker 子进程主线程（``actant._internal.tasks.worker`` 的唯一执行路径）。
 
@@ -465,8 +477,46 @@ def _execute_with_retries(
             _logger.error(
                 "task %s: failed after %d attempt(s)", task_id, attempt + 1, exc_info=True
             )
-            return False, _ensure_picklable(exc)
+            return False, _ensure_picklable(_attach_worker_traceback(exc))
         return True, result
+
+
+#: 带上游输入的派发正文版本字节。
+#:
+#: 与 Rust 侧 ``actant_common::common::payload::INPUTS_FRAME_VERSION`` 是同一
+#: 契约：有数据依赖时，内核在宿主载荷前加
+#: ``[0x03][count(u32 LE)][len(u32 LE) + bytes]...``。没有输入时首字节仍是
+#: envelope 自己的版本，字节完全不变。
+INPUTS_FRAME_VERSION = 0x03
+
+_INPUTS_HEADER = struct.Struct("<BI")
+
+
+def _split_inputs(payload: bytes) -> tuple[list[bytes], bytes]:
+    """剥掉上游结果前缀，返回 ``(inputs, envelope)``。
+
+    没有前缀时返回 ``([], payload)``——绝大多数任务走这条分支，只多一次
+    首字节比较。前缀里的每段都是"上游任务结果帧"原始字节
+    （``[1B 成功标志][cloudpickle(payload)]``），下标即
+    ``DagNode::inputs`` 的顺序。
+    """
+    if not payload or payload[0] != INPUTS_FRAME_VERSION:
+        return [], payload
+    if len(payload) < _INPUTS_HEADER.size:
+        raise ValueError("dispatch payload truncated in inputs header")
+    _, count = _INPUTS_HEADER.unpack_from(payload)
+    offset = _INPUTS_HEADER.size
+    inputs: list[bytes] = []
+    for index in range(count):
+        if offset + 4 > len(payload):
+            raise ValueError(f"dispatch payload truncated before input {index}")
+        (length,) = struct.unpack_from("<I", payload, offset)
+        offset += 4
+        if offset + length > len(payload):
+            raise ValueError(f"dispatch input {index} overruns payload")
+        inputs.append(payload[offset : offset + length])
+        offset += length
+    return inputs, payload[offset:]
 
 
 def _build_v2_envelope(
@@ -562,6 +612,40 @@ def _safe_serialize(
             task_id=task_id,
         )
     return envelope
+
+
+def _attach_worker_traceback(exc: BaseException) -> BaseException:
+    """把 worker 侧调用栈并入异常，跨进程回传给提交方。
+
+    异常对象跨进程只带类型与 ``args``——traceback 不可 pickle，父进程重建后
+    只剩 ``raise`` 处的一帧，任务函数里的栈等于丢失（且父进程没装 tracing 时
+    worker stderr 也不可见）。这里在失败终态把栈以文本形式带上：
+
+    - 单字符串参数的异常（绝大多数）：追加进消息——``str(exc)``、持久化的
+      失败记录、``TaskLifecycle`` 的 error 都能直接看到；
+    - 多参数异常（如 ``OSError(errno, strerror)``）：用 ``add_note`` 附注，
+      避免改写 ``args`` 破坏 ``errno`` / ``filename`` 的语义（3.10 没有
+      ``add_note``，退回追加一个参数）。
+
+    类型保持不变：``except ValueError`` 之类的捕获语义不受影响。
+    """
+    try:
+        stack = "".join(traceback.format_tb(exc.__traceback__))
+    except Exception:  # 栈格式化本身失败时不影响结果回传
+        return exc
+    if not stack:
+        return exc
+    note = f"--- worker traceback ---\n{stack}"
+    try:
+        if len(exc.args) == 1 and isinstance(exc.args[0], str):
+            exc.args = (f"{exc.args[0]}\n\n{note}",)
+        elif hasattr(exc, "add_note"):
+            exc.add_note(note)
+        else:
+            exc.args = (*exc.args, note)
+    except Exception:  # 只读异常等极端情形：放弃附加，不让诊断影响结果
+        return exc
+    return exc
 
 
 def _ensure_picklable(exc: BaseException) -> BaseException:
@@ -681,9 +765,8 @@ def _emit_task_event(
 
     generic handler 在工作线程中执行，``emit`` 需要活跃 Runtime——
     ``Runtime._publish_task_event`` 在持有上下文的线程上调用本函数。
-    若 Runtime 未注册 ``TaskLifecycle`` handler，emit 静默失败
-    （``_dispatch_emit`` 对空 handler 列表 + Rust-backed capability 会调用
-    Rust emit，无 Python handler 时不报错）。``@task(silent=True)`` 的
+    若 Runtime 未注册 ``TaskLifecycle`` handler，emit 静默 no-op
+    （``_dispatch_emit`` 是纯 Python 回调链，没有 Rust 回退）。``@task(silent=True)`` 的
     事件抑制由 ``Runtime._emit_lifecycle`` 在结果回调中执行，不在本函数。
 
     Args:

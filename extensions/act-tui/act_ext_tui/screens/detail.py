@@ -1,4 +1,4 @@
-"""工作流详情屏：Journal（SSE 实时）/ Tasks / Result / Raw 四个 tab。"""
+"""工作流详情屏：Journal（SSE 实时）/ Tasks / Result / Raw / Timeline 五个 tab。"""
 
 from __future__ import annotations
 
@@ -8,11 +8,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
+from act_ext_service.errors import NotFoundError
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Vertical
 from textual.screen import Screen
+from textual.timer import Timer
 from textual.widgets import DataTable, Footer, Input, RichLog, Static, TabbedContent, TabPane
 
 from act_ext_tui._messages import JournalAppended, JournalEnded, JournalLost
@@ -35,7 +37,6 @@ from act_ext_tui.model import (
     timeline_positions,
 )
 from act_ext_tui.screens.modals import CancelConfirmModal, SignalModal, WaitPointsModal
-from actant.exceptions import NotFoundError
 
 __all__ = ["DetailScreen"]
 
@@ -43,6 +44,9 @@ _PANE_IDS = ("pane-journal", "pane-tasks", "pane-result", "pane-raw", "pane-time
 
 #: tasks 表的事件驱动刷新节流：journal 连续投递时至多每秒重拉一次全量快照。
 _TASKS_REFRESH_MIN_INTERVAL_S = 1.0
+
+#: journal 搜索的尾部防抖窗口：连续按键停顿该时长后才重渲结果。
+_SEARCH_RENDER_DEBOUNCE_S = 0.15
 
 #: Timeline 行的 label 列宽（渲染文本 + 落点刻度的左对齐基准）。
 _LABEL_WIDTH = 52
@@ -93,6 +97,9 @@ class DetailScreen(VimKeysMixin, Screen[None]):
         self._journal_filter = ""
         self._history_unavailable = False
         self._last_tasks_refresh = 0.0
+        self._search_render_timer: Timer | None = None
+        self._pending_timer: Timer | None = None
+        self._pending: dict[str, dict[str, Any]] = {}
 
     @property
     def _tui(self) -> ActTuiApp:
@@ -116,7 +123,9 @@ class DetailScreen(VimKeysMixin, Screen[None]):
                     yield RichLog(id="journal-log", wrap=True)
                 with TabPane("Tasks", id=_PANE_IDS[1]):
                     tasks_table: DataTable[str] = DataTable(cursor_type="row", id="tasks-table")
-                    tasks_table.add_columns("task_id", "state", "attempt", "retry", "error")
+                    tasks_table.add_columns(
+                        "task_id", "state", "attempt", "retry", "error", "why"
+                    )
                     yield tasks_table
                 with TabPane("Result", id=_PANE_IDS[2]):
                     yield Static("", id="result-view")
@@ -135,6 +144,10 @@ class DetailScreen(VimKeysMixin, Screen[None]):
         self.run_worker(
             self._initial_load(), group="detail-load", exclusive=True, exit_on_error=False
         )
+        # 放置延后不会产生 journal 事件；停住的工作流必须靠轻量轮询才能看到
+        # "为什么没跑"。2s 一次 ``/pending``（只读阶段与依赖，不搬结果）。
+        # 终态（journal 结束）后停掉，避免终态工作流空转轮询。
+        self._pending_timer = self.set_interval(2.0, self._schedule_pending_refresh)
 
     def on_unmount(self) -> None:
         if self._pump is not None:
@@ -173,12 +186,44 @@ class DetailScreen(VimKeysMixin, Screen[None]):
         self._state = state
         self._flow_name_str = flow_name
         self._last_seq = lines[-1].seq if lines else 0
+        self._pending = await self._fetch_pending()
         self._render_journal(reset=True)
         self._render_tasks(state)
         self._render_header(stream_ok=True)
         self._render_raw(history_events, state)
         self._render_timeline()
         self._start_pump()
+
+    def _schedule_pending_refresh(self) -> None:
+        self.run_worker(
+            self._reload_pending(),
+            group="pending-refresh",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    async def _reload_pending(self) -> None:
+        pending = await self._fetch_pending()
+        if pending != self._pending:
+            self._pending = pending
+            self._render_tasks(self._state)
+
+    async def _fetch_pending(self) -> dict[str, dict[str, Any]]:
+        """拉取未开始节点；失败保留上一份快照，不打扰用户。"""
+        try:
+            rows = await self._tui.run_in_thread(
+                lambda: self._tui.client.pending(self.workflow_id)
+            )
+        except NotFoundError:
+            return {}
+        except Exception as exc:  # 诊断面失败不能影响 journal / 状态主视图
+            self.log(f"pending load failed: {exc}")
+            return self._pending
+        return {
+            str(item.get("task_id")): item
+            for item in rows
+            if isinstance(item, dict)
+        }
 
     def action_export_journal(self) -> None:
         self.run_worker(
@@ -189,7 +234,16 @@ class DetailScreen(VimKeysMixin, Screen[None]):
         events = await self._tui.run_in_thread(
             lambda: self._tui.client.journal_raw(self.workflow_id)
         )
-        path = Path.cwd() / f"act-journal-{self.workflow_id}.json"
+        # 文件名段清洗：workflow_id 来自服务端响应，含 `/` 或 `..` 会把导出
+        # 写出 cwd 之外；同名文件不静默覆盖（改用带序号的名字）。
+        slug = "".join(c if c.isalnum() or c in "-_." else "_" for c in self.workflow_id)
+        slug = slug.strip(".") or "workflow"
+        path = Path.cwd() / f"act-journal-{slug}.json"
+        stem, suffix = path.stem, path.suffix
+        seq = 1
+        while path.exists():
+            path = Path.cwd() / f"{stem}-{seq}{suffix}"
+            seq += 1
         path.write_text(
             json.dumps(
                 {"workflow_id": self.workflow_id, "journal": events},
@@ -289,12 +343,20 @@ class DetailScreen(VimKeysMixin, Screen[None]):
                 str(row.attempt),
                 str(row.retry_count),
                 error_headline(row.error, width=36),
+                _pending_reason(self._pending.get(str(task_id))),
                 key=task_id,
             )
         self._last_tasks_refresh = time.monotonic()
 
     def _render_timeline(self) -> None:
-        """Timeline tab：事件按时间比例横向铺开（label 左对齐 + 落点标记）。"""
+        """Timeline tab：事件按时间比例横向铺开（label 左对齐 + 落点标记）。
+
+        仅在 Timeline 为当前 tab 时渲染：渲染是 O(过滤后历史长度)，每条
+        SSE 事件都全量重渲会让整个会话累计 O(n²)；非激活期间跳过，切换到
+        本 tab 时由 `action_tab` 补一次渲染。
+        """
+        if self.query_one(TabbedContent).active != "pane-timeline":
+            return
         view = self.query_one("#timeline-view", Static)
         lines = self._filtered_journal()
         if not lines:
@@ -362,6 +424,7 @@ class DetailScreen(VimKeysMixin, Screen[None]):
             on_end=self._on_pump_end,
             on_lost=self._on_pump_lost,
             after_seq=self._last_seq,
+            auth_key=self._tui.auth_key,
         )
         self._pump.start()
 
@@ -396,6 +459,10 @@ class DetailScreen(VimKeysMixin, Screen[None]):
                 )
 
     def on_journal_ended(self, message: JournalEnded) -> None:
+        # 工作流已终态，``/pending`` 轮询不可能再有新答案，停掉空转。
+        if self._pending_timer is not None:
+            self._pending_timer.stop()
+            self._pending_timer = None
         self._render_header(stream_ok=True)
         self._tui.notify(
             f"工作流 {self.workflow_id} 已终态：{message.final_state}",
@@ -441,7 +508,11 @@ class DetailScreen(VimKeysMixin, Screen[None]):
     # ------------------------------------------------------------------
 
     def action_tab(self, index: str) -> None:
-        self.query_one(TabbedContent).active = _PANE_IDS[int(index) - 1]
+        tabs = self.query_one(TabbedContent)
+        tabs.active = _PANE_IDS[int(index) - 1]
+        if tabs.active == "pane-timeline":
+            # 非激活期间 Timeline 被渲染守卫跳过，切入时补一次。
+            self._render_timeline()
 
     def action_search_journal(self) -> None:
         search_input = self.query_one("#journal-search-input", Input)
@@ -460,6 +531,17 @@ class DetailScreen(VimKeysMixin, Screen[None]):
         if event.input.id != "journal-search-input":
             return
         self._journal_filter = event.value.strip()
+        # 尾部防抖：长 journal 的逐键全量过滤是 O(n)/键；停顿
+        # _SEARCH_RENDER_DEBOUNCE_S 后才渲染一次。filter 本身即时更新，
+        # ⏎ 提交路径（on_input_submitted → _hide_journal_search）仍确定性渲染。
+        if self._search_render_timer is not None:
+            self._search_render_timer.stop()
+        self._search_render_timer = self.set_timer(
+            _SEARCH_RENDER_DEBOUNCE_S, self._render_search_results
+        )
+
+    def _render_search_results(self) -> None:
+        self._search_render_timer = None
         self._render_journal(reset=True)
         self._render_timeline()
         status = self.query_one("#detail-search-status", Static)
@@ -590,6 +672,26 @@ class DetailScreen(VimKeysMixin, Screen[None]):
     def action_scroll_bottom(self) -> None:
         if self.focused is not None:
             self.focused.scroll_end()
+
+def _pending_reason(entry: dict[str, Any] | None) -> str:
+    """``pending_nodes`` 一项 → 任务表 ``why`` 列：延后原因优先，其次上游依赖。"""
+    if entry is None:
+        return "—"
+    reason = entry.get("reason")
+    if reason:
+        waited = entry.get("waited_ms")
+        return f"{reason} ({waited}ms)" if isinstance(waited, int) else str(reason)
+    deps = entry.get("waiting_on")
+    if isinstance(deps, list):
+        names = [
+            str(item.get("task_id"))
+            for item in deps
+            if isinstance(item, dict) and item.get("task_id")
+        ]
+        if names:
+            return "waiting on " + ", ".join(names)
+    return "—"
+
 
 def _raw_default(value: Any) -> str:
     """json.dumps 的 bytes 出口：大小 + 头部 hex，不展开原始字节。"""

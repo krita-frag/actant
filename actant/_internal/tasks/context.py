@@ -18,6 +18,11 @@ _logger = logging.getLogger("actant.tasks")
 #: 任务状态字面量类型。
 TaskState = Literal["pending", "running", "completed", "failed", "cancelled"]
 
+#: 任务终态集合（唯一来源；句柄等待与状态判定共用）。
+TERMINAL_TASK_STATES: frozenset[str] = frozenset(
+    ("completed", "failed", "cancelled")
+)
+
 # 线程局部：当前正在执行任务的 TaskContext，供 ``get_task_context()`` 读取（取消系统）。
 _task_context_local = threading.local()
 
@@ -99,16 +104,20 @@ class TaskContext:
 
     def _cancel(self, *, force_after: float | None = None) -> bool:
         """内部方法：标记取消并触发回调。返回是否成功设置（已为 True 返回 False）。"""
+        # `_closed` 判定与 `_cancelled` 置位同临界区：与 close() 并发时，
+        # 拆开的检查会让取消在终态收尾之后仍触发清理钩子。
         with self._callback_lock:
             if self._closed:
                 # 任务已终态：迟到的取消不得再执行清理钩子或启动宽限定时器。
                 return False
-        if self._cancelled.is_set():
+            already_cancelled = self._cancelled.is_set()
+            if not already_cancelled:
+                self._cancelled.set()
+        if already_cancelled:
             # 已取消状态下仍可启动新的 force_after 定时器
             if force_after is not None:
                 self._start_force_timer(force_after)
             return False
-        self._cancelled.set()
         self._invoke_callbacks()
         if force_after is not None:
             self._start_force_timer(force_after)
@@ -134,7 +143,7 @@ class TaskContext:
     def close(self) -> None:
         """终态收尾：取消 force_after 定时器并拒绝后续取消定时器。
 
-        由句柄终态写入（``AsyncResult._finish``）调用。任务已完成后定时器
+        由句柄终态写入（``Future._finish``）调用。任务已完成后定时器
         无意义——不取消会在 ``force_after`` 秒后误触发并打出误导性的
         "force_after reached" 告警。
         """
@@ -172,6 +181,10 @@ class TaskContext:
     def _force_cleanup(self) -> None:
         """force_after 超时后强制调用所有未执行的清理钩子。"""
         with self._callback_lock:
+            # 定时器线程越过 _cancel 的 _closed 检查后阻塞在锁上、主线程恰好
+            # close() 的窗口：终态收尾之后不得再执行用户清理钩子。
+            if self._closed:
+                return
             has_pending = any(cid not in self._called for cid, _ in self._callbacks)
         if not has_pending:
             # 任务已在宽限内协作退出并执行过回调：不再打误导性的告警。
